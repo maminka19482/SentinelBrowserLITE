@@ -15,6 +15,10 @@ int main() {
     CHECK(resolve_link(L"https://site.test/foo/bar", L"../baz") == L"https://site.test/baz");
     CHECK(resolve_link(L"https://site.test/", L"//other.test/x") == L"https://other.test/x");
     CHECK(resolve_link(L"https://site.test/", L"javascript:foo").empty());
+    CHECK(resolve_link(L"https://site.test/a?p=12#one", L"#two") == L"https://site.test/a?p=12#two");
+    CHECK(resolve_link(L"https://site.test/a", L"/?next=https://other.test/") == L"https://site.test/?next=https://other.test/");
+    CHECK(destination(L"javascript: alert(1)").empty());
+    CHECK(destination(L"https://alice:secret@host.test/").empty());
     CHECK(wide(utf8(L"Süden 東京")) == L"Süden 東京");
     const auto temp = std::filesystem::temp_directory_path() / (L"SBL-Ü-test-" + std::to_wstring(GetCurrentProcessId()));
     CHECK(std::filesystem::create_directory(temp));
@@ -22,6 +26,8 @@ int main() {
     {
         Library lib(temp);
         CHECK(!lib.bookmarked(e.url));
+        lib.toggle({L"file:///c:/local", L"No"});
+        CHECK(lib.bookmarks().empty());
         lib.toggle(e);
         CHECK(lib.bookmarked(e.url));
         lib.visit({L"file:///c:/local", L"No"});

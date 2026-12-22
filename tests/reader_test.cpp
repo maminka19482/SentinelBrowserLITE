@@ -22,7 +22,7 @@ int main() {
         GdiFlush();
         auto pixels = static_cast<unsigned long*>(data);
         auto paper = pixels[0] & 0xffffff;
-        CHECK(paper == (i == 1 ? 0x182327 : 0xfaf9f5));
+        CHECK(paper == (i == 1 ? 0x182327UL : 0xfaf9f5UL));
         for (int y : {0, 500, 1000, 1500, 2100}) {
             int ink = 0;
             for (int j = 3840*y; j < 3840*(y+60); ++j) ink += ((pixels[j]&0xffffff) != paper);
@@ -33,6 +33,14 @@ int main() {
         int tall = r.height();
         r.scroll_to(100000000);
         CHECK(r.scroll() == tall-2160);
+        PatBlt(dc, 0, 0, 3840, 2160, BLACKNESS);
+        r.paint(dc, {5, 30, 3835, 150});
+        GdiFlush();
+        CHECK((pixels[0] & 0xffffff) == 0 && (pixels[3840*31+6] & 0xffffff) == paper);
+        int scrolledInk = 0;
+        for (int y = 30; y < 150; ++y)
+            for (int x = 5; x < 3835; ++x) scrolledInk += (pixels[y*3840+x] & 0xffffff) != paper;
+        CHECK(scrolledInk > 100);
         r.resize(300, 250);
         CHECK(r.height() > tall);
         r.scroll_to(-100);

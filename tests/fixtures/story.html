@@ -1,0 +1,29 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Local story</title>
+<style>
+  body { margin: 3rem auto; max-width: 42rem; font: 18px/1.65 Georgia, serif; padding: 0 1rem; color: #202a30; }
+  a { color: #00645f; } button { font: inherit; }
+</style>
+<nav><a id="popup" target="_blank" href="/popup">Open a new tab</a></nav>
+<article>
+  <h1>Tide pools at low water</h1>
+  <p>At the edge of the beach, the tide leaves small clear pools among the rocks. Walk slowly and the ripples from your footsteps will settle.</p>
+  <p>A periwinkle leaves a fine line through the film of algae on the stone. An anemone closes its tentacles as the water drains away.</p>
+  <h2>Watch the waterline</h2>
+  <p>Look back at the same rock after a few minutes. That thin wet line shows how quickly the tide is coming in.</p>
+  <blockquote>Leave the shells where you found them. A hermit crab may need a larger home.</blockquote>
+  <p><a href="/next">Read the next page</a></p>
+</article>
+<button id="sound">Start test audio</button>
+<script>
+  document.title = 'JavaScript ready';
+  document.querySelector('#popup').focus();
+  document.querySelector('#sound').onclick = () => {
+    const c = new AudioContext(), o = c.createOscillator(), g = c.createGain();
+    g.gain.value = 0.012;
+    o.connect(g).connect(c.destination); o.start(); o.stop(c.currentTime + 16);
+    document.title = 'Audio playing';
+    setTimeout(() => { document.title = 'Audio timer ran'; c.close(); }, 12000);
+  };
+</script>

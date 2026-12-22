@@ -17,4 +17,6 @@ int main() {
     for(int i=0; i<10000; ++i) deep += "<div>";
     CHECK(article(deep + "end").empty());
     CHECK(article("<a href='java&#x09;script:bad'>X</a>").find("href") == std::string::npos);
+    CHECK(article("<div hidden><article>Hidden</article></div><main>Visible</main>").find("Visible") != std::string::npos);
+    CHECK(article("<nav><article>Menu</article></nav><main>Visible</main>").find("Menu") == std::string::npos);
 }
