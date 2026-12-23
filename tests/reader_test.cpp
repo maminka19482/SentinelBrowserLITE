@@ -52,6 +52,57 @@ int main() {
         CHECK(r.selection().find("Chapter one") != std::string::npos);
         r.paint(dc, {10, 15, 225, 200});
     }
+    // Focus order: two links step forward, stop at the boundary, and reverse leaves the reader.
+    {
+        sbl::Reader r;
+        r.resize(600, 400);
+        CHECK(r.load("<p>Intro paragraph.</p><a href='one.html'>One</a><p>Body.</p><a href='two.html'>Two</a>", false, 17));
+        CHECK(r.focus_next(false));
+        CHECK(r.focus_next(false));
+        CHECK(!r.focus_next(false)); // stepping past the last link gives the focus back
+        r.activate();
+        CHECK(r.take_link().empty());
+        CHECK(r.focus_next(false)); // a cleared focus restarts at the first link
+        CHECK(!r.focus_next(true)); // before the first link the reader also gives the focus back
+        r.activate();
+        CHECK(r.take_link().empty());
+        CHECK(r.focus_next(true)); // backwards from no focus lands on the last link
+        r.activate();
+        CHECK(r.take_link() == "two.html");
+        CHECK(!r.focus_next(false)); // forward past the last link, again nothing to activate
+        r.activate();
+        CHECK(r.take_link().empty());
+        CHECK(r.focus_next(false)); // restart on the first link, forwards only
+        r.activate();
+        CHECK(r.take_link() == "one.html");
+    }
+
+    // A document without links never takes the focus in either direction.
+    {
+        sbl::Reader r;
+        r.resize(500, 300);
+        CHECK(r.load("<h1>Quiet</h1><p>Nothing to focus here.</p>", false, 17));
+        CHECK(!r.focus_next(false));
+        CHECK(!r.focus_next(true));
+        r.activate();
+        CHECK(r.take_link().empty());
+    }
+
+    // Hover reports a repaint only when the document really changes state.
+    {
+        sbl::Reader r;
+        r.resize(600, 400);
+        std::string hover_html = "<a href='hover.html'>Hover</a>";
+        for (int i = 0; i < 40; ++i) hover_html += "<p>A plain paragraph of readable text for the hover test.</p>";
+        CHECK(r.load(hover_html, false, 17));
+        CHECK(!r.mouse(WM_MOUSEMOVE, 60, 300)); // plain page text has no :hover rule: nothing to repaint
+        CHECK(!r.mouse(WM_MOUSEMOVE, 60, 300)); // same spot: nothing to repaint
+        CHECK(r.mouse(WM_MOUSEMOVE, 50, 30)); // entering the link repaints its :hover style
+        CHECK(!r.mouse(WM_MOUSEMOVE, 50, 30));
+        CHECK(r.mouse(WM_MOUSELEAVE, 0, 0)); // leaving the page drops the hover state
+        CHECK(!r.mouse(WM_MOUSELEAVE, 0, 0));
+    }
+
     CHECK(GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= before + 3);
     SelectObject(dc, old);
     DeleteObject(target);

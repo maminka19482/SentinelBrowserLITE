@@ -15,15 +15,12 @@
   <blockquote>Leave the shells where you found them. A hermit crab may need a larger home.</blockquote>
   <p><a href="/next">Read the next page</a></p>
 </article>
-<button id="sound">Start test audio</button>
+<button id="more" type="button">Show tide pool tip</button>
+<p id="tip"></p>
 <script>
   document.title = 'JavaScript ready';
   document.querySelector('#popup').focus();
-  document.querySelector('#sound').onclick = () => {
-    const c = new AudioContext(), o = c.createOscillator(), g = c.createGain();
-    g.gain.value = 0.012;
-    o.connect(g).connect(c.destination); o.start(); o.stop(c.currentTime + 16);
-    document.title = 'Audio playing';
-    setTimeout(() => { document.title = 'Audio timer ran'; c.close(); }, 12000);
+  document.querySelector('#more').onclick = () => {
+    document.querySelector('#tip').textContent = 'Check the tide chart before you walk out.';
   };
 </script>

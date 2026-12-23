@@ -380,7 +380,7 @@ bool safe_href(std::string_view raw, std::string& out) {
     cleaned.reserve(raw.size());
     for (char ch : raw) {
         const unsigned char c = static_cast<unsigned char>(ch);
-        if (c < 0x20 || c == 0x7F) continue;
+        if (c < 0x20 || c == 0x7F) return false;
         if (c == ' ') {
             cleaned += "%20";
             continue;
@@ -544,17 +544,18 @@ bool emit(const GumboNode* root, Sink& sink, std::size_t& budget) {
                             break;
                         }
                         if (frames.size() >= max_nesting) return false;
+                        std::string href;
+                        if (node.tag == GUMBO_TAG_A) {
+                            const auto* raw = find_attribute(node, "href");
+                            if (!raw || !raw->value || !safe_href(raw->value, href)) name = nullptr;
+                        }
                         if (name) {
                             sink.markup("<");
                             sink.markup(name);
-                            if (std::strcmp(name, "a") == 0) {
-                                std::string href;
-                                const GumboAttribute* raw = find_attribute(node, "href");
-                                if (raw && raw->value && safe_href(raw->value, href)) {
-                                    sink.markup(" href=\"");
-                                    sink.attribute(href);
-                                    sink.markup("\"");
-                                }
+                            if (!href.empty()) {
+                                sink.markup(" href=\"");
+                                sink.attribute(href);
+                                sink.markup("\"");
                             }
                             sink.markup(">");
                             if (std::strcmp(name, "pre") == 0) ++pre_depth;

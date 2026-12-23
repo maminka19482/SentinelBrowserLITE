@@ -16,6 +16,8 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 
 namespace sbl {
@@ -24,8 +26,8 @@ namespace {
 constexpr std::size_t max_entries = 200;
 constexpr std::size_t max_url_chars = 8192;
 constexpr std::size_t max_title_chars = 512;
-constexpr std::uintmax_t max_file_bytes = 2ull * 1024 * 1024;
 constexpr std::size_t max_line_bytes = max_url_chars * 4 + max_title_chars * 4;
+constexpr std::uintmax_t max_file_bytes = max_entries * (max_line_bytes + 2);
 
 bool is_space(wchar_t c) {
     return c == L' ' || c == L'\t' || c == L'\r' || c == L'\n' || c == L'\v' || c == L'\f';
@@ -165,22 +167,11 @@ bool is_ipv4(std::wstring_view host) {
     return parts == 4;
 }
 
-bool is_domain(std::wstring_view host) {
-    if (host.size() > 253 || host.find(L'.') == std::wstring_view::npos) return false;
-    std::size_t start = 0;
-    while (true) {
-        const auto dot = host.find(L'.', start);
-        const auto label = host.substr(start, dot == std::wstring_view::npos ? std::wstring_view::npos : dot - start);
-        if (label.empty() || label.size() > 63) return false;
-        if (label.front() == L'-' || label.back() == L'-') return false;
-        for (const wchar_t c : label) {
-            const bool ok = is_alpha(c) || is_digit(c) || c == L'-';
-            if (!ok) return false;
-        }
-        if (dot == std::wstring_view::npos) break;
-        start = dot + 1;
-    }
-    return true;
+bool valid_host(std::wstring_view host) {
+    if (host.empty() || host.size() > 254 || host.front() == L'.' || host.find(L"..") != host.npos) return false;
+    if (host.find_first_not_of(L"0123456789.") == host.npos) return is_ipv4(host);
+    const int n = IdnToAscii(IDN_USE_STD3_ASCII_RULES, host.data(), static_cast<int>(host.size()), nullptr, 0);
+    return n > 0 && n <= 254;
 }
 
 struct Authority {
@@ -199,12 +190,8 @@ bool split_authority(std::wstring_view token, Authority& authority) {
         const auto close = rest.find(L']');
         if (close == std::wstring_view::npos) return false;
         const auto inside = rest.substr(1, close - 1);
-        if (inside.empty() || inside.find(L':') == std::wstring_view::npos) return false;
-        for (const wchar_t c : inside) {
-            const bool ok = is_digit(c) || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F') ||
-                            c == L':' || c == L'.';
-            if (!ok) return false;
-        }
+        IN6_ADDR ip{};
+        if (InetPtonW(AF_INET6, std::wstring(inside).c_str(), &ip) != 1) return false;
         authority.bracketed = true;
         authority.host = std::wstring(inside);
         const auto after = rest.substr(close + 1);
@@ -217,6 +204,7 @@ bool split_authority(std::wstring_view token, Authority& authority) {
     }
 
     const auto colon = rest.find(L':');
+    if (!valid_host(rest.substr(0, colon))) return false;
     if (colon == std::wstring_view::npos) {
         authority.host = std::wstring(rest);
         return true;
@@ -243,7 +231,7 @@ bool is_local_host(const Authority& authority) {
 bool is_host_like(const Authority& authority) {
     if (authority.bracketed) return true;
     if (equals_ci(authority.host, L"localhost")) return true;
-    return is_ipv4(authority.host) || is_domain(authority.host);
+    return authority.host.find(L'.') != std::wstring::npos && valid_host(authority.host);
 }
 
 std::wstring build_url(std::wstring_view scheme, const Authority& authority, std::wstring_view tail) {
@@ -386,7 +374,7 @@ std::vector<Entry> load_entries(const std::filesystem::path& file) {
         if (url.empty()) continue;
         if (!is_web_url(url)) continue;
         auto title = normalize_title(wide(title_bytes));
-        if (title.empty()) title = url;
+        if (title.empty()) title = normalize_title(url);
         bool duplicate = false;
         for (const auto& existing : items) {
             if (existing.url == url) {
@@ -496,7 +484,7 @@ std::wstring destination(std::wstring_view text) {
         return build_url(is_local_host(authority) ? L"http" : L"https", authority, tail);
     }
 
-    return L"https://duckduckgo.com/?q=" + escape_bytes(t, false);
+    return L"https://html.duckduckgo.com/html/?q=" + escape_bytes(t, false);
 }
 
 std::wstring resolve_link(std::wstring_view base, std::wstring_view link) {
@@ -569,7 +557,7 @@ void Library::toggle(const Entry& page) {
         bookmarks_.erase(existing);
     } else {
         auto title = normalize_title(page.title);
-        if (title.empty()) title = url;
+        if (title.empty()) title = normalize_title(url);
         bookmarks_.insert(bookmarks_.begin(), Entry{url, std::move(title)});
         if (bookmarks_.size() > max_entries) bookmarks_.resize(max_entries);
     }
@@ -583,7 +571,7 @@ void Library::visit(const Entry& page) {
                                        [&url](const Entry& entry) { return entry.url == url; });
     if (existing != history_.end()) history_.erase(existing);
     auto title = normalize_title(page.title);
-    if (title.empty()) title = url;
+    if (title.empty()) title = normalize_title(url);
     history_.insert(history_.begin(), Entry{url, std::move(title)});
     if (history_.size() > max_entries) history_.resize(max_entries);
     save_entries(history_file(dir_), history_);

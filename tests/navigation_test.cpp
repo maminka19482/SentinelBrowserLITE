@@ -8,7 +8,9 @@ int main() {
     CHECK(destination(L"localhost:8080/a") == L"http://localhost:8080/a");
     CHECK(destination(L"127.0.0.1:9000/foo") == L"http://127.0.0.1:9000/foo");
     CHECK(destination(L"https://test.org/hello you") == L"https://test.org/hello%20you");
-    CHECK(destination(L"a café +") == L"https://duckduckgo.com/?q=a%20caf%C3%A9%20%2B");
+    CHECK(destination(L"a café +") == L"https://html.duckduckgo.com/html/?q=a%20caf%C3%A9%20%2B");
+    CHECK(destination(L"litehtml windows") == L"https://html.duckduckgo.com/html/?q=litehtml%20windows");
+    CHECK(destination(L"https://duckduckgo.com/?q=sample") == L"https://duckduckgo.com/?q=sample");
     CHECK(destination(L"[::1]:8000/") == L"http://[::1]:8000/");
     CHECK(destination(L"  ").empty());
     for (auto text : {L"javascript:alert(1)", L"file:///c:/x", L"data:text/html,x", L"shell:home", L"ht\ntps://test.org/", L"https://"}) CHECK(destination(text).empty());
@@ -43,5 +45,17 @@ int main() {
     CHECK(Library(temp).history().empty() && Library(temp).bookmarked(e.url));
     loaded.toggle(e);
     CHECK(!Library(temp).bookmarked(e.url));
+    const auto longPrefix = L"https://site.test/" + std::wstring(5500,L'x');
+    for (int i=0;i<200;++i) loaded.toggle({longPrefix+std::to_wstring(i), L""});
+    CHECK(Library(temp).bookmarks().size() == 200);
+    for (auto bad : {L"https://[1:2]/",L"http://bad..test/", L"https://bad[host/", L"https://999.0.0.1/"}) {
+        CHECK(destination(bad).empty());
+        CHECK(resolve_link(e.url,bad).empty());
+        loaded.toggle({bad,L"Ignored"});
+        loaded.visit({bad,L"Ignored"});
+        CHECK(!loaded.bookmarked(bad) && loaded.history().empty());
+    }
+    CHECK(destination(L"münchen.de") == L"https://münchen.de");
+    CHECK(destination(L"http://intranet/x") == L"http://intranet/x");
     std::filesystem::remove_all(temp);
 }

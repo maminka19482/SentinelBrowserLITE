@@ -19,4 +19,6 @@ int main() {
     CHECK(article("<a href='java&#x09;script:bad'>X</a>").find("href") == std::string::npos);
     CHECK(article("<div hidden><article>Hidden</article></div><main>Visible</main>").find("Visible") != std::string::npos);
     CHECK(article("<nav><article>Menu</article></nav><main>Visible</main>").find("Menu") == std::string::npos);
+    auto badlink = article("<a href='chapter&#9;two'><em>Next</em></a><a href='data:text/html,x'>Blocked</a>");
+    CHECK(badlink.find("<a") == std::string::npos && badlink.find("<em>Next</em>") != std::string::npos);
 }

@@ -1,4 +1,4 @@
-param([string]$Exe = "$PSScriptRoot/../build/SentinelBrowserLITE.exe")
+param([string]$Exe = "$PSScriptRoot/../build-release/SentinelBrowserLITE.exe")
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $Exe)) { throw 'Browser executable is missing.' }
 $Exe = (Resolve-Path -LiteralPath $Exe).Path
@@ -8,7 +8,7 @@ using System;
 using System.Runtime.InteropServices;
 public static class SblTest {
   [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SetWindowText(IntPtr hwnd, string text);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, string text);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr hwnd, int x, int y, int width, int height, bool repaint);
   [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
@@ -39,8 +39,8 @@ function Button([int]$id) {
 }
 function Navigate($url) {
     $bar = [SblTest]::GetDlgItem($proc.MainWindowHandle, 101)
-    if (![SblTest]::SetWindowText($bar,$url)) { throw 'Missing address field' }
-    [void][SblTest]::PostMessage($bar, 0x100, 13, 1)
+    if (![SblTest]::SendMessage($bar,0xC,0,$url)) { throw 'Could not set the address field' }
+    if (![SblTest]::PostMessage($bar, 0x100, 13, 1)) { throw 'Could not submit the address' }
 }
 function Launch([string[]]$extra) {
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
@@ -80,6 +80,7 @@ try {
     NativeOnly
     Navigate "$($site.Url)/"
     Title 'JavaScript ready'
+    NativeOnly
     Wait-For { [SblTest]::IsWindowEnabled([SblTest]::GetDlgItem($proc.MainWindowHandle,107)) } 'reader available'
     Button 107
     Title 'Reader.*JavaScript ready'
@@ -114,6 +115,44 @@ try {
     Title 'Reader unavailable'
     Button 104
     Title 'Next page'
+    Navigate "$($site.Url)/fragment"
+    Title '^Stable article'
+    Button 107
+    Title 'Fragment changed'
+    if ($proc.MainWindowTitle -notmatch '^Reader: ') { throw 'A same-document URL update closed Reader.' }
+    Button 107
+    Title '^Fragment changed'
+    Navigate "$($site.Url)/redirect-fetch"
+    Title '^(Origin enforced|Wrong origin)'
+    if ($proc.MainWindowTitle -notmatch '^Origin enforced') { throw 'A GET redirect left the origin.' }
+    Wait-For { (Receive-Job $site.Job -Keep) -contains '/outbound' } 'the GET redirect request'
+    Navigate "http://localhost:$($site.Listener.LocalEndpoint.Port)/foreign?direct"
+    Title '^GET destination reachable'
+    $requests = @(Receive-Job $site.Job -Keep)
+    if ($requests -notcontains '/foreign?direct' -or $requests -contains '/foreign') {
+        throw 'Expected only the direct request at the GET destination.'
+    }
+    Navigate "$($site.Url)/check-method"
+    Title '^(HEAD preserved|Method changed|Method rejected)'
+    if ($proc.MainWindowTitle -notmatch '^HEAD preserved') { throw "HEAD fetch failed: $($proc.MainWindowTitle)" }
+    Wait-For { (Receive-Job $site.Job -Keep) -contains '/head-end' } 'the redirected HEAD request'
+    $other = Start-TestSite
+    try {
+        $port = $other.Listener.LocalEndpoint.Port
+        Navigate "$($site.Url)/redirect-head?port=$port"
+        Title '^HEAD (origin enforced|escaped)'
+        if ($proc.MainWindowTitle -notmatch '^HEAD origin enforced') { throw 'A HEAD redirect left the origin.' }
+        Wait-For { (Receive-Job $site.Job -Keep) -contains "/head-out?port=$port" } 'the HEAD redirect request'
+        Navigate "$($other.Url)/head-control"
+        Title '^HEAD destination reachable'
+        $requests = @(Receive-Job $other.Job -Keep)
+        if ($requests -notcontains '/foreign-head?direct' -or $requests -contains '/foreign-head') {
+            throw 'Expected only the direct request at the HEAD destination.'
+        }
+    } finally { Stop-TestSite $other }
+    Navigate "$($site.Url)/large-script"
+    Title '^Size enforced'
+    if (!(Receive-Job $site.Job -Keep | Where-Object { $_ -eq '/too-large.js' })) { throw 'The script size test never requested the script.' }
     Quit
     Write-Host 'Desktop smoke passed.'
 } finally {

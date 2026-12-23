@@ -9,13 +9,14 @@ if not defined VSROOT exit /b 1
 call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=x64 -host_arch=x64
 if errorlevel 1 exit /b 1
 :configured
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+if not defined SBL_BUILD_DIR set "SBL_BUILD_DIR=build-release"
+cmake -S . -B "%SBL_BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release
 if errorlevel 1 exit /b 1
 if not "%~1"=="" goto specific
-cmake --build build --parallel 6
+cmake --build "%SBL_BUILD_DIR%" --parallel 6
 if errorlevel 1 exit /b 1
-ctest --test-dir build --output-on-failure
+ctest --test-dir "%SBL_BUILD_DIR%" --output-on-failure
 exit /b %errorlevel%
 :specific
-cmake --build build --parallel 6 --target %*
+cmake --build "%SBL_BUILD_DIR%" --parallel 6 --target %*
 exit /b %errorlevel%
