@@ -1,0 +1,144 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -657,7 +657,10 @@
+     JSWeakRefKindEnum kind;
+     struct JSWeakRefRecord *next_weak_ref;
+     union {
+-        struct JSMapRecord *map_record;
++        struct {
++            struct JSMapRecord *record;
++            struct JSMapState *owner; /* only weak key teardown needs this */
++        } map;
+         struct JSWeakRefData *weak_ref_data;
+         struct JSFinRecEntry *fin_rec_entry;
+     } u;
+@@ -666,7 +669,6 @@
+ typedef struct JSMapRecord {
+     int ref_count; /* used during enumeration to avoid freeing the record */
+     bool empty; /* true if the record is deleted */
+-    struct JSMapState *map;
+     struct list_head link;
+     struct list_head hash_link;
+     JSValue key;
+@@ -674,9 +676,9 @@
+ } JSMapRecord;
+
+ typedef struct JSMapState {
+-    bool is_weak; /* true if WeakSet/WeakMap */
+     struct list_head records; /* list of JSMapRecord.link */
+     uint32_t record_count;
++    bool is_weak; /* true if WeakSet/WeakMap */
+     struct list_head *hash_table;
+     uint32_t hash_size; /* must be a power of two */
+     uint32_t record_count_threshold; /* count at which a hash table
+@@ -7460,8 +7462,8 @@
+
+     for (wr = first_weak_ref; wr != NULL; wr = wr->next_weak_ref) {
+         if (wr->kind == JS_WEAK_REF_KIND_MAP) {
+-            mr = wr->u.map_record;
+-            s = mr->map;
++            mr = wr->u.map.record;
++            s = wr->u.map.owner;
+             assert(s->is_weak);
+             assert(!mr->empty); /* no iterator on WeakMap/WeakSet */
+             JS_MarkValue(rt, mr->value, mark_func);
+@@ -53966,11 +53968,7 @@
+     init_list_head(&s->records);
+     s->is_weak = is_weak;
+     JS_SetOpaqueInternal(obj, s);
+-    s->hash_size = 1;
+-    s->hash_table = js_malloc(ctx, sizeof(s->hash_table[0]) * s->hash_size);
+-    if (!s->hash_table)
+-        goto fail;
+-    init_list_head(&s->hash_table[0]);
++    /* Use insertion order for small collections until the first resize. */
+     s->record_count_threshold = 4;
+
+     arr = JS_UNDEFINED;
+@@ -54127,6 +54125,14 @@
+     struct list_head *el;
+     JSMapRecord *mr;
+     uint32_t h;
++    if (!s->hash_table) {
++        list_for_each(el, &s->records) {
++            mr = list_entry(el, JSMapRecord, link);
++            if (!mr->empty && js_same_value_zero(ctx, mr->key, key))
++                return mr;
++        }
++        return NULL;
++    }
+     h = map_hash_key(ctx, key) & (s->hash_size - 1);
+     list_for_each(el, &s->hash_table[h]) {
+         mr = list_entry(el, JSMapRecord, hash_link);
+@@ -54143,7 +54149,7 @@
+     JSMapRecord *mr;
+
+     /* XXX: no reporting of memory allocation failure */
+-    if (s->hash_size == 1)
++    if (!s->hash_table)
+         new_hash_size = 4;
+     else
+         new_hash_size = s->hash_size * 2;
+@@ -54199,7 +54205,6 @@
+     if (!mr)
+         return NULL;
+     mr->ref_count = 1;
+-    mr->map = s;
+     mr->empty = false;
+     if (s->is_weak) {
+         JSWeakRefRecord *wr = js_malloc(ctx, sizeof(*wr));
+@@ -54208,7 +54213,8 @@
+             return NULL;
+         }
+         wr->kind = JS_WEAK_REF_KIND_MAP;
+-        wr->u.map_record = mr;
++        wr->u.map.record = mr;
++        wr->u.map.owner = s;
+         if (insert_weakref_record(ctx, key, wr)) {
+             js_free(ctx, wr);
+             js_free(ctx, mr);
+@@ -54218,8 +54224,13 @@
+     } else {
+         mr->key = js_dup(key);
+     }
+-    h = map_hash_key(ctx, key) & (s->hash_size - 1);
+-    list_add_tail(&mr->hash_link, &s->hash_table[h]);
++    if (s->hash_table) {
++        h = map_hash_key(ctx, key) & (s->hash_size - 1);
++        list_add_tail(&mr->hash_link, &s->hash_table[h]);
++    } else {
++        /* Both deletion paths unlink unconditionally, even if resize fails. */
++        init_list_head(&mr->hash_link);
++    }
+     list_add_tail(&mr->link, &s->records);
+     s->record_count++;
+     if (s->record_count >= s->record_count_threshold) {
+@@ -54240,7 +54251,7 @@
+     for(;;) {
+         wr = *pwr;
+         assert(wr != NULL);
+-        if (wr->kind == JS_WEAK_REF_KIND_MAP && wr->u.map_record == mr)
++        if (wr->kind == JS_WEAK_REF_KIND_MAP && wr->u.map.record == mr)
+             break;
+         pwr = &wr->next_weak_ref;
+     }
+@@ -64096,8 +64107,8 @@
+     for(wr = *first_weak_ref; wr != NULL; wr = wr->next_weak_ref) {
+         switch(wr->kind) {
+         case JS_WEAK_REF_KIND_MAP:
+-            mr = wr->u.map_record;
+-            s = mr->map;
++            mr = wr->u.map.record;
++            s = wr->u.map.owner;
+             assert(s->is_weak);
+             assert(!mr->empty); /* no iterator on WeakMap/WeakSet */
+             list_del(&mr->hash_link);
+@@ -64123,7 +64134,7 @@
+         wr_next = wr->next_weak_ref;
+         switch(wr->kind) {
+         case JS_WEAK_REF_KIND_MAP:
+-            mr = wr->u.map_record;
++            mr = wr->u.map.record;
+             JS_FreeValueRT(rt, mr->value);
+             js_free_rt(rt, mr);
+             break;

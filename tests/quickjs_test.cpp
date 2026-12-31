@@ -79,6 +79,17 @@ void weak_targets() {
         JS_FreeValue(ctx, result);
     };
     check(R"JS(
+        const tiny = new Map([[undefined, 1], [NaN, 2], [-0, 3]]);
+        const iter = tiny.keys();
+        if (iter.next().value !== undefined || !tiny.delete(undefined) || tiny.has(undefined))
+            throw Error('deleted iterator entry');
+        tiny.set(undefined, 4).set('fourth', 5);
+        const rest = [...iter];
+        rest.length === 4 && Number.isNaN(rest[0]) && Object.is(rest[1], 0) &&
+            rest[2] === undefined && rest[3] === 'fourth' && tiny.get(undefined) === 4 &&
+            tiny.get(NaN) === 2 && tiny.get(0) === 3 && tiny.size === 4
+    )JS");
+    check(R"JS(
         const map = new WeakMap(), set = new WeakSet(), token = {};
         let finalized = 0;
         const registry = new FinalizationRegistry(n => finalized += n);
