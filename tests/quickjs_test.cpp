@@ -6,6 +6,30 @@
 #include <string>
 
 namespace {
+void discarded_compiler_tables() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    JSMemoryUsage before{}, after{};
+    JS_ComputeMemoryUsage(rt, &before);
+    // Fail after accumulating sibling definitions, without creating bytecode.
+    // Repeated identifiers keep the atom table small across the parse.
+    std::string input = "[";
+    for (int i = 0; i < 4096; ++i)
+        input += "function(x,y){let a=x,b=y; if(a)return b; return a},";
+    input += "] + ;";
+    auto value = JS_Eval(ctx, input.data(), input.size(), "discard.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsException(value));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &after);
+    CHECK(after.js_func_count == before.js_func_count);
+    CHECK(after.malloc_size - before.malloc_size < 32768);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void collector_regions() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -930,6 +954,7 @@ void packed_positions() {
 }
 
 int main() {
+    discarded_compiler_tables();
     collector_regions();
     compiler_recovery();
     local_indices();

@@ -1,0 +1,68 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1982,8 +1982,10 @@
+ static inline uint32_t gc_id(JSGCObjectHeader *h)
+ {
+     JSMallocBlockHeader *b = js_rc(h);
+-    if (unlikely(b->block_size_idx & 0x80))
++    if (unlikely(b->block_size_idx & 0x80)) {
++        assert(standalone_region(b) != 0);
+         return standalone_region(b) << 9;
++    }
+     size_t offset = sizeof(JSArena) + (size_t)b->u.block_idx * arena_block_sizes[b->block_size_idx];
+     JSArena *ar = (JSArena *)((uint8_t *)b - offset);
+     offset += sizeof(*b);
+@@ -2129,7 +2131,8 @@
+         if (b == arena_zero_block(rt)) {
+             /* nothing to do */
+         } else {
+-            release_region(rt, standalone_region(b));
++            if (standalone_region(b))
++                release_region(rt, standalone_region(b));
+             rt->mf.js_free(rt->malloc_state.opaque, b);
+         }
+     } else {
+@@ -2190,7 +2193,8 @@
+                                    sizeof(JSMallocBlockHeader) + size);
+             if (!nb)
+                 return NULL;
+-            rt->arena_state.regions[standalone_region(nb)].base = nb->user_data;
++            if (standalone_region(nb))
++                rt->arena_state.regions[standalone_region(nb)].base = nb->user_data;
+             return nb->user_data;
+         }
+     } else {
+@@ -2258,7 +2262,23 @@
+     }
+ }
+ 
+-static void *calloc_blocks(JSRuntime *rt, size_t count, size_t size, bool standalone)
++/* Parser definitions and temporary compiler tables never enter the GC
++   lists. Give them standalone headers with region zero so their high-water
++   count does not size the runtime's permanent region table. They still use
++   the same allocation limit, accounting, realloc and free paths. */
++static void *calloc_compile_storage(JSRuntime *rt, size_t size)
++{
++    JSMallocBlockHeader *b;
++    if (size > SIZE_MAX - sizeof(*b))
++        return NULL;
++    b = rt->mf.js_calloc(rt->malloc_state.opaque, 1, sizeof(*b) + size);
++    if (!b)
++        return NULL;
++    b->block_size_idx = 0x80;
++    return b->user_data;
++}
++
++static void *calloc_blocks(JSRuntime *rt, size_t count, size_t size, bool compiler_only)
+ {
+     void *ptr;
+     JSMallocState *s;
+@@ -2275,7 +2295,7 @@
+     if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
+         return NULL;
+ 
+-    ptr = standalone ? arena_large(rt, count * size, true) : js_arena_calloc(rt, count, size);
++    ptr = compiler_only ? calloc_compile_storage(rt, count * size) : js_arena_calloc(rt, count, size);
+     if (!ptr)
+         return NULL;
+ 
