@@ -197,6 +197,16 @@ void closure_storage() {
         if (shared.a(1) !== 6 || shared['29k']() !== 29) return false;
         class Parent { get n() { return shared.b(1); } }
         class Child extends Parent { get n() { return super.n + shared.a(1); } }
+        function scoped(x, y = eval('x + 1')) {
+            const z = y * 2;
+            let read;
+            {
+                let x = z + 3;
+                read = eval('() => ++x + y');
+            }
+            return eval('x + z') + read() + read();
+        }
+        if (scoped(2) !== 35) return false;
         function* suspended(x) { yield () => ++x; return x; }
         const iterator = suspended(6), increment = iterator.next().value;
         return new Child().n === 16 && increment() === 7 && iterator.next().value === 7 && increment() === 8;

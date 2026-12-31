@@ -1,0 +1,267 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -818,8 +818,6 @@
+                             allocated immediately after it). */
+ } JSVarKindEnum;
+ 
+-/* XXX: could use a different structure in bytecode functions to save
+-   memory */
+ typedef struct JSVarDef {
+     JSAtom var_name;
+     /* index into fd->scopes of this variable lexical scope */
+@@ -850,6 +848,34 @@
+                           the constant pool for hoisted function
+                           definition */
+ } JSVarDef;
++
++/* The hoisting pool index and private-field parser state expire once
++   bytecode is emitted. Keep full scope indices for direct eval and I/O. */
++typedef struct JSLocal {
++    JSAtom var_name;
++    int scope_level;
++    int scope_next;
++    uint8_t is_const : 1;
++    uint8_t is_lexical : 1;
++    uint8_t is_captured : 1;
++    uint8_t var_kind : 4;
++    uint16_t var_ref_idx;
++} JSLocal;
++
++static void store_locals(JSLocal *dest, const JSVarDef *src, int count)
++{
++    for (int i = 0; i < count; i++) {
++        dest[i].var_name = src[i].var_name;
++        dest[i].scope_level = src[i].scope_level;
++        dest[i].scope_next = src[i].scope_next;
++        dest[i].is_const = src[i].is_const;
++        dest[i].is_lexical = src[i].is_lexical;
++        dest[i].is_captured = src[i].is_captured;
++        dest[i].var_kind = src[i].var_kind;
++        if (src[i].is_captured)
++            dest[i].var_ref_idx = src[i].var_ref_idx;
++    }
++}
+ 
+ /* for the encoding of the pc2line table */
+ #define PC2LINE_BASE     (-1)
+@@ -926,14 +952,14 @@
+     return (JSValue *)((uint8_t *)b + BC_POOL_OFFSET);
+ }
+ 
+-static inline JSVarDef *bc_locals(JSFunctionBytecode *b)
+-{
+-    return b->has_vardefs ? (JSVarDef *)(bc_pool(b) + b->cpool_count) : NULL;
++static inline JSLocal *bc_locals(JSFunctionBytecode *b)
++{
++    return b->has_vardefs ? (JSLocal *)(bc_pool(b) + b->cpool_count) : NULL;
+ }
+ 
+ static inline JSClosureVar *bc_closures(JSFunctionBytecode *b)
+ {
+-    JSVarDef *vars = (JSVarDef *)(bc_pool(b) + b->cpool_count);
++    JSLocal *vars = (JSLocal *)(bc_pool(b) + b->cpool_count);
+     if (b->has_vardefs)
+         vars += b->arg_count + b->var_count;
+     return (JSClosureVar *)vars;
+@@ -7667,7 +7693,7 @@
+     memory_used_count = 0;
+     js_func_size = sizeof(*b);
+     if (b->has_vardefs) {
+-        js_func_size += (b->arg_count + b->var_count) * sizeof(JSVarDef);
++        js_func_size += (b->arg_count + b->var_count) * sizeof(JSLocal);
+     }
+     if (b->cpool_count) {
+         js_func_size += b->cpool_count * sizeof(JSValue);
+@@ -17718,7 +17744,7 @@
+     JSVarRef *var_ref;
+     JSValue *pvalue;
+     int var_ref_idx;
+-    JSVarDef *vd;
++    JSLocal *vd;
+ 
+     p = JS_VALUE_GET_OBJ(sf->cur_func);
+     b = p->u.func.function_bytecode;
+@@ -33597,7 +33623,10 @@
+                            const LabelSlot *label_slots, JSFunctionBytecode *b,
+                            int start_pos)
+ {
++    const JSLocal *locals = b ? bc_locals(b) : NULL;
+     const JSOpCode *oi;
++    if (b && !locals)
++        arg_count = var_count = 0;
+     int pos, pos_next, op, size, idx, addr, line, line1, in_source;
+     uint8_t *bits = js_mallocz(ctx, len * sizeof(*bits));
+     bool use_short_opcodes = (b != NULL);
+@@ -33818,9 +33847,9 @@
+             if (op == OP_get_loc0_loc1) {
+                 printf(" 0, 1 ; ");
+                 if (var_count > 0)
+-                    print_atom(ctx, vars[0].var_name);
++                    print_atom(ctx, locals ? locals[arg_count + 0].var_name : vars[0].var_name);
+                 if (var_count > 1)
+-                    print_atom(ctx, vars[1].var_name);
++                    print_atom(ctx, locals ? locals[arg_count + 1].var_name : vars[1].var_name);
+             } else {
+                 idx = (op - OP_get_loc0) % 4;
+                 goto has_loc;
+@@ -33834,7 +33863,7 @@
+         has_loc:
+             printf(" %-4d ; ", idx);
+             if (idx < var_count) {
+-                print_atom(ctx, vars[idx].var_name);
++                print_atom(ctx, locals ? locals[arg_count + idx].var_name : vars[idx].var_name);
+             }
+             break;
+         case OP_FMT_none_arg:
+@@ -33845,7 +33874,7 @@
+         has_arg:
+             printf(" %-4d ; ", idx);
+             if (idx < arg_count) {
+-                print_atom(ctx, args[idx].var_name);
++                print_atom(ctx, locals ? locals[idx].var_name : args[idx].var_name);
+             }
+             break;
+         case OP_FMT_none_var_ref:
+@@ -33880,14 +33909,8 @@
+                                                  JSFunctionBytecode *b,
+                                                  int start_pos)
+ {
+-    JSVarDef *args, *vars;
+-
+-    args = vars = bc_locals(b);
+-    if (vars)
+-        vars = &vars[b->arg_count];
+-
+     dump_byte_code(ctx, /*pass*/3, pc, short_opcode_info(*pc).size,
+-                   args, b->arg_count, vars, b->var_count,
++                   NULL, b->arg_count, NULL, b->var_count,
+                    bc_closures(b), b->closure_var_count,
+                    bc_pool(b), b->cpool_count,
+                    NULL, b->line_num,
+@@ -33981,7 +34004,7 @@
+     if (b->var_count && bc_locals(b)) {
+         printf("  locals:\n");
+         for(i = 0; i < b->var_count; i++) {
+-            JSVarDef *vd = &bc_locals(b)[b->arg_count + i];
++            JSLocal *vd = &bc_locals(b)[b->arg_count + i];
+             printf("%5d: %s %s", i,
+                    vd->var_kind == JS_VAR_CATCH ? "catch" :
+                    (vd->var_kind == JS_VAR_FUNCTION_DECL ||
+@@ -34041,8 +34064,7 @@
+         op += short_opcode_info(*op).size;
+     printf("  opcodes: %d\n", i);
+     dump_byte_code(ctx, 3, b->byte_code_buf, b->byte_code_len,
+-                   bc_locals(b), b->arg_count,
+-                   bc_locals(b) ? bc_locals(b) + b->arg_count : NULL, b->var_count,
++                   NULL, b->arg_count, NULL, b->var_count,
+                    bc_closures(b), b->closure_var_count,
+                    bc_pool(b), b->cpool_count,
+                    b->source, b->line_num, NULL, b, 0);
+@@ -34971,14 +34993,14 @@
+ }
+ 
+ /* XXX: should handle the argument scope generically */
+-static bool is_var_in_arg_scope(const JSVarDef *vd)
+-{
+-    return (vd->var_name == JS_ATOM_home_object ||
+-            vd->var_name == JS_ATOM_this_active_func ||
+-            vd->var_name == JS_ATOM_new_target ||
+-            vd->var_name == JS_ATOM_this ||
+-            vd->var_name == JS_ATOM__arg_var_ ||
+-            vd->var_kind == JS_VAR_FUNCTION_NAME);
++static bool is_var_in_arg_scope(JSAtom name, int kind)
++{
++    return (name == JS_ATOM_home_object ||
++            name == JS_ATOM_this_active_func ||
++            name == JS_ATOM_new_target ||
++            name == JS_ATOM_this ||
++            name == JS_ATOM__arg_var_ ||
++            kind == JS_VAR_FUNCTION_NAME);
+ }
+ 
+ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -35105,7 +35127,7 @@
+             for(i = 0; i < fd->var_count; i++) {
+                 vd = &fd->vars[i];
+                 /* do not close top level last result */
+-                if (vd->scope_level == 0 && is_var_in_arg_scope(vd)) {
++                if (vd->scope_level == 0 && is_var_in_arg_scope(vd->var_name, vd->var_kind)) {
+                     capture_var(fd, vd);
+                     get_closure_var(ctx, s, fd,
+                                     JS_CLOSURE_LOCAL, i, vd->var_name, false,
+@@ -35129,7 +35151,7 @@
+ }
+ 
+ static void set_closure_from_var(JSContext *ctx, JSClosureVar *cv,
+-                                 JSVarDef *vd, int var_idx)
++                                 JSLocal *vd, int var_idx)
+ {
+     cv->closure_type = JS_CLOSURE_LOCAL;
+     cv->is_const = vd->is_const;
+@@ -35145,7 +35167,7 @@
+                                              JSFunctionBytecode *b, int scope_idx)
+ {
+     int i, count;
+-    JSVarDef *vd;
++    JSLocal *vd;
+     bool is_arg_scope;
+ 
+     count = b->arg_count + b->var_count + b->closure_var_count;
+@@ -35191,7 +35213,7 @@
+         /* only add pseudo variables */
+         for(i = 0; i < b->var_count; i++) {
+             vd = &bc_locals(b)[b->arg_count + i];
+-            if (vd->scope_level == 0 && is_var_in_arg_scope(vd)) {
++            if (vd->scope_level == 0 && is_var_in_arg_scope(vd->var_name, vd->var_kind)) {
+                 JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
+                 set_closure_from_var(ctx, cv, vd, i);
+             }
+@@ -37566,7 +37588,7 @@
+ 
+     cpool_offset = BC_POOL_OFFSET;
+     function_size = cpool_offset + fd->cpool_count * sizeof(*fd->cpool);
+-    function_size += (fd->arg_count + fd->var_count) * sizeof(JSVarDef);
++    function_size += (fd->arg_count + fd->var_count) * sizeof(JSLocal);
+     function_size += fd->closure_var_count * sizeof(*fd->closure_var);
+     byte_code_offset = function_size;
+     function_size += fd->byte_code.size;
+@@ -37591,10 +37613,8 @@
+     b->func_name = fd->func_name;
+     if (fd->arg_count + fd->var_count > 0) {
+         b->has_vardefs = true;
+-        if (fd->arg_count > 0)
+-            memcpy(bc_locals(b), fd->args, fd->arg_count * sizeof(fd->args[0]));
+-        if (fd->var_count > 0)
+-            memcpy(bc_locals(b) + fd->arg_count, fd->vars, fd->var_count * sizeof(fd->vars[0]));
++        store_locals(bc_locals(b), fd->args, fd->arg_count);
++        store_locals(bc_locals(b) + fd->arg_count, fd->vars, fd->var_count);
+         b->var_count = fd->var_count;
+         b->arg_count = fd->arg_count;
+         b->defined_arg_count = fd->defined_arg_count;
+@@ -39359,7 +39379,7 @@
+         /* XXX: this field is redundant */
+         bc_put_leb128(s, b->arg_count + b->var_count);
+         for(i = 0; i < b->arg_count + b->var_count; i++) {
+-            JSVarDef *vd = &bc_locals(b)[i];
++            JSLocal *vd = &bc_locals(b)[i];
+             bc_put_atom(s, vd->var_name);
+             bc_put_leb128(s, vd->scope_level);
+             bc_put_leb128(s, vd->scope_next + 1);
+@@ -40312,7 +40332,7 @@
+     }
+     bc.has_vardefs = local_count != 0;
+     function_size = cpool_offset + bc.cpool_count * sizeof(JSValue);
+-    function_size += local_count * sizeof(JSVarDef);
++    function_size += local_count * sizeof(JSLocal);
+     function_size += bc.closure_var_count * sizeof(JSClosureVar);
+     byte_code_offset = function_size;
+     function_size += bc.byte_code_len;
+@@ -40347,7 +40367,7 @@
+         bc_read_trace(s, "vars {\n");
+         bc_read_trace(s, "off flags scope name\n");
+         for(i = 0; i < local_count; i++) {
+-            JSVarDef *vd = &bc_locals(b)[i];
++            JSLocal *vd = &bc_locals(b)[i];
+             if (bc_get_atom(s, &vd->var_name))
+                 goto fail;
+             if (bc_get_leb128_int(s, &vd->scope_level))
