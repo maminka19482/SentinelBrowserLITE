@@ -207,6 +207,29 @@ void closure_storage() {
             return eval('x + z') + read() + read();
         }
         if (scoped(2) !== 35) return false;
+        // Cross the inline capture boundary with and without a home object.
+        function factory(x, y, z) {
+            const base = { get offset() { return this.value; } };
+            return {
+                __proto__: base, value: 10,
+                pair: () => ++x + y,
+                triple: () => x + y + z,
+                method() { return super.offset + ++x + y + z; },
+                *steps() { yield super.offset + x; yield ++y + z; }
+            };
+        }
+        const first = factory(1, 2, 3), second = factory(4, 5, 6);
+        const steps = first.steps();
+        if (steps.next().value !== 11 || first.pair() !== 4 || first.method() !== 18 ||
+            steps.next().value !== 6 || first.triple() !== 9 || second.method() !== 26) return false;
+        class Branded {
+            #sum() { return first.triple() + second.pair(); }
+            read() { return this.#sum(); }
+        }
+        if (new Branded().read() !== 20) return false;
+        try { Branded.prototype.read.call({}); return false; } catch (error) {
+            if (!(error instanceof TypeError)) return false;
+        }
         function* suspended(x) { yield () => ++x; return x; }
         const iterator = suspended(6), increment = iterator.next().value;
         return new Child().n === 16 && increment() === 7 && iterator.next().value === 7 && increment() === 8;

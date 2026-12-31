@@ -1,0 +1,261 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1244,7 +1244,6 @@
+         struct { /* JS_CLASS_BYTECODE_FUNCTION: 12/24 bytes */
+             /* also used by JS_CLASS_GENERATOR_FUNCTION, JS_CLASS_ASYNC_FUNCTION and JS_CLASS_ASYNC_GENERATOR_FUNCTION */
+             struct JSFunctionBytecode *function_bytecode;
+-            JSVarRef **var_refs;
+             JSObject *home_object; /* for 'super' access */
+         } func;
+         struct { /* JS_CLASS_C_FUNCTION: 12/20 bytes */
+@@ -1281,8 +1280,36 @@
+         JSRegExp regexp;    /* JS_CLASS_REGEXP: 8/16 bytes */
+         JSValue object_data;    /* for JS_SetObjectData(): 8/16/16 bytes */
+     } u;
+-    /* byte sizes: 40/48/72 */
+ };
++
++/* The fixed object union has room after the bytecode pointer. Reserve a
++   home object only for methods that need one. The contiguous reference
++   vector starts in the remaining space and may extend past the union. */
++static inline size_t closure_offset(const JSFunctionBytecode *b)
++{
++    return offsetof(JSObject, u.func.home_object) +
++        (b->need_home_object ? sizeof(JSObject *) : 0);
++}
++
++static inline uint32_t extra_capture_slots(const JSFunctionBytecode *b)
++{
++    size_t slots = (sizeof(JSObject) - closure_offset(b)) / sizeof(JSVarRef *);
++    return b->closure_var_count > slots ? (uint32_t)(b->closure_var_count - slots) : 0;
++}
++
++static inline JSVarRef **function_refs(JSObject *p)
++{
++    JSFunctionBytecode *b = p->u.func.function_bytecode;
++    if (!b || !b->closure_var_count)
++        return NULL;
++    return (JSVarRef **)((uint8_t *)p + closure_offset(b));
++}
++
++static inline JSObject *function_home(JSObject *p)
++{
++    JSFunctionBytecode *b = p->u.func.function_bytecode;
++    return b && b->need_home_object ? p->u.func.home_object : NULL;
++}
+
+ typedef struct JSCallSiteData {
+     JSValue filename;
+@@ -6593,7 +6620,7 @@
+         return;
+     b = p->u.func.function_bytecode;
+     if (b->need_home_object) {
+-        p1 = p->u.func.home_object;
++        p1 = function_home(p);
+         if (p1) {
+             JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, p1));
+         }
+@@ -7110,17 +7137,17 @@
+     JSVarRef **var_refs;
+     int i;
+
+-    p1 = p->u.func.home_object;
++    p1 = function_home(p);
+     if (p1) {
+         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, p1));
+     }
+     b = p->u.func.function_bytecode;
+     if (b) {
+-        var_refs = p->u.func.var_refs;
++        var_refs = function_refs(p);
+         if (var_refs) {
+             for(i = 0; i < b->closure_var_count; i++)
+                 free_var_ref(rt, var_refs[i]);
+-            /* The vector itself follows the function object. */
++            /* The vector belongs to the function allocation. */
+         }
+         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+     }
+@@ -7130,12 +7157,12 @@
+                                       JS_MarkFunc *mark_func)
+ {
+     JSObject *p = JS_VALUE_GET_OBJ(val);
+-    JSVarRef **var_refs = p->u.func.var_refs;
++    JSVarRef **var_refs = function_refs(p);
+     JSFunctionBytecode *b = p->u.func.function_bytecode;
+     int i;
+
+-    if (p->u.func.home_object) {
+-        JS_MarkValue(rt, JS_MKPTR(JS_TAG_OBJECT, p->u.func.home_object),
++    if (function_home(p)) {
++        JS_MarkValue(rt, JS_MKPTR(JS_TAG_OBJECT, function_home(p)),
+                      mark_func);
+     }
+     if (b) {
+@@ -7239,7 +7266,6 @@
+     /* fail safe */
+     p->class_id = 0;
+     p->u.opaque = NULL;
+-    p->u.func.var_refs = NULL;
+     p->u.func.home_object = NULL;
+
+     remove_gc_object(&p->header);
+@@ -7885,10 +7911,10 @@
+         case JS_CLASS_BYTECODE_FUNCTION: /* u.func */
+             {
+                 JSFunctionBytecode *b = p->u.func.function_bytecode;
+-                JSVarRef **var_refs = p->u.func.var_refs;
++                JSVarRef **var_refs = function_refs(p);
+                 /* home_object: object will be accounted for in list scan */
+                 if (var_refs) {
+-                    hp->js_func_size += b->closure_var_count * sizeof(*var_refs);
++                    hp->js_func_size += extra_capture_slots(b) * sizeof(*var_refs);
+                     for (i = 0; i < b->closure_var_count; i++) {
+                         if (var_refs[i]) {
+                             double ref_count = JS_REF_COUNT(var_refs[i]);
+@@ -9646,7 +9672,7 @@
+     p1 = JS_VALUE_GET_OBJ(func);
+     if (!js_class_has_bytecode(p1->class_id))
+         goto not_obj;
+-    home_obj = p1->u.func.home_object;
++    home_obj = function_home(p1);
+     if (!home_obj)
+         goto not_obj;
+     prs = find_own_property(&pr, home_obj, JS_ATOM_Private_brand);
+@@ -15094,15 +15120,15 @@
+         JSFunctionBytecode *b = p->u.func.function_bytecode;
+         JSVarRef **var_refs;
+         if (b->closure_var_count) {
+-            var_refs = p->u.func.var_refs;
++            var_refs = function_refs(p);
+             printf(" Closure:");
+             for(i = 0; i < b->closure_var_count; i++) {
+                 printf(" ");
+                 JS_DumpValue(rt, var_refs[i]->value);
+             }
+-            if (p->u.func.home_object) {
++            if (function_home(p)) {
+                 printf(" HomeObject: ");
+-                JS_DumpValue(rt, JS_MKPTR(JS_TAG_OBJECT, p->u.func.home_object));
++                JS_DumpValue(rt, JS_MKPTR(JS_TAG_OBJECT, function_home(p)));
+             }
+         }
+     }
+@@ -17821,12 +17847,10 @@
+     p = JS_VALUE_GET_OBJ(func_obj);
+     p->u.func.function_bytecode = b;
+     p->u.func.home_object = NULL;
+-    p->u.func.var_refs = NULL;
+     if (b->closure_var_count) {
+-        var_refs = (JSVarRef **)(p + 1);
++        var_refs = function_refs(p);
+         /* Marking and partial finalization must see NULL for unbound slots. */
+         memset(var_refs, 0, sizeof(var_refs[0]) * b->closure_var_count);
+-        p->u.func.var_refs = var_refs;
+         for(i = 0; i < b->closure_var_count; i++) {
+             JSClosureVar *cv = &bc_closures(b)[i];
+             JSVarRef *var_ref;
+@@ -17921,7 +17945,7 @@
+     JS_DupContext(ctx);
+     return new_object_with_captures(ctx, js_dup_shape(ctx->anonymous_shape),
+                                     JS_CLASS_BYTECODE_FUNCTION, slots,
+-                                    b->closure_var_count, true);
++                                    extra_capture_slots(b), true);
+ }
+
+ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
+@@ -17940,7 +17964,7 @@
+         func_obj = new_anonymous_constructor(ctx, b);
+     else
+         func_obj = new_object_proto_class(ctx, ctx->class_proto[class_id], class_id,
+-                                          b->closure_var_count);
++                                          extra_capture_slots(b));
+     if (JS_IsException(func_obj)) {
+         JS_FreeValue(ctx, bfunc);
+         return JS_EXCEPTION;
+@@ -18033,7 +18057,7 @@
+     b = JS_VALUE_GET_PTR(bfunc);
+     assert(b->func_kind == JS_FUNC_NORMAL);
+     ctor = new_object_proto_class(ctx, parent_class, JS_CLASS_BYTECODE_FUNCTION,
+-                                  b->closure_var_count);
++                                  extra_capture_slots(b));
+     if (JS_IsException(ctor))
+         goto fail;
+     ctor = js_closure2(ctx, ctor, b, cur_var_refs, sf);
+@@ -18382,7 +18406,7 @@
+             p = JS_VALUE_GET_OBJ(sf->cur_func);
+             b = p->u.func.function_bytecode;
+             ctx = b->realm;
+-            var_refs = p->u.func.var_refs;
++            var_refs = function_refs(p);
+             local_buf = arg_buf = sf->arg_buf;
+             var_buf = sf->var_buf;
+             stack_buf = sf->var_buf + b->var_count;
+@@ -18429,7 +18453,7 @@
+     arg_buf = (JSValue *)argv;
+     sf->arg_count = argc;
+     sf->cur_func = unsafe_unconst(func_obj);
+-    var_refs = p->u.func.var_refs;
++    var_refs = function_refs(p);
+
+     local_buf = alloca(alloca_size);
+     if (unlikely(arg_allocated_size)) {
+@@ -18626,7 +18650,7 @@
+                 case OP_SPECIAL_OBJECT_HOME_OBJECT:
+                     {
+                         JSObject *p1;
+-                        p1 = p->u.func.home_object;
++                        p1 = function_home(p);
+                         if (unlikely(!p1))
+                             *sp++ = JS_UNDEFINED;
+                         else
+@@ -31402,7 +31426,7 @@
+
+     if (!var_ref) {
+         JSObject *p = JS_VALUE_GET_OBJ(m->func_obj);
+-        var_ref = p->u.func.var_refs[me->u.local.var_idx];
++        var_ref = function_refs(p)[me->u.local.var_idx];
+     }
+     if (var_ref)
+         return var_ref;
+@@ -31801,7 +31825,7 @@
+     bfunc = m->func_obj;
+     b = JS_VALUE_GET_PTR(bfunc);
+     func_obj = new_object_proto_class(ctx, ctx->function_proto,
+-                                      JS_CLASS_BYTECODE_FUNCTION, b->closure_var_count);
++                                      JS_CLASS_BYTECODE_FUNCTION, extra_capture_slots(b));
+     if (JS_IsException(func_obj))
+         return -1;
+
+@@ -31809,12 +31833,10 @@
+     p->u.func.function_bytecode = b;
+     JS_REF_COUNT(b)++;
+     p->u.func.home_object = NULL;
+-    p->u.func.var_refs = NULL;
+     if (b->closure_var_count) {
+-        var_refs = (JSVarRef **)(p + 1);
++        var_refs = function_refs(p);
+         /* Marking and partial finalization must see NULL for unbound slots. */
+         memset(var_refs, 0, sizeof(var_refs[0]) * b->closure_var_count);
+-        p->u.func.var_refs = var_refs;
+
+         /* create the global variables. The other variables are
+            imported from other modules */
+@@ -31979,7 +32001,7 @@
+
+     if (!is_c_module) {
+         p = JS_VALUE_GET_OBJ(m->func_obj);
+-        var_refs = p->u.func.var_refs;
++        var_refs = function_refs(p);
+
+         for(i = 0; i < m->import_entries_count; i++) {
+             mi = &m->import_entries[i];
+@@ -38717,7 +38739,7 @@
+         p = JS_VALUE_GET_OBJ(sf->cur_func);
+         assert(js_class_has_bytecode(p->class_id));
+         b = p->u.func.function_bytecode;
+-        var_refs = p->u.func.var_refs;
++        var_refs = function_refs(p);
+         is_strict_mode = b->is_strict_mode;
+     } else {
+         sf = NULL;
