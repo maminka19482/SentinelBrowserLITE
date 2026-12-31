@@ -1,0 +1,67 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -22648,7 +22648,8 @@
+     JSAtom func_name; /* JS_ATOM_NULL if no name */
+
+     JSVarDef *vars;
+-    uint32_t *vars_htab; // indexes into vars[]
++    /* add_var limits indices to 0..65534. UINT16_MAX marks empty slots. */
++    uint16_t *vars_htab;
+     int var_size; /* allocated size for vars[] */
+     int var_count;
+     JSVarDef *args;
+@@ -24568,8 +24569,10 @@
+ // must be resized
+ static int update_var_htab(JSContext *ctx, JSFunctionDef *fd)
+ {
+-    uint32_t i, j, k, m, *p;
+-
++    uint32_t i, j, k, m;
++    uint16_t *p;
++
++    _Static_assert(JS_MAX_LOCAL_VARS <= UINT16_MAX, "local index overflow");
+     if (fd->var_count < 27) // 27 + 27/5 == 32
+         return 0;
+     k = fd->var_count - 1;
+@@ -24581,7 +24584,7 @@
+     if (!p)
+         return -1;
+     for (i = 0; i < m; i++)
+-        p[i] = UINT32_MAX;
++        p[i] = UINT16_MAX;
+     fd->vars_htab = p;
+     k = 0;
+     m--;
+@@ -24592,19 +24595,20 @@
+         j = 1;
+         for (;;) {
+             p = &fd->vars_htab[i & m];
+-            if (*p == UINT32_MAX)
++            if (*p == UINT16_MAX)
+                 break;
+             i += j;
+             j += 1; // quadratic probing
+         }
+-        *p = k++;
++        *p = (uint16_t)k++;
+     } while (k < (uint32_t)fd->var_count);
+     return 0;
+ }
+
+ static int find_var_htab(JSFunctionDef *fd, JSAtom var_name)
+ {
+-    uint32_t i, j, m, *p;
++    uint32_t i, j, m;
++    uint16_t *p;
+
+     i = hash32(var_name);
+     j = 1;
+@@ -24612,7 +24616,7 @@
+     m = UINT32_MAX >> clz32(m);
+     for (;;) {
+         p = &fd->vars_htab[i & m];
+-        if (*p == UINT32_MAX)
++        if (*p == UINT16_MAX)
+             return -1;
+         if (fd->vars[*p].var_name == var_name)
+             return *p;

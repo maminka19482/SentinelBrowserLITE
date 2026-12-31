@@ -6,6 +6,34 @@
 #include <string>
 
 namespace {
+void local_indices() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // A full local table needs 131072 hash slots. Redeclaring its last
+    // variable must find index 65534 without allocating another local.
+    std::string source = "function many(){var x0";
+    for (int i = 1; i < 65535; ++i) source += ",x" + std::to_string(i);
+    source += ";var x0,x26,x32768,x65534;return x65534}";
+    auto compile = [&] {
+        return JS_Eval(ctx, source.data(), source.size(), "locals.js",
+                       JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    };
+    auto code = compile();
+    CHECK(!JS_IsException(code));
+    JS_FreeValue(ctx, code);
+    source.insert(source.find(";return"), ",overflow");
+    CHECK(JS_IsException(compile()));
+    auto error = JS_GetException(ctx);
+    auto message = JS_ToCString(ctx, error);
+    CHECK(message && std::string_view(message).find("too many variables") != std::string_view::npos);
+    JS_FreeCString(ctx, message);
+    JS_FreeValue(ctx, error);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void weak_targets() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -498,6 +526,39 @@ void debug_positions(bool large) {
     JS_FreeRuntime(rt);
 }
 
+void disposal_labels() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    const std::string input = R"JS(
+        let log = "";
+        function resource(id) {
+            return { [Symbol.dispose]() { log += id; } };
+        }
+        function run() {
+            using outer = resource("a");
+            try {
+                using first = resource("b"), second = resource("c");
+                throw 42;
+            } catch (e) {
+                log += e;
+            }
+            for (using item of [resource("d"), resource("e")]) {
+                log += ".";
+            }
+            for (using once = resource("f"); false;) {}
+            return 1;
+        }
+        run() === 1 && log === "cb42.d.efa"
+    )JS";
+    auto result = JS_Eval(ctx, input.data(), input.size(), "using.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+    JS_FreeValue(ctx, result);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void forward_label_chains() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -574,6 +635,7 @@ void packed_positions() {
 }
 
 int main() {
+    local_indices();
     weak_targets();
     value_roundtrips();
     property_transitions();
@@ -587,6 +649,7 @@ int main() {
     packed_positions();
     single_function_checkpoints();
     branch_offsets();
+    disposal_labels();
     forward_label_chains();
     module_validation();
     debug_positions(false);

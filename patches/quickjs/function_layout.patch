@@ -1,0 +1,39 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -22671,12 +22671,12 @@
+     int home_object_var_idx;
+
+     int scope_level;    /* index into fd->scopes if the current lexical scope */
++    int body_scope; /* scope of the body of the function or eval */
+     int scope_first;    /* index into vd->vars of first lexically scoped variable */
+     int scope_size;     /* allocated size of fd->scopes array */
+     int scope_count;    /* number of entries used in the fd->scopes array */
+     JSVarScope *scopes;
+     JSVarScope def_scope_array[4];
+-    int body_scope; /* scope of the body of the function or eval */
+
+     int global_var_count;
+     int global_var_size;
+@@ -22684,7 +22684,6 @@
+     JSDeclIndex *declarations; /* globals during parsing, then module bindings */
+
+     DynBuf byte_code;
+-    int last_opcode_pos; /* -1 if no last opcode */
+
+     LabelSlot *label_slots;
+     int label_size; /* allocated size for label_slots[] */
+@@ -22707,12 +22706,13 @@
+     JSAtom filename;
+     int line_num;
+     int col_num;
++    int last_opcode_pos; /* -1 if no last opcode */
+
+     const char *source_start; /* borrowed during parsing only */
+     JSFunctionSource *source_owner;
+-    int source_offset;
+     char *source;  /* raw source, utf-8 encoded */
+     int source_len;
++    int source_offset;
+
+     JSModuleDef *module; /* != NULL when parsing a module */
+ } JSFunctionDef;

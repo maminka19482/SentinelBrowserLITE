@@ -1,0 +1,137 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -797,7 +797,6 @@
+     unsigned int has_using : 1; /* scope has using declarations */
+     unsigned int is_await_using : 1; /* scope has await using declarations */
+     int using_label_catch; /* label for catch handler (-1 if none) */
+-    int using_label_end;   /* label for end of disposal block (-1 if none) */
+ } JSVarScope;
+
+ typedef enum {
+@@ -24485,6 +24484,24 @@
+     return label;
+ }
+
++/* Allocate disposal labels consecutively so ordinary scopes only need
++   one slot for the pair. Publish neither label if allocation fails. */
++static int new_using_labels(JSParseState *s, JSVarScope *scope)
++{
++    int first = new_label(s);
++    if (first < 0 || new_label(s) < 0)
++        return -1;
++    scope->using_label_catch = first;
++    scope->has_using = 1;
++    return 0;
++}
++
++static int using_end_label(const JSVarScope *scope)
++{
++    assert(scope->has_using && scope->using_label_catch >= 0);
++    return scope->using_label_catch + 1;
++}
++
+ /* don't update the last opcode and don't emit line number info */
+ static void emit_label_raw(JSParseState *s, int label)
+ {
+@@ -24824,7 +24841,6 @@
+         fd->scopes[scope].has_using = 0;
+         fd->scopes[scope].is_await_using = 0;
+         fd->scopes[scope].using_label_catch = -1;
+-        fd->scopes[scope].using_label_end = -1;
+         emit_op(s, OP_enter_scope);
+         emit_u16(s, scope);
+         return fd->scope_level = scope;
+@@ -29208,7 +29224,7 @@
+         }
+         if (has_using_be) {
+             int label_catch = fd->scopes[scope_level].using_label_catch;
+-            int label_end = fd->scopes[scope_level].using_label_end;
++            int label_end = using_end_label(&fd->scopes[scope_level]);
+
+             pop_break_entry(fd);
+
+@@ -29307,13 +29323,8 @@
+                         bool is_await = (parse_flags & PF_AWAIT_USING) != 0;
+
+                         if (!fd->scopes[fd->scope_level].has_using) {
+-                            /* First 'using' in this scope: set up labels
+-                               for the catch handler and end of disposal */
+-                            fd->scopes[fd->scope_level].has_using = 1;
+-                            fd->scopes[fd->scope_level].using_label_catch =
+-                                new_label(s);
+-                            fd->scopes[fd->scope_level].using_label_end =
+-                                new_label(s);
++                            if (new_using_labels(s, &fd->scopes[fd->scope_level]))
++                                goto var_error;
+
+                             /* Emit OP_catch: push catch_offset on the value
+                                stack. If an exception occurs, control jumps
+@@ -29581,10 +29592,10 @@
+             emit_atom(s, var_name);
+             emit_u16(s, fd->scope_level);
+             if (tok == TOK_USING) {
+-                if (!fd->scopes[fd->scope_level].has_using) {
+-                    fd->scopes[fd->scope_level].has_using = 1;
+-                    fd->scopes[fd->scope_level].using_label_catch = new_label(s);
+-                    fd->scopes[fd->scope_level].using_label_end = new_label(s);
++                if (!fd->scopes[fd->scope_level].has_using &&
++                    new_using_labels(s, &fd->scopes[fd->scope_level])) {
++                    JS_FreeAtom(ctx, var_name);
++                    return -1;
+                 }
+                 if (is_await_using)
+                     fd->scopes[fd->scope_level].is_await_using = 1;
+@@ -29732,7 +29743,7 @@
+             emit_u16(s, using_scope_level);
+             emit_op(s, OP_using_dispose_end);
+             emit_goto(s, OP_goto,
+-                      fd->scopes[using_scope_level].using_label_end);
++                      using_end_label(&fd->scopes[using_scope_level]));
+         }
+
+         if (scope_has_using) {
+@@ -29741,7 +29752,7 @@
+             emit_u16(s, using_scope_level);
+             emit_op(s, OP_throw);
+
+-            emit_label(s, fd->scopes[using_scope_level].using_label_end);
++            emit_label(s, using_end_label(&fd->scopes[using_scope_level]));
+         }
+     }
+
+@@ -30230,7 +30241,7 @@
+
+             if (s->cur_func->scopes[for_scope_level].has_using) {
+                 int label_catch = s->cur_func->scopes[for_scope_level].using_label_catch;
+-                int label_end = s->cur_func->scopes[for_scope_level].using_label_end;
++                int label_end = using_end_label(&s->cur_func->scopes[for_scope_level]);
+
+                 /* Normal exit: drop catch_offset, dispose */
+                 emit_op(s, OP_drop);
+@@ -33498,7 +33509,6 @@
+     fd->scopes[0].has_using = 0;
+     fd->scopes[0].is_await_using = 0;
+     fd->scopes[0].using_label_catch = -1;
+-    fd->scopes[0].using_label_end = -1;
+     fd->scope_level = 0;  /* 0: var/arg scope */
+     fd->scope_first = -1;
+     fd->body_scope = -1;
+@@ -38402,7 +38412,7 @@
+
+         if (has_using_be) {
+             int label_catch = fd->scopes[fd->body_scope].using_label_catch;
+-            int label_end = fd->scopes[fd->body_scope].using_label_end;
++            int label_end = using_end_label(&fd->scopes[fd->body_scope]);
+
+             pop_break_entry(fd);
+
+@@ -38600,8 +38610,8 @@
+
+     if (has_using_be) {
+         int label_catch = fd->scopes[fd->body_scope].using_label_catch;
+-        int label_end = fd->scopes[fd->body_scope].using_label_end;
++        int label_end = using_end_label(&fd->scopes[fd->body_scope]);
+
+         pop_break_entry(fd);
+
+         if (js_is_live_code(s)) {
