@@ -137,12 +137,28 @@ void closure_storage() {
         const iterator = suspended(6), increment = iterator.next().value;
         return new Child().n === 16 && increment() === 7 && iterator.next().value === 7 && increment() === 8;
     })())JS";
+    // Preserve the constant pool, locals and captured bindings when rebuilding
+    // the packed tables from bytecode, including the stripped bridge format.
+    auto code = JS_Eval(ctx, source.c_str(), source.size(), "closures.js", JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(code));
     for (int i = 0; i < 8; ++i) {
-        auto result = JS_Eval(ctx, source.c_str(), source.size(), "closures.js", JS_EVAL_TYPE_GLOBAL);
+        auto program = JS_DupValue(ctx, code);
+        if (i % 2) {
+            const int flags = JS_WRITE_OBJ_BYTECODE | (i & 2 ? JS_WRITE_OBJ_STRIP_DEBUG : 0);
+            size_t size = 0;
+            auto* bytes = JS_WriteObject(ctx, &size, program, flags);
+            JS_FreeValue(ctx, program);
+            CHECK(bytes && size);
+            program = JS_ReadObject(ctx, bytes, size, JS_READ_OBJ_BYTECODE);
+            js_free(ctx, bytes);
+            CHECK(!JS_IsException(program));
+        }
+        auto result = JS_EvalFunction(ctx, program);
         CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
         JS_FreeValue(ctx, result);
         JS_RunGC(rt);
     }
+    JS_FreeValue(ctx, code);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }

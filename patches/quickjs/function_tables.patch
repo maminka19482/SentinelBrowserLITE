@@ -1,0 +1,475 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -884,12 +884,11 @@
+     uint8_t super_allowed : 1;
+     uint8_t arguments_allowed : 1;
+     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
++    uint8_t has_vardefs : 1; /* stripped bytecode may omit locals */
+     uint8_t inline_pc2line : 1; /* compiler only, never serialized */
+     uint8_t *byte_code_buf; /* (self pointer) */
+     int byte_code_len;
+     JSAtom func_name;
+-    JSVarDef *vardefs; /* arguments + local variables (arg_count + var_count) (self pointer) */
+-    JSClosureVar *closure_var; /* list of variables in the closure (self pointer) */
+     uint16_t arg_count;
+     uint16_t var_count;
+     uint16_t defined_arg_count; /* for length function property */
+@@ -898,7 +897,6 @@
+     uint16_t closure_var_count;
+     int cpool_count;
+     JSContext *realm; /* function realm */
+-    JSValue *cpool; /* constant pool (self pointer) */
+     JSAtom filename;
+     int line_num;
+     int col_num;
+@@ -908,6 +906,27 @@
+     char *source;
+     JSFunctionSource *source_owner;
+ } JSFunctionBytecode;
++
++/* Both compiler and bytecode reader pack these tables in order. */
++#define BC_POOL_OFFSET ((sizeof(JSFunctionBytecode) + 7) & ~(size_t)7)
++
++static inline JSValue *bc_pool(JSFunctionBytecode *b)
++{
++    return (JSValue *)((uint8_t *)b + BC_POOL_OFFSET);
++}
++
++static inline JSVarDef *bc_locals(JSFunctionBytecode *b)
++{
++    return b->has_vardefs ? (JSVarDef *)(bc_pool(b) + b->cpool_count) : NULL;
++}
++
++static inline JSClosureVar *bc_closures(JSFunctionBytecode *b)
++{
++    JSVarDef *vars = (JSVarDef *)(bc_pool(b) + b->cpool_count);
++    if (b->has_vardefs)
++        vars += b->arg_count + b->var_count;
++    return (JSClosureVar *)vars;
++}
+ 
+ typedef struct JSBoundFunction {
+     JSValue func_obj;
+@@ -7396,7 +7415,7 @@
+             JSFunctionBytecode *b = (JSFunctionBytecode *)gp;
+             int i;
+             for(i = 0; i < b->cpool_count; i++) {
+-                JS_MarkValue(rt, b->cpool[i], mark_func);
++                JS_MarkValue(rt, bc_pool(b)[i], mark_func);
+             }
+             if (b->realm)
+                 mark_func(rt, &b->realm->header);
+@@ -7622,18 +7641,18 @@
+ 
+     memory_used_count = 0;
+     js_func_size = sizeof(*b);
+-    if (b->vardefs) {
+-        js_func_size += (b->arg_count + b->var_count) * sizeof(*b->vardefs);
+-    }
+-    if (b->cpool) {
+-        js_func_size += b->cpool_count * sizeof(*b->cpool);
++    if (b->has_vardefs) {
++        js_func_size += (b->arg_count + b->var_count) * sizeof(JSVarDef);
++    }
++    if (b->cpool_count) {
++        js_func_size += b->cpool_count * sizeof(JSValue);
+         for (i = 0; i < b->cpool_count; i++) {
+-            JSValue val = b->cpool[i];
++            JSValue val = bc_pool(b)[i];
+             compute_value_size(val, hp);
+         }
+     }
+-    if (b->closure_var) {
+-        js_func_size += b->closure_var_count * sizeof(*b->closure_var);
++    if (b->closure_var_count) {
++        js_func_size += b->closure_var_count * sizeof(JSClosureVar);
+     }
+     if (b->byte_code_buf) {
+         hp->js_func_code_size += b->byte_code_len;
+@@ -8739,11 +8758,11 @@
+ {
+     JSAtom atom = JS_ATOM_NULL;
+     if (is_ref) {
+-        atom = b->closure_var[idx].var_name;
++        atom = bc_closures(b)[idx].var_name;
+     } else {
+         /* not present if the function is stripped and contains no eval() */
+-        if (b->vardefs)
+-            atom = b->vardefs[b->arg_count + idx].var_name;
++        if (b->has_vardefs)
++            atom = bc_locals(b)[b->arg_count + idx].var_name;
+     }
+     return JS_ThrowReferenceErrorUninitialized(ctx, atom);
+ }
+@@ -17678,10 +17697,10 @@
+     b = p->u.func.function_bytecode;
+ 
+     if (is_arg) {
+-        vd = &b->vardefs[var_idx];
++        vd = &bc_locals(b)[var_idx];
+         pvalue = &sf->arg_buf[var_idx];
+     } else {
+-        vd = &b->vardefs[b->arg_count + var_idx];
++        vd = &bc_locals(b)[b->arg_count + var_idx];
+         pvalue = &sf->var_buf[var_idx];
+     }
+ 
+@@ -17756,7 +17775,7 @@
+         memset(var_refs, 0, sizeof(var_refs[0]) * b->closure_var_count);
+         p->u.func.var_refs = var_refs;
+         for(i = 0; i < b->closure_var_count; i++) {
+-            JSClosureVar *cv = &b->closure_var[i];
++            JSClosureVar *cv = &bc_closures(b)[i];
+             JSVarRef *var_ref;
+             switch(cv->closure_type) {
+             case JS_CLOSURE_LOCAL:
+@@ -18056,7 +18075,7 @@
+     JSVarRef *var_ref;
+     int var_ref_idx;
+ 
+-    var_ref_idx = b->vardefs[b->arg_count + var_idx].var_ref_idx;
++    var_ref_idx = bc_locals(b)[b->arg_count + var_idx].var_ref_idx;
+     var_ref = sf->var_refs[var_ref_idx];
+     if (var_ref) {
+         close_var_ref(ctx->rt, var_ref);
+@@ -18411,7 +18430,7 @@
+             pc += 4;
+             BREAK;
+         CASE(OP_push_const):
+-            *sp++ = js_dup(b->cpool[get_u32(pc)]);
++            *sp++ = js_dup(bc_pool(b)[get_u32(pc)]);
+             pc += 4;
+             BREAK;
+         CASE(OP_push_minus1):
+@@ -18434,10 +18453,10 @@
+             pc += 2;
+             BREAK;
+         CASE(OP_push_const8):
+-            *sp++ = js_dup(b->cpool[*pc++]);
++            *sp++ = js_dup(bc_pool(b)[*pc++]);
+             BREAK;
+         CASE(OP_fclosure8):
+-            *sp++ = js_closure(ctx, js_dup(b->cpool[*pc++]), var_refs, sf);
++            *sp++ = js_closure(ctx, js_dup(bc_pool(b)[*pc++]), var_refs, sf);
+             if (unlikely(JS_IsException(sp[-1])))
+                 goto exception;
+             BREAK;
+@@ -18737,7 +18756,7 @@
+ 
+         CASE(OP_fclosure):
+             {
+-                JSValue bfunc = js_dup(b->cpool[get_u32(pc)]);
++                JSValue bfunc = js_dup(bc_pool(b)[get_u32(pc)]);
+                 pc += 4;
+                 *sp++ = js_closure(ctx, bfunc, var_refs, sf);
+                 if (unlikely(JS_IsException(sp[-1])))
+@@ -31739,7 +31758,7 @@
+         /* create the global variables. The other variables are
+            imported from other modules */
+         for(i = 0; i < b->closure_var_count; i++) {
+-            JSClosureVar *cv = &b->closure_var[i];
++            JSClosureVar *cv = &bc_closures(b)[i];
+             JSVarRef *var_ref;
+             if (cv->closure_type == JS_CLOSURE_MODULE_DECL) {
+                 var_ref = js_create_module_var(ctx, cv->is_lexical);
+@@ -33826,14 +33845,14 @@
+ {
+     JSVarDef *args, *vars;
+ 
+-    args = vars = b->vardefs;
++    args = vars = bc_locals(b);
+     if (vars)
+         vars = &vars[b->arg_count];
+ 
+     dump_byte_code(ctx, /*pass*/3, pc, short_opcode_info(*pc).size,
+                    args, b->arg_count, vars, b->var_count,
+-                   b->closure_var, b->closure_var_count,
+-                   b->cpool, b->cpool_count,
++                   bc_closures(b), b->closure_var_count,
++                   bc_pool(b), b->cpool_count,
+                    NULL, b->line_num,
+                    NULL, b, start_pos);
+ }
+@@ -33914,18 +33933,18 @@
+     str = JS_AtomGetStr(ctx, atom_buf, sizeof(atom_buf), b->func_name);
+     printf("function: %s%s\n", &"*"[b->func_kind != JS_FUNC_GENERATOR], str);
+     printf("  mode: %s\n", b->is_strict_mode ? "strict" : "sloppy");
+-    if (b->arg_count && b->vardefs) {
++    if (b->arg_count && bc_locals(b)) {
+         printf("  args:");
+         for(i = 0; i < b->arg_count; i++) {
+             printf(" %s", JS_AtomGetStr(ctx, atom_buf, sizeof(atom_buf),
+-                                        b->vardefs[i].var_name));
++                                        bc_locals(b)[i].var_name));
+         }
+         printf("\n");
+     }
+-    if (b->var_count && b->vardefs) {
++    if (b->var_count && bc_locals(b)) {
+         printf("  locals:\n");
+         for(i = 0; i < b->var_count; i++) {
+-            JSVarDef *vd = &b->vardefs[b->arg_count + i];
++            JSVarDef *vd = &bc_locals(b)[b->arg_count + i];
+             printf("%5d: %s %s", i,
+                    vd->var_kind == JS_VAR_CATCH ? "catch" :
+                    (vd->var_kind == JS_VAR_FUNCTION_DECL ||
+@@ -33941,7 +33960,7 @@
+     if (b->closure_var_count) {
+         printf("  closure vars:\n");
+         for(i = 0; i < b->closure_var_count; i++) {
+-            JSClosureVar *cv = &b->closure_var[i];
++            JSClosureVar *cv = &bc_closures(b)[i];
+             printf("%5d: %s %s",
+                    i,
+                    cv->is_const ? "const" :
+@@ -33985,10 +34004,10 @@
+         op += short_opcode_info(*op).size;
+     printf("  opcodes: %d\n", i);
+     dump_byte_code(ctx, 3, b->byte_code_buf, b->byte_code_len,
+-                   b->vardefs, b->arg_count,
+-                   b->vardefs ? b->vardefs + b->arg_count : NULL, b->var_count,
+-                   b->closure_var, b->closure_var_count,
+-                   b->cpool, b->cpool_count,
++                   bc_locals(b), b->arg_count,
++                   bc_locals(b) ? bc_locals(b) + b->arg_count : NULL, b->var_count,
++                   bc_closures(b), b->closure_var_count,
++                   bc_pool(b), b->cpool_count,
+                    b->source, b->line_num, NULL, b, 0);
+ #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PC2LINE
+     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PC2LINE))
+@@ -35103,7 +35122,7 @@
+         return -1;
+     /* Add lexical variables in scope at the point of evaluation */
+     for (i = scope_idx; i >= 0;) {
+-        vd = &b->vardefs[b->arg_count + i];
++        vd = &bc_locals(b)[b->arg_count + i];
+         if (vd->scope_level > 0) {
+             JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
+             set_closure_from_var(ctx, cv, vd, i);
+@@ -35115,7 +35134,7 @@
+         /* Add argument variables */
+         for(i = 0; i < b->arg_count; i++) {
+             JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
+-            vd = &b->vardefs[i];
++            vd = &bc_locals(b)[i];
+             cv->closure_type = JS_CLOSURE_ARG;
+             cv->is_const = false;
+             cv->is_lexical = false;
+@@ -35125,7 +35144,7 @@
+         }
+         /* Add local non lexical variables */
+         for(i = 0; i < b->var_count; i++) {
+-            vd = &b->vardefs[b->arg_count + i];
++            vd = &bc_locals(b)[b->arg_count + i];
+             if (vd->scope_level == 0 && vd->var_name != JS_ATOM__ret_) {
+                 JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
+                 set_closure_from_var(ctx, cv, vd, i);
+@@ -35134,7 +35153,7 @@
+     } else {
+         /* only add pseudo variables */
+         for(i = 0; i < b->var_count; i++) {
+-            vd = &b->vardefs[b->arg_count + i];
++            vd = &bc_locals(b)[b->arg_count + i];
+             if (vd->scope_level == 0 && is_var_in_arg_scope(vd)) {
+                 JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
+                 set_closure_from_var(ctx, cv, vd, i);
+@@ -35142,7 +35161,7 @@
+         }
+     }
+     for(i = 0; i < b->closure_var_count; i++) {
+-        JSClosureVar *cv0 = &b->closure_var[i];
++        JSClosureVar *cv0 = &bc_closures(b)[i];
+         JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
+         cv->closure_type = JS_CLOSURE_REF;
+         cv->is_const = cv0->is_const;
+@@ -37370,7 +37389,6 @@
+     struct list_head *el, *el1;
+     int stack_size, scope, idx;
+     size_t function_size, byte_code_offset, cpool_offset;
+-    size_t closure_var_offset, vardefs_offset;
+     bool inline_pc2line;
+ 
+     /* The second pass runs after lexing. Charge a function boundary
+@@ -37494,12 +37512,9 @@
+     if (!fd->source && fd->source_start && retain_function_source(ctx, fd))
+         goto fail;
+ 
+-    function_size = sizeof(*b);
+-    cpool_offset = (function_size + 7) & ~7;
++    cpool_offset = BC_POOL_OFFSET;
+     function_size = cpool_offset + fd->cpool_count * sizeof(*fd->cpool);
+-    vardefs_offset = function_size;
+-    function_size += (fd->arg_count + fd->var_count) * sizeof(*b->vardefs);
+-    closure_var_offset = function_size;
++    function_size += (fd->arg_count + fd->var_count) * sizeof(JSVarDef);
+     function_size += fd->closure_var_count * sizeof(*fd->closure_var);
+     byte_code_offset = function_size;
+     function_size += fd->byte_code.size;
+@@ -37520,13 +37535,14 @@
+     js_free(ctx, fd->byte_code.buf);
+     fd->byte_code.buf = NULL;
+ 
++    b->cpool_count = fd->cpool_count;
+     b->func_name = fd->func_name;
+     if (fd->arg_count + fd->var_count > 0) {
+-        b->vardefs = (void *)((uint8_t*)b + vardefs_offset);
++        b->has_vardefs = true;
+         if (fd->arg_count > 0)
+-            memcpy(b->vardefs, fd->args, fd->arg_count * sizeof(fd->args[0]));
++            memcpy(bc_locals(b), fd->args, fd->arg_count * sizeof(fd->args[0]));
+         if (fd->var_count > 0)
+-            memcpy(b->vardefs + fd->arg_count, fd->vars, fd->var_count * sizeof(fd->vars[0]));
++            memcpy(bc_locals(b) + fd->arg_count, fd->vars, fd->var_count * sizeof(fd->vars[0]));
+         b->var_count = fd->var_count;
+         b->arg_count = fd->arg_count;
+         b->defined_arg_count = fd->defined_arg_count;
+@@ -37535,10 +37551,8 @@
+         js_free(ctx, fd->vars);
+         js_free(ctx, fd->vars_htab);
+     }
+-    b->cpool_count = fd->cpool_count;
+     if (b->cpool_count) {
+-        b->cpool = (void *)((uint8_t*)b + cpool_offset);
+-        memcpy(b->cpool, fd->cpool, b->cpool_count * sizeof(*b->cpool));
++        memcpy(bc_pool(b), fd->cpool, b->cpool_count * sizeof(JSValue));
+     }
+     js_free(ctx, fd->cpool);
+     fd->cpool = NULL;
+@@ -37571,8 +37585,7 @@
+ 
+     b->closure_var_count = fd->closure_var_count;
+     if (b->closure_var_count) {
+-        b->closure_var = (void *)((uint8_t*)b + closure_var_offset);
+-        memcpy(b->closure_var, fd->closure_var, b->closure_var_count * sizeof(*b->closure_var));
++        memcpy(bc_closures(b), fd->closure_var, b->closure_var_count * sizeof(JSClosureVar));
+     }
+     js_free(ctx, fd->closure_var);
+     fd->closure_var = NULL;
+@@ -37619,16 +37632,16 @@
+     if (b->byte_code_buf)
+         free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
+ 
+-    if (b->vardefs) {
++    if (b->has_vardefs) {
+         for(i = 0; i < b->arg_count + b->var_count; i++) {
+-            JS_FreeAtomRT(rt, b->vardefs[i].var_name);
++            JS_FreeAtomRT(rt, bc_locals(b)[i].var_name);
+         }
+     }
+     for(i = 0; i < b->cpool_count; i++)
+-        JS_FreeValueRT(rt, b->cpool[i]);
++        JS_FreeValueRT(rt, bc_pool(b)[i]);
+ 
+     for(i = 0; i < b->closure_var_count; i++) {
+-        JSClosureVar *cv = &b->closure_var[i];
++        JSClosureVar *cv = &bc_closures(b)[i];
+         JS_FreeAtomRT(rt, cv->var_name);
+     }
+     if (b->realm)
+@@ -39288,11 +39301,11 @@
+     bc_put_leb128(s, b->closure_var_count);
+     bc_put_leb128(s, b->cpool_count);
+     bc_put_leb128(s, b->byte_code_len);
+-    if (b->vardefs) {
++    if (b->has_vardefs) {
+         /* XXX: this field is redundant */
+         bc_put_leb128(s, b->arg_count + b->var_count);
+         for(i = 0; i < b->arg_count + b->var_count; i++) {
+-            JSVarDef *vd = &b->vardefs[i];
++            JSVarDef *vd = &bc_locals(b)[i];
+             bc_put_atom(s, vd->var_name);
+             bc_put_leb128(s, vd->scope_level);
+             bc_put_leb128(s, vd->scope_next + 1);
+@@ -39311,7 +39324,7 @@
+     }
+ 
+     for(i = 0; i < b->closure_var_count; i++) {
+-        JSClosureVar *cv = &b->closure_var[i];
++        JSClosureVar *cv = &bc_closures(b)[i];
+         bc_put_atom(s, cv->var_name);
+         bc_put_leb128(s, cv->var_idx);
+         flags = idx = 0;
+@@ -39326,7 +39339,7 @@
+     // write constant pool before code so code can be disassembled
+     // on the fly at read time
+     for(i = 0; i < b->cpool_count; i++) {
+-        if (JS_WriteObjectRec(s, b->cpool[i]))
++        if (JS_WriteObjectRec(s, bc_pool(b)[i]))
+             goto fail;
+     }
+ 
+@@ -40189,7 +40202,6 @@
+     uint8_t v8;
+     int idx, i, local_count, has_debug_info;
+     int function_size, cpool_offset, byte_code_offset;
+-    int closure_var_offset, vardefs_offset;
+ 
+     memset(&bc, 0, sizeof(bc));
+     //bc.gc_header.mark = 0;
+@@ -40232,13 +40244,15 @@
+     if (bc_get_leb128_int(s, &local_count))
+         goto fail;
+ 
+-    function_size = sizeof(*b);
+-    cpool_offset = (function_size + 7) & ~7;
+-    function_size = cpool_offset + bc.cpool_count * sizeof(*bc.cpool);
+-    vardefs_offset = function_size;
+-    function_size += local_count * sizeof(*bc.vardefs);
+-    closure_var_offset = function_size;
+-    function_size += bc.closure_var_count * sizeof(*bc.closure_var);
++    cpool_offset = BC_POOL_OFFSET;
++    if (local_count && local_count != bc.arg_count + bc.var_count) {
++        JS_ThrowSyntaxError(ctx, "invalid bytecode local count");
++        goto fail;
++    }
++    bc.has_vardefs = local_count != 0;
++    function_size = cpool_offset + bc.cpool_count * sizeof(JSValue);
++    function_size += local_count * sizeof(JSVarDef);
++    function_size += bc.closure_var_count * sizeof(JSClosureVar);
+     byte_code_offset = function_size;
+     function_size += bc.byte_code_len;
+ 
+@@ -40249,16 +40263,6 @@
+     memcpy(b, &bc, sizeof(*b));
+     bc.func_name = JS_ATOM_NULL;
+     JS_REF_COUNT(b) = 1;
+-    if (local_count != 0) {
+-        b->vardefs = (void *)((uint8_t*)b + vardefs_offset);
+-    }
+-    if (b->closure_var_count != 0) {
+-        b->closure_var = (void *)((uint8_t*)b + closure_var_offset);
+-    }
+-    if (b->cpool_count != 0) {
+-        b->cpool = (void *)((uint8_t*)b + cpool_offset);
+-    }
+-
+     add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+ 
+     obj = JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
+@@ -40282,7 +40286,7 @@
+         bc_read_trace(s, "vars {\n");
+         bc_read_trace(s, "off flags scope name\n");
+         for(i = 0; i < local_count; i++) {
+-            JSVarDef *vd = &b->vardefs[i];
++            JSVarDef *vd = &bc_locals(b)[i];
+             if (bc_get_atom(s, &vd->var_name))
+                 goto fail;
+             if (bc_get_leb128_int(s, &vd->scope_level))
+@@ -40320,7 +40324,7 @@
+         bc_read_trace(s, "closure vars {\n");
+         bc_read_trace(s, "off  flags idx  name\n");
+         for(i = 0; i < b->closure_var_count; i++) {
+-            JSClosureVar *cv = &b->closure_var[i];
++            JSClosureVar *cv = &bc_closures(b)[i];
+             int var_idx, flags;
+             if (bc_get_atom(s, &cv->var_name))
+                 goto fail;
+@@ -40355,7 +40359,7 @@
+             val = JS_ReadObjectRec(s);
+             if (JS_IsException(val))
+                 goto fail;
+-            b->cpool[i] = val;
++            bc_pool(b)[i] = val;
+         }
+         bc_read_trace(s, "}\n");
+     }

@@ -15,7 +15,8 @@ set(qjs_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/shared_source.patch
                 "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/values_x64.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/property_slots.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/object_storage.patch"
-                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/shared_function_slots.patch")
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/shared_function_slots.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/function_tables.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${qjs_patches})
 set(qjs_stage "${CMAKE_BINARY_DIR}/quickjs-src")
 file(MAKE_DIRECTORY "${qjs_stage}/patch")
