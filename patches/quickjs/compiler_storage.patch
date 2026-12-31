@@ -1,0 +1,88 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -24456,12 +24456,42 @@
+     return ls->ref_count;
+ }
+
++/* Compiler tables expire during code generation. Keep them out of
++   arenas that also hold long-lived atoms and bytecode. Reallocating a
++   standalone block keeps it with the backing allocator. */
++static inline int resize_compile_table(JSContext *ctx, void **table,
++                                       int stride, int *capacity, int count)
++{
++    if (*table)
++        return js_resize_array(ctx, table, stride, capacity, count);
++    *table = calloc_blocks(ctx->rt, count, stride, true);
++    if (!*table) {
++        JS_ThrowOutOfMemory(ctx);
++        return -1;
++    }
++    *capacity = count;
++    return 0;
++}
++
++/* Best effort only. A failed shrink leaves the original table valid. */
++static void trim_compile_table(JSContext *ctx, void **table, size_t stride,
++                               int *capacity, int count)
++{
++    if (count && *capacity > count) {
++        void *smaller = js_realloc_rt(ctx->rt, *table, stride * count);
++        if (smaller) {
++            *table = smaller;
++            *capacity = count;
++        }
++    }
++}
++
+ static int new_label_fd(JSFunctionDef *fd)
+ {
+     int label;
+     LabelSlot *ls;
+
+-    if (js_resize_array(fd->ctx, (void *)&fd->label_slots,
++    if (resize_compile_table(fd->ctx, (void *)&fd->label_slots,
+                             sizeof(fd->label_slots[0]),
+                             &fd->label_size, fd->label_count + 1))
+         return -1;
+@@ -24545,7 +24575,7 @@
+ {
+     JSFunctionDef *fd = s->cur_func;
+
+-    if (js_resize_array(s->ctx, (void *)&fd->cpool, sizeof(fd->cpool[0]),
++    if (resize_compile_table(s->ctx, (void *)&fd->cpool, sizeof(fd->cpool[0]),
+                         &fd->cpool_size, fd->cpool_count + 1))
+         return -1;
+     fd->cpool[fd->cpool_count++] = val;
+@@ -24892,7 +24922,7 @@
+                             JS_MAX_LOCAL_VARS - 1);
+         return -1;
+     }
+-    if (js_resize_array(ctx, (void **)&fd->vars, sizeof(fd->vars[0]),
++    if (resize_compile_table(ctx, (void **)&fd->vars, sizeof(fd->vars[0]),
+                         &fd->var_size, fd->var_count + 1))
+         return -1;
+     vd = &fd->vars[fd->var_count++];
+@@ -24976,7 +25006,7 @@
+                             JS_MAX_LOCAL_VARS - 1);
+         return -1;
+     }
+-    if (js_resize_array(ctx, (void **)&fd->args, sizeof(fd->args[0]),
++    if (resize_compile_table(ctx, (void **)&fd->args, sizeof(fd->args[0]),
+                         &fd->arg_size, fd->arg_count + 1))
+         return -1;
+     vd = &fd->args[fd->arg_count++];
+@@ -38549,6 +38579,14 @@
+     }
+     /* The enclosing script can still have thousands of sibling functions
+        to parse before the variable resolution pass visits this one. */
++    trim_compile_table(ctx, (void **)&fd->cpool, sizeof(fd->cpool[0]),
++                       &fd->cpool_size, fd->cpool_count);
++    trim_compile_table(ctx, (void **)&fd->args, sizeof(fd->args[0]),
++                       &fd->arg_size, fd->arg_count);
++    trim_compile_table(ctx, (void **)&fd->vars, sizeof(fd->vars[0]),
++                       &fd->var_size, fd->var_count);
++    trim_compile_table(ctx, (void **)&fd->label_slots, sizeof(fd->label_slots[0]),
++                       &fd->label_size, fd->label_count);
+     trim_bytecode(ctx, &fd->byte_code);
+     return 0;
+  fail:

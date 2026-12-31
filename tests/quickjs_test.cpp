@@ -6,6 +6,40 @@
 #include <string>
 
 namespace {
+void compiler_recovery() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // Keep sibling definitions live together, with growing argument, local,
+    // label and constant tables. Retry in the same context after each OOM.
+    std::string source = "(function(){return [";
+    for (int i = 0; i < 1024; ++i) {
+        source += "function(a,b,c,d){let x=a+b,y=c+d,z=x+y;"
+                  "if(x>y)return 1.25;if(z<0)return 2.75;return z+" + std::to_string(i) + "},";
+    }
+    source += "][1023](1,2,3,4)})()";
+    for (auto extra : {32768, 131072, 262144}) {
+        JSMemoryUsage before{};
+        JS_ComputeMemoryUsage(rt, &before);
+        JS_SetMemoryLimit(rt, before.malloc_size + extra);
+        auto code = JS_Eval(ctx, source.data(), source.size(), "siblings.js",
+                            JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        CHECK(JS_IsException(code));
+        JS_SetMemoryLimit(rt, 0);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_RunGC(rt);
+        JSMemoryUsage after{};
+        JS_ComputeMemoryUsage(rt, &after);
+        CHECK(after.js_func_count == before.js_func_count);
+    }
+    auto result = JS_Eval(ctx, source.data(), source.size(), "siblings.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_VALUE_GET_TAG(result) == JS_TAG_INT && JS_VALUE_GET_INT(result) == 1033);
+    JS_FreeValue(ctx, result);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void local_indices() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -635,6 +669,7 @@ void packed_positions() {
 }
 
 int main() {
+    compiler_recovery();
     local_indices();
     weak_targets();
     value_roundtrips();
