@@ -1,5 +1,7 @@
 #include "check.h"
 #include "document.h"
+#include <objbase.h>
+#include <stop_token>
 
 #include <string>
 #include <string_view>
@@ -53,7 +55,96 @@ void script_and_css_order() {
     CHECK(has(d.markup, "div>p{color:red}"));
     // Raw script bodies are omitted from the DOM mirror.
     CHECK(!has(d.nodes, "var x"));
-    CHECK(!has(d.nodes, "\"script\""));
+    CHECK(has(d.nodes, "\"script\",{\"src\":\"a.js\"}"));
+    CHECK(!has(d.nodes, "text/x-template") && !has(d.nodes, "ignored"));
+}
+
+void raw_text_runs() {
+    // Include exact and adjacent Gumbo buffer capacities and the cutoff for
+    // keeping large stylesheet text outside the JavaScript heap.
+    for (const int length : {65535, 65536, 65537, 81919, 81920, 81921, 163840, 163841}) {
+        const std::string script(length, 'x');
+        const std::string style(length, 'y');
+        const auto page = sbl::parse_document("<script>" + script + "</ScRiPt><style>" + style +
+            "</sTyLe><script type=application/json>{\"after\":1}</script>"
+            "<template><p>inside</p></template><p>after</p><script>done()</script>");
+        CHECK(page.resources.size() == 2 && page.resources.front().value == script &&
+              page.resources.back().value == "done()");
+        CHECK(has(page.markup, style) && !has(page.markup, script) && has(page.markup, "after"));
+        const auto json = length > 65536 ? 1u : 0u;
+        CHECK(page.dom_sources.size() == json + 2);
+        if (json) CHECK(page.dom_sources[0].view(page.markup) == style);
+        else CHECK(has(page.nodes, style));
+        CHECK(page.dom_sources[json].owned == "{\"after\":1}");
+        CHECK(page.dom_sources[json + 1].owned == "<p>inside</p>");
+    }
+
+    const std::string prefix = "if(a<b && c<2) s='</scripted>&amp;';<!-- <script>inner</script> -->";
+    const std::string raw = prefix + "\r\n\t\xc3\xa9\rabc" + '\0' + "data\xff" "end";
+    const std::string normalized = prefix + "\n\t\xc3\xa9\nabc\xef\xbf\xbd" "data\xef\xbf\xbd" "end";
+    const auto mixed = sbl::parse_document("<script>" + raw + "</script><style>p::before{content:'</styleX>&lt;'}"
+        "</style><script> \r\n\t </script><title>A &amp; B</title>"
+        "<script type=application/json>[42]</script><template>abc</template><p>tail</p>");
+    CHECK(mixed.resources.size() == 1 && mixed.resources.front().value == normalized);
+    CHECK(mixed.title == "A & B" && has(mixed.markup, "</styleX>&lt;") && has(mixed.markup, "tail"));
+    CHECK(mixed.dom_sources.size() == 2 && mixed.dom_sources[0].owned == "[42]" &&
+          mixed.dom_sources[1].owned == "abc");
+    const auto unclosed = sbl::parse_document("<script>const x='&amp;'; // </scrip");
+    CHECK(unclosed.resources.size() == 1 && unclosed.resources.front().value == "const x='&amp;'; // </scrip");
+
+    // A long contiguous run can be followed by bytes that require decoding.
+    // The next node must start with a fresh buffer even after a fallback.
+    const std::string large = std::string(70000, 'a') + "</notScript>\xc3\xa9\n";
+    const std::string escaped = large + raw + large;
+    const auto changed = sbl::parse_document("<script>" + escaped + "</script><style>" + large +
+        "\r\nfooter{color:red}</style><script>" + large + "</script><p>tail</p>");
+    CHECK(changed.resources.size() == 2 && changed.resources[0].value == large + normalized + large &&
+          changed.resources[1].value == large);
+    CHECK(changed.dom_sources.size() == 1 &&
+          changed.dom_sources[0].view(changed.markup) == large + "\nfooter{color:red}");
+    const auto fragment = sbl::parse_dom_html("<script>" + large + "</script><p>next</p>", "div", 0);
+    CHECK(has(fragment, std::string(70000,'a')) && has(fragment, "next") && !has(fragment,"</script>"));
+    const auto eof = sbl::parse_document("<script>" + large);
+    CHECK(eof.resources.size() == 1 && eof.resources.front().value == large);
+}
+
+void inert_content() {
+    const std::string markup = "<img src=dead><script src=hidden></script><template>inner</template>";
+    auto d = sbl::parse_document("<body><!--root--><template id=t>" + markup + "</template>"
+        "<script type=' application/JSON '>{\"v\":42}</script><script type='application/ld+json'>[]</script>"
+        "<script type='text/html'>rejected</script><script>0</script><p>end</p>");
+    CHECK(d.resources.size() == 1 && d.resources[0].kind == Resource::Inline);
+    CHECK(has(d.markup,"end") && !has(d.markup,"root") && !has(d.markup,"template") && !has(d.markup,"script"));
+    CHECK(has(d.nodes,"#comment") && has(d.nodes,"root") && has(d.nodes,"\"template\"") && has(d.nodes,"application/ld+json"));
+    CHECK(!has(d.nodes,"dead") && !has(d.nodes,"rejected") && !has(d.nodes,"42") && d.dom_sources.size()==3);
+    CHECK(d.dom_sources[0].owned == markup && d.dom_sources[1].owned == "{\"v\":42}" && d.dom_sources[2].owned == "[]");
+    const auto only = sbl::parse_document("<template>" + markup + "</template><script type='application/json'>[]</script>");
+    CHECK(only.resources.empty() && only.nodes.empty() && only.dom_sources.empty());
+    const auto large = sbl::parse_document("<script type=application/json>" + std::string(sbl::script_source_limit+1,'x') +
+        "</script><script>0</script><p>ok</p>");
+    CHECK(large.dom_sources.empty() && !has(large.nodes,"application/json") && has(large.nodes,"ok"));
+    CHECK(sbl::parse_dom_html(std::string(sbl::markup_limit+1,'x'),"div",0).empty());
+    std::string deep;
+    for (int i=0; i<200; ++i) deep += "<div>";
+    CHECK(sbl::parse_dom_html(deep,"body",0).empty());
+    CHECK(sbl::parse_dom_html("","div",0)=="[]");
+}
+
+void module_scripts_are_classified() {
+    Document d = sbl::parse_document(
+        "<script nomodule src='/legacy.js'></script>"
+        "<script type='module' src='/main.js'></script>"
+        "<script type='text/javascript' NoModule='false'>window.value='legacy';</script>"
+        "<script type='module' nomodule>import value from './value.js'; window.value=value;</script>"
+        "<script type='text/plain'>ignored</script>");
+    CHECK(d.resources.size() == 2);
+    if (d.resources.size() == 2) {
+        CHECK(d.resources[0].kind == Resource::ModuleFile && d.resources[0].value == "/main.js");
+        CHECK(d.resources[1].kind == Resource::Module && d.resources[1].value.find("import value") != std::string::npos);
+    }
+    CHECK(!d.nodes.empty());
+    const auto fallback = sbl::parse_document("<p>Static</p><script nomodule>void 0</script>");
+    CHECK(fallback.resources.empty() && fallback.nodes.empty());
 }
 
 void images_and_frames() {
@@ -106,6 +197,24 @@ void onclick_without_script() {
 }
 
 void static_page() {
+    auto layout = sbl::parse_document("<svg hidden viewBox='0 0 20 20'><rect width='20' height='20'/></svg>"
+        "<svg style='display:none; background:url(redirect.png)' viewBox='0 0 20 20'><circle r='5'/></svg><script>0</script>");
+    CHECK(layout.inline_images.size()==2 && has(layout.markup,"hidden=\"\"") && has(layout.nodes,"\"hidden\":\"\""));
+    CHECK(has(layout.markup,"display:none") && has(layout.nodes,"display:none"));
+    CHECK(!has(layout.markup,"redirect.png") && !has(layout.nodes,"redirect.png"));
+    const auto media = sbl::parse_document("<svg class='brand' viewBox='0 0 24 24'><path fill='red' d='M0 0H24V24Z'/></svg>"
+        "<video controls playsinline muted poster='poster.jpg' preload='none' src='movie.mp4'>"
+        "<source src='alt.webm' type='video/webm'></video>");
+    CHECK(has(media.markup, "class=\"brand\"") && has(media.markup, "sbl-svg:"));
+    CHECK(has(media.markup, "playsinline") && has(media.markup, "poster=\"poster.jpg\"") && has(media.markup,"src=\"alt.webm\""));
+    CHECK(sbl::parse_document("<svg onload='bad()'><script>bad()</script><image href='//bad'/></svg>").nodes.empty());
+    auto icons = sbl::parse_document("<svg width='1024' height='1024'><rect width='1024' height='1024'/></svg>"
+        "<svg width='1024' height='1024'><circle r='4'/></svg><svg width='1024' height='1024'><circle r='4'/></svg>"
+        "<input name=q><p>After</p>");
+    sbl::PageData assets;
+    icons.install_inline_images(assets);
+    CHECK(assets.pixel_bytes<=sbl::image_budget && assets.pixel_bytes>7900000 && icons.inline_images.empty());
+    CHECK(icons.resources.size()==assets.images.size() && has(icons.markup,"<input data-sbl=") && has(icons.markup,"After"));
     Document d = sbl::parse_document(
         "<!doctype html><html><head><meta charset='utf-8'><title>Static</title></head>"
         "<body><h1>Heading</h1><p class='c' id='p' hidden>Paragraph <b>bold</b></p>"
@@ -132,6 +241,40 @@ void json_shape() {
     CHECK(has(d.nodes, ",\"p\",{\"id\":\"p\"},\"\"]"));
     CHECK(has(d.nodes, ",\"#text\",{},\"Hi\"]"));
     CHECK(!has(d.nodes, ",0,\"#text\""));
+}
+
+void document_mode_and_names() {
+    const auto standard = sbl::parse_document("<!-- leading comment --><!DOCTYPE HTML><p>Article</p>");
+    CHECK(standard.markup.starts_with("<!doctype html><html>"));
+    const auto limited = sbl::parse_document(
+        "<!DOCTYPE html PUBLIC '-//W3C//DTD XHTML 1.0 Transitional//EN' 'unused.dtd'><script>0</script>");
+    CHECK(limited.markup.starts_with("<!doctype html PUBLIC"));
+    CHECK(!has(limited.markup, "unused.dtd") && has(limited.nodes, "XHTML 1.0 Transitional"));
+    const auto legacy = sbl::parse_document("<!DOCTYPE something><p>Legacy</p>");
+    CHECK(legacy.markup.starts_with("<html>"));
+
+    // Entries move repeatedly during planning. Views must remain valid until
+    // both output strings own their contents, even with a temporary input.
+    std::string body;
+    for (unsigned i = 0; i != 2000; ++i)
+        body += "<Ui-Box><item-" + std::to_string(i) + ">x</item-" + std::to_string(i) + "></Ui-Box>";
+    const auto mixed = sbl::parse_document(body + "<script>0</script>");
+    CHECK(has(mixed.markup, "<ui-box data-sbl=") && has(mixed.markup, "</item-1999></ui-box>"));
+    CHECK(has(mixed.nodes, "\"item-0\"") && has(mixed.nodes, "\"item-1999\"") && !has(mixed.nodes, "Ui-Box"));
+}
+
+void large_document() {
+    const auto prefix = "<!doctype html><!--" + std::string(70000, 'x') + "--><title>Large</title>";
+    // Force a failure during conversion, then verify subsequent parses own their results.
+    std::string deep;
+    for (int i = 0; i < 200; ++i) deep += "<section>";
+    for (int i = 0; i < 3; ++i) {
+        CHECK(sbl::parse_document(prefix + deep).markup.empty());
+        auto page = sbl::parse_document(prefix + "<template><b>hidden</b></template>"
+                                      "<custom-tag id='box'><i>Recovered</custom-tag><script>0</script>");
+        CHECK(page.title == "Large" && has(page.markup, "Recovered"));
+        CHECK(has(page.nodes, "custom-tag") && has(page.nodes, "box"));
+    }
 }
 
 void over_limit() {
@@ -161,6 +304,17 @@ void over_limit() {
     for (int i = 0; i < 200; ++i) many += "<img src='i.png'>";
     auto capped = sbl::parse_document(many + "<p>Still here</p>");
     CHECK(has(capped.markup,"Still here") && capped.resources.size() <= 128);
+    auto late = sbl::parse_document(many + "<script>first()</script><link rel=stylesheet href='late.css'><script src='last.js'></script>");
+    CHECK(late.resources.size() == sbl::max_resources);
+    CHECK(late.resources[125].value == "first()" && late.resources[126].value == "late.css" && late.resources[127].value == "last.js");
+    // Large embedded state should neither exclude later scripts nor swallow the article.
+    auto large = sbl::parse_document("<script>var data='" + std::string(4u << 20, 'x') +
+                                     "'</script><p>Story</p><script>start()</script>");
+    CHECK(has(large.markup,"Story") && large.nodes.size() < 1024);
+    CHECK(large.resources.size() == 1 && large.resources.front().value == "start()");
+    auto inert = sbl::parse_document(many + "<script> \n </script><script src=''></script><script>" +
+                                     std::string(sbl::script_source_limit + 1, 'x') + "</script>");
+    CHECK(inert.resources.size() == sbl::max_resources && inert.nodes.empty());
     std::string links;
     for (int i = 0; i < 200; ++i) links += "<link rel=stylesheet href='s.css'>";
     CHECK(sbl::parse_document(links).resources.size() <= 128);
@@ -169,13 +323,24 @@ void over_limit() {
 }  // namespace
 
 int main() {
+    CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
+    std::stop_source stop;
+    stop.request_stop();
+    const auto cancelled=sbl::parse_document("<svg viewBox='0 0 20 20'><circle r='5'/></svg>",stop.get_token());
+    CHECK(cancelled.markup.empty() && cancelled.inline_images.empty() && cancelled.resources.empty());
     escaping();
     script_and_css_order();
+    raw_text_runs();
+    inert_content();
+    module_scripts_are_classified();
     images_and_frames();
     base_and_title();
     onclick_without_script();
     static_page();
     json_shape();
+    document_mode_and_names();
+    large_document();
     over_limit();
+    CoUninitialize();
     return 0;
 }

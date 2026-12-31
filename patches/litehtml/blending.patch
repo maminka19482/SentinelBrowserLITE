@@ -1,0 +1,30 @@
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 6e06636..56fcb2e 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -6,6 +6,7 @@
+ #include "html.h"
+ #include "document.h"
+ #include "css_borders.h"
++#include "css_filters.h"
+ #include "css_sharing.h"
+ #include "css_queries.h"
+ #include "document_container.h"
+@@ -1644,6 +1645,7 @@ namespace litehtml
+         if(bg)
+         {
+             int num_layers = bg->get_layers_number();
++            background_blend_scope blends(get_document()->container(), hdc, *ri, *bg);
+             for(int i = num_layers - 1; i >= 0; i--)
+             {
+                 background_layer layer;
+@@ -1671,7 +1673,9 @@ namespace litehtml
+                 layer.border_box.round();
+                 layer.clip_box.round();
+ 
++                blends.begin(i);
+                 bg->draw_layer(hdc, i, layer, get_document()->container(), clip_chain);
++                blends.end();
+             }
+         }
+         position padding_box  = shadow_box;

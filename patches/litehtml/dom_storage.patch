@@ -1,0 +1,605 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 0fd0001..d67d4ca 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -50,6 +50,7 @@ namespace litehtml
+     };
+ 
+     class html_tag;
++    struct class_attribute;
+     class render_item;
+     class css_properties;
+     struct styles_update;
+@@ -106,6 +107,12 @@ namespace litehtml
+         uint64_t                      m_random_seed = 0;
+         uint32_t                      m_next_random_element = 0;
+ 
++        // Entries have the document's case-folding mode and string IDs. Tags
++        // keep their own shared references across mutations or detachment.
++        friend class html_tag;
++        std::map<std::string, std::shared_ptr<const class_attribute>, std::less<>> m_class_cache;
++        std::shared_ptr<const class_attribute> parse_classes(const char* value);
++
+         // Cached state of the last render. The intrinsic sizes depend only on the computed styles,
+         // the text, the font metrics and the dimensions of the loaded images, not on the render
+         // width, so the whole-tree walk that recomputes them runs only after the styles, the DOM,
+diff --git a/include/litehtml/el_before_after.h b/include/litehtml/el_before_after.h
+index b78b143..a040629 100644
+--- a/include/litehtml/el_before_after.h
++++ b/include/litehtml/el_before_after.h
+@@ -42,11 +42,14 @@ namespace litehtml
+         static void        advance_quote_depth(quote_action action, int& depth);
+         static std::string convert_escape(const char* txt);
+ 
+-        std::vector<quote_span> m_quote_spans;
+-
+-        bool       m_quotes_resolved = false;
+-        int        m_resolved_depth  = 0;
+-        css_quotes m_resolved_quotes;
++        struct quote_state
++        {
++            std::vector<quote_span> spans;
++            bool resolved = false;
++            int depth = 0;
++            css_quotes quotes;
++        };
++        std::unique_ptr<quote_state> m_quotes;
+     };
+ 
+     class el_before : public el_before_after_base
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 477db44..9b3b87c 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -43,6 +43,15 @@ namespace litehtml
+         const property_value& get_property(string_id name) const { return read().get_property(name); }
+     };
+ 
++    // A class selector uses folded tokens in quirks mode, whereas [class] and
++    // attr(class) always see the entire original, case-sensitive attribute.
++    struct class_attribute
++    {
++        std::string raw;
++        string_vector tokens;
++        std::vector<string_id> ids;
++    };
++
+     class html_tag : public element
+     {
+         friend class elements_iterator;
+@@ -57,18 +66,30 @@ namespace litehtml
+         string_id              m_tag = empty_id;
+         string_id              m_id  = empty_id;
+         mutable uint32_t       m_random_id = 0;
+-        string_vector          m_str_classes;
+-        std::vector<string_id> m_classes;
++        // The host assigns short, decimal data-sbl node markers to scripted
++        // elements. Keep their original bytes and fall back for longer values.
++        char                   m_marker[12]{};
++        uint32_t               m_pseudos = 0;
++        std::shared_ptr<const class_attribute> m_classes;
++        using attribute_map = std::map<std::string, std::string, std::less<>>;
++        std::unique_ptr<attribute_map> m_attrs;
+         cascaded_style         m_style;
+-        // Declarations produced by presentational attributes (width/height, size, rows/cols, ...).
+-        // They are kept apart from m_style so refresh_styles() can re-apply them with the same
+-        // priority they had when parse_attributes() ran: after the UA rules and before author rules.
+-        cascaded_style         m_attr_style;
+-        size_t                 m_attr_style_position = 0;
+-        string_map             m_attrs;
+-        std::vector<string_id> m_pseudo_classes;
+-        // Declarations of the element-scoped ::selection rules that matched this element.
+-        cascaded_style m_selection_style;
++        struct extra_styles
++        {
++            // Apply hints between UA and author rules on every refresh.
++            cascaded_style hints;
++            size_t hints_position = 0;
++            cascaded_style selection;
++            std::vector<string_id> other_pseudos;
++        };
++        std::unique_ptr<extra_styles> m_extra;
++        extra_styles& extra()
++        {
++            if(!m_extra) m_extra = std::make_unique<extra_styles>();
++            return *m_extra;
++        }
++        bool has_pseudo_class(string_id cls) const;
++        // Element-scoped selection rules are held apart from their declarations.
+         // Those rules, re-evaluated by refresh_styles() when media or pseudo classes change.
+         selector_matches m_selection_used_styles;
+ 
+@@ -91,11 +112,13 @@ namespace litehtml
+         void                          set_data(const char* data) override;
+         const std::vector<string_id>& classes() const
+         {
+-            return m_classes;
++            static const std::vector<string_id> empty;
++            return m_classes ? m_classes->ids : empty;
+         }
+         const string_vector& str_classes() const
+         {
+-            return m_str_classes;
++            static const string_vector empty;
++            return m_classes ? m_classes->tokens : empty;
+         }
+ 
+         void        set_attr(const char* name, const char* val) override;
+diff --git a/src/el_anchor.cpp b/src/el_anchor.cpp
+index ea43382..78c544d 100644
+--- a/src/el_anchor.cpp
++++ b/src/el_anchor.cpp
+@@ -26,7 +26,7 @@ void litehtml::el_anchor::apply_stylesheet(const litehtml::css& stylesheet)
+ {
+     if(get_attr("href"))
+     {
+-        m_pseudo_classes.push_back(_link_);
++        set_pseudo_class(_link_, true);
+     }
+     html_tag::apply_stylesheet(stylesheet);
+ }
+diff --git a/src/el_before_after.cpp b/src/el_before_after.cpp
+index c1643a9..4ae7ec0 100644
+--- a/src/el_before_after.cpp
++++ b/src/el_before_after.cpp
+@@ -22,9 +22,8 @@ void litehtml::el_before_after_base::compute_styles(bool recursive)
+     if(recursive)
+     {
+         m_children.clear();
+-        m_quotes_resolved = false;
+-        m_quote_spans.clear();
+-        m_attrs.erase("alt");
++        m_quotes.reset();
++        remove_attr("alt");
+         const auto& content = m_style.get_property(_content_);
+         if(content.is<std::string>())
+         {
+@@ -54,16 +53,16 @@ void litehtml::el_before_after_base::compute_styles(bool recursive)
+ 
+ bool litehtml::el_before_after_base::resolve_quotes(int& quote_depth)
+ {
+-    if(m_quote_spans.empty())
++    if(!m_quotes)
+     {
+         return false;
+     }
+ 
+     const css_quotes quotes = get_quotes();
+ 
+-    if(m_quotes_resolved && quote_depth == m_resolved_depth && quotes == m_resolved_quotes)
++    if(m_quotes->resolved && quote_depth == m_quotes->depth && quotes == m_quotes->quotes)
+     {
+-        for(const auto& span : m_quote_spans)
++        for(const auto& span : m_quotes->spans)
+         {
+             advance_quote_depth(span.action, quote_depth);
+         }
+@@ -73,8 +72,8 @@ bool litehtml::el_before_after_base::resolve_quotes(int& quote_depth)
+     const int start_depth = quote_depth;
+ 
+     std::vector<elements_list> replacements;
+-    replacements.reserve(m_quote_spans.size());
+-    for(const auto& span : m_quote_spans)
++    replacements.reserve(m_quotes->spans.size());
++    for(const auto& span : m_quotes->spans)
+     {
+         elements_list text;
+         switch(span.action)
+@@ -105,17 +104,17 @@ bool litehtml::el_before_after_base::resolve_quotes(int& quote_depth)
+ 
+     // Replace the text from the last keyword to the first one, so the recorded child indexes stay valid.
+     bool replaced = false;
+-    for(std::size_t i = m_quote_spans.size(); i-- > 0;)
++    for(std::size_t i = m_quotes->spans.size(); i-- > 0;)
+     {
+         auto it = m_children.begin();
+-        for(std::size_t n = 0; n < m_quote_spans[i].index && it != m_children.end(); ++n)
++        for(std::size_t n = 0; n < m_quotes->spans[i].index && it != m_children.end(); ++n)
+         {
+             ++it;
+         }
+ 
+         std::string old_text;
+         auto        old_it = it;
+-        for(std::size_t n = 0; n < m_quote_spans[i].count && old_it != m_children.end(); ++n, ++old_it)
++        for(std::size_t n = 0; n < m_quotes->spans[i].count && old_it != m_children.end(); ++n, ++old_it)
+         {
+             (*old_it)->get_text(old_text);
+         }
+@@ -129,7 +128,7 @@ bool litehtml::el_before_after_base::resolve_quotes(int& quote_depth)
+             continue;
+         }
+ 
+-        for(std::size_t n = 0; n < m_quote_spans[i].count && it != m_children.end(); ++n)
++        for(std::size_t n = 0; n < m_quotes->spans[i].count && it != m_children.end(); ++n)
+         {
+             it = m_children.erase(it);
+         }
+@@ -137,9 +136,9 @@ bool litehtml::el_before_after_base::resolve_quotes(int& quote_depth)
+         replaced = true;
+     }
+ 
+-    m_quotes_resolved = true;
+-    m_resolved_depth  = start_depth;
+-    m_resolved_quotes = quotes;
++    m_quotes->resolved = true;
++    m_quotes->depth  = start_depth;
++    m_quotes->quotes = quotes;
+     return replaced;
+ }
+ 
+@@ -177,7 +176,8 @@ void litehtml::el_before_after_base::parse_content(const std::string& content, i
+         default:
+             return; // none, normal
+         }
+-        m_quote_spans.push_back({begin, m_children.size() - begin, action});
++        if(!m_quotes) m_quotes = std::make_unique<quote_state>();
++        m_quotes->spans.push_back({begin, m_children.size() - begin, action});
+         advance_quote_depth(action, quote_depth);
+     };
+ 
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 0138fab..d59c63d 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1,6 +1,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <cstring>
+ 
+ #include "html.h"
+ #include "document.h"
+@@ -190,69 +191,79 @@ namespace litehtml
+         m_tag = _id(lowcase(tag));
+     }
+ 
+-    void html_tag::set_attr(const char* _name, const char* _val)
++    std::shared_ptr<const class_attribute> document::parse_classes(const char* value)
+     {
+-        if(_name && _val)
++        // Bound the cache independently of the number of authored identifiers.
++        // A long or unique class list still gets normal, element-owned storage.
++        const bool cacheable = std::strlen(value) <= 128;
++        if(cacheable)
+         {
+-            // attribute names in attribute selector are matched ASCII case-insensitively regardless of document mode
+-            std::string name = lowcase(_name);
+-            // m_attrs has all attribute values, including class and id, in their original case
+-            // because in attribute selector values are matched case-sensitively even in quirks mode
+-            m_attrs[name] = _val;
+-
+-            if(name == "class")
+-            {
+-                std::string val = _val;
+-                // class names in class selector (.xxx) are matched ASCII case-insensitively in quirks mode
+-                if(get_document()->mode() == quirks_mode)
+-                {
+-                    lcase(val);
+-                }
+-                m_str_classes = split_string(val, whitespace, "", "");
+-                m_classes.clear();
+-                for(const auto& cls : m_str_classes)
+-                {
+-                    m_classes.push_back(_id(cls));
+-                }
+-            } else if(name == "id")
+-            {
+-                std::string val = _val;
+-                // ids in id selector (#xxx) are matched ASCII case-insensitively in quirks mode
+-                if(get_document()->mode() == quirks_mode)
+-                {
+-                    lcase(val);
+-                }
+-                m_id = _id(val);
+-            }
++            const auto it = m_class_cache.find(value);
++            if(it != m_class_cache.end()) return it->second;
++        }
++        auto result = std::make_shared<class_attribute>();
++        result->raw = value;
++        result->tokens = split_string(result->raw, whitespace, "", "");
++        result->ids.reserve(result->tokens.size());
++        for(auto& token : result->tokens)
++        {
++            if(mode() == quirks_mode) lcase(token);
++            result->ids.push_back(_id(token));
+         }
++        if(cacheable && m_class_cache.size() < 256) m_class_cache.emplace(result->raw, result);
++        return result;
+     }
+ 
+-    void html_tag::remove_attr(const char* _name)
++    void html_tag::set_attr(const char* _name, const char* value)
+     {
+-        if(!_name)
++        if(!_name || !value) return;
++        const auto name = lowcase(_name);
++        if(name == "class")
+         {
++            m_classes = get_document()->parse_classes(value);
+             return;
+         }
+-        std::string name = lowcase(_name);
+-        m_attrs.erase(name);
+-        if(name == "class")
+-        {
+-            m_str_classes.clear();
+-            m_classes.clear();
+-        } else if(name == "id")
++        if(name == "data-sbl")
+         {
+-            m_id = empty_id;
++            const size_t len = std::strlen(value);
++            if(len && len < sizeof(m_marker))
++            {
++                std::memmove(m_marker, value, len + 1);
++                if(m_attrs && m_attrs->erase(name) && m_attrs->empty()) m_attrs.reset();
++                return;
++            }
+         }
++        // A stable node per ordinary attribute keeps get_attr() pointers valid
++        // when a sibling attribute is added, changed or removed.
++        if(!m_attrs) m_attrs = std::make_unique<attribute_map>();
++        auto& stored = (*m_attrs)[name];
++        stored = value;
++        if(name == "data-sbl") m_marker[0] = 0;
++        if(name == "id") m_id = _id(get_document()->mode() == quirks_mode ? lowcase(stored) : stored);
+     }
+ 
+-    const char* html_tag::get_attr(const char* name, const char* def) const
++    void html_tag::remove_attr(const char* _name)
+     {
+-        auto attr = m_attrs.find(name);
+-        if(attr != m_attrs.end())
++        if(!_name) return;
++        const auto name = lowcase(_name);
++        if(name == "class") m_classes.reset();
++        else if(name == "id") m_id = empty_id;
++        else if(name == "data-sbl") m_marker[0] = 0;
++        if(m_attrs)
+         {
+-            return attr->second.c_str();
++            m_attrs->erase(name);
++            if(m_attrs->empty()) m_attrs.reset();
+         }
+-        return def;
++    }
++
++    const char* html_tag::get_attr(const char* name, const char* def) const
++    {
++        if(!name) return def;
++        if(!std::strcmp(name, "class")) return m_classes ? m_classes->raw.c_str() : def;
++        if(m_marker[0] && !std::strcmp(name, "data-sbl")) return m_marker;
++        if(!m_attrs) return def;
++        auto attr = m_attrs->find(name);
++        return attr != m_attrs->end() ? attr->second.c_str() : def;
+     }
+ 
+     litehtml::elements_list litehtml::html_tag::select_all(const std::string& selector)
+@@ -324,7 +335,7 @@ namespace litehtml
+                 if(!r.m_attrs.empty())
+                 {
+                     const auto& attr = r.m_attrs[0];
+-                    if(attr.type == select_class && !(attr.name in m_classes))
++                    if(attr.type == select_class && !(attr.name in classes()))
+                     {
+                         continue;
+                     }
+@@ -545,7 +556,7 @@ namespace litehtml
+             m_style.combine(inline_style);
+         }
+ 
+-        m_selection_style.subst_vars(this);
++        if(m_extra) m_extra->selection.subst_vars(this);
+         m_text_css.reset();
+         auto ancestor = parent();
+         auto* pass = doc->sharing;
+@@ -709,7 +720,7 @@ namespace litehtml
+             switch(attr.type)
+             {
+             case select_class:
+-                if(!(attr.name in m_classes))
++                if(!(attr.name in classes()))
+                 {
+                     return select_no_match;
+                 }
+@@ -993,20 +1004,20 @@ namespace litehtml
+         case _checked_:
+             // Form state: matches either the dynamic pseudo-class (set_pseudo_class)
+             // or the checked state of the control.
+-            if(!(sel.name in m_pseudo_classes) && !is_checked())
++            if(!has_pseudo_class(sel.name) && !is_checked())
+             {
+                 return select_no_match;
+             }
+             break;
+         case _placeholder_shown_:
+             // Form state: the control currently displays placeholder text.
+-            if(!(sel.name in m_pseudo_classes) && !is_placeholder_shown())
++            if(!has_pseudo_class(sel.name) && !is_placeholder_shown())
+             {
+                 return select_no_match;
+             }
+             break;
+         case _disabled_:
+-            if(!(sel.name in m_pseudo_classes) && !is_disabled())
++            if(!has_pseudo_class(sel.name) && !is_disabled())
+             {
+                 return select_no_match;
+             }
+@@ -1015,7 +1026,7 @@ namespace litehtml
+             // https://html.spec.whatwg.org/multipage/semantics-other.html#selector-enabled
+             // Only elements that can be "actually disabled" can be enabled, and an element
+             // without own or inherited disabled state is enabled.
+-            if(!(sel.name in m_pseudo_classes) &&
++            if(!has_pseudo_class(sel.name) &&
+                (!is_one_of(tag(), _button_, _input_, _select_, _textarea_, _optgroup_, _option_, _fieldset_) ||
+                 is_disabled()))
+             {
+@@ -1033,7 +1044,7 @@ namespace litehtml
+                     if(state->view_types.find(" " + type + " ") != std::string::npos) return select_match;
+                 return select_no_match;
+             }
+-            if(!(sel.name in m_pseudo_classes))
++            if(!has_pseudo_class(sel.name))
+             {
+                 return match_form_pseudoclass(*this, sel);
+             }
+@@ -1726,32 +1737,37 @@ namespace litehtml
+         }
+     }
+ 
+-    bool litehtml::html_tag::set_pseudo_class(string_id cls, bool add)
++    static uint32_t pseudo_mask(string_id cls)
+     {
+-        bool ret = false;
+-        if(add)
+-        {
+-            if(std::find(m_pseudo_classes.begin(), m_pseudo_classes.end(), cls) == m_pseudo_classes.end())
+-            {
+-                m_pseudo_classes.push_back(cls);
+-                ret = true;
+-            }
+-        } else
++        static_assert(_placeholder_shown_ - _root_ < 31);
++        if(cls == _link_) return 1u << 31; // This ID is also the HTML tag name.
++        return cls >= _root_ && cls <= _placeholder_shown_ ? 1u << (cls - _root_) : 0;
++    }
++
++    bool html_tag::has_pseudo_class(string_id cls) const
++    {
++        if(auto mask = pseudo_mask(cls)) return (m_pseudos & mask) != 0;
++        return m_extra && (cls in m_extra->other_pseudos);
++    }
++
++    bool html_tag::set_pseudo_class(string_id cls, bool add)
++    {
++        if(has_pseudo_class(cls) == add) return false;
++        if(auto mask = pseudo_mask(cls)) m_pseudos ^= mask;
++        else if(add) extra().other_pseudos.push_back(cls);
++        else
+         {
+-            auto pi = std::find(m_pseudo_classes.begin(), m_pseudo_classes.end(), cls);
+-            if(pi != m_pseudo_classes.end())
+-            {
+-                m_pseudo_classes.erase(pi);
+-                ret = true;
+-            }
++            auto& ids = m_extra->other_pseudos;
++            ids.erase(std::find(ids.begin(), ids.end(), cls));
+         }
+-        return ret;
++        return true;
+     }
+ 
+     bool litehtml::html_tag::set_class(const char* pclass, bool add)
+     {
+         string_vector classes;
+-        bool          changed = false;
++        auto current = str_classes();
++        bool changed = false;
+ 
+         split_string(pclass, classes, " ");
+ 
+@@ -1759,9 +1775,9 @@ namespace litehtml
+         {
+             for(auto& _class : classes)
+             {
+-                if(std::find(m_str_classes.begin(), m_str_classes.end(), _class) == m_str_classes.end())
++                if(std::find(current.begin(), current.end(), _class) == current.end())
+                 {
+-                    m_str_classes.push_back(std::move(_class));
++                    current.push_back(std::move(_class));
+                     changed = true;
+                 }
+             }
+@@ -1769,11 +1785,11 @@ namespace litehtml
+         {
+             for(const auto& _class : classes)
+             {
+-                auto end = std::remove(m_str_classes.begin(), m_str_classes.end(), _class);
++                auto end = std::remove(current.begin(), current.end(), _class);
+ 
+-                if(end != m_str_classes.end())
++                if(end != current.end())
+                 {
+-                    m_str_classes.erase(end, m_str_classes.end());
++                    current.erase(end, current.end());
+                     changed = true;
+                 }
+             }
+@@ -1782,7 +1798,7 @@ namespace litehtml
+         if(changed)
+         {
+             std::string class_string;
+-            join_string(class_string, m_str_classes, " ");
++            join_string(class_string, current, " ");
+             set_attr("class", class_string.c_str());
+ 
+             return true;
+@@ -2182,13 +2198,13 @@ namespace litehtml
+         {
+             return false;
+         }
+-        m_selection_style.write().combine(*selector.m_style, is_selection_property);
++        extra().selection.write().combine(*selector.m_style, is_selection_property);
+         return true;
+     }
+ 
+     const litehtml::style* litehtml::html_tag::get_selection_style() const
+     {
+-        return m_selection_style.read().empty() ? nullptr : m_selection_style.storage().get();
++        return !m_extra || m_extra->selection.read().empty() ? nullptr : m_extra->selection.storage().get();
+     }
+ 
+     void litehtml::html_tag::apply_placeholder_style(const style& /*style*/) {}
+@@ -2226,15 +2242,15 @@ namespace litehtml
+         }
+ 
+         m_style.clear();
+-        m_selection_style.clear();
++        if(m_extra) m_extra->selection.clear();
+ 
+         // Presentational hints must be applied after the UA rules and before the author rules, the
+         // same position they had when parse_attributes() ran.
+-        bool       hints_applied = m_attr_style.read().empty();
++        bool       hints_applied = !m_extra || m_extra->hints.read().empty();
+         const auto apply_hints   = [this, &hints_applied]() {
+             if(!hints_applied)
+             {
+-                m_style.combine(m_attr_style.read());
++                m_style.combine(m_extra->hints.read());
+                 hints_applied = true;
+             }
+         };
+@@ -2242,7 +2258,7 @@ namespace litehtml
+         size_t used_index = 0;
+         if(!m_used_styles.read().empty()) for(auto& usel : m_used_styles.write())
+         {
+-            if(!hints_applied && used_index == m_attr_style_position)
++            if(!hints_applied && used_index == m_extra->hints_position)
+             {
+                 apply_hints();
+             }
+@@ -2383,14 +2399,15 @@ namespace litehtml
+     // https://html.spec.whatwg.org/multipage/rendering.html#maps-to-the-pixel-length-property
+     void html_tag::add_attr_property(string_id prop_name, const css_token_vector& tokens)
+     {
+-        if(m_attr_style.read().empty())
++        auto& data = extra();
++        if(data.hints.read().empty())
+         {
+-            m_attr_style_position = m_used_styles.read().size();
+-            m_attr_style.write().m_cascade_scope = cascade_scope_presentational_hints;
++            data.hints_position = m_used_styles.read().size();
++            data.hints.write().m_cascade_scope = cascade_scope_presentational_hints;
+         }
+-        m_attr_style.add_property(prop_name, tokens);
++        data.hints.add_property(prop_name, tokens);
+         // Keep the hint in the current style as well; refresh_styles() rebuilds m_style and
+-        // re-applies the hint at m_attr_style_position.
++        // re-applies the hint at data.hints_position.
+         m_style.add_property(prop_name, tokens);
+     }
+ 

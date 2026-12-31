@@ -1,0 +1,74 @@
+diff --git a/include/litehtml/el_space.h b/include/litehtml/el_space.h
+index 778bb1d..cbdc162 100644
+--- a/include/litehtml/el_space.h
++++ b/include/litehtml/el_space.h
+@@ -10,6 +10,7 @@ namespace litehtml
+       public:
+         el_space(const char* text, const std::shared_ptr<document>& doc);
+ 
++        const std::string& source() const { return m_text; }
+         bool is_white_space() const override;
+         bool is_break() const override;
+         bool is_space() const override;
+diff --git a/src/document.cpp b/src/document.cpp
+index 3b335c5..7d41b43 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -575,12 +575,10 @@ namespace litehtml
+             break;
+         case GUMBO_NODE_WHITESPACE:
+             {
+-                const auto doc = shared_from_this();
+-                for(const char* p = node->v.text.text; *p; ++p)
+-                {
+-                    const char space[] = {*p, 0};
+-                    elements.push_back(std::make_shared<el_space>(space, doc));
+-                }
++                // Keep indentation intact until we know how the parent treats
++                // whitespace. A collapsed run has one box and its full source.
++                if(*node->v.text.text)
++                    elements.push_back(std::make_shared<el_space>(node->v.text.text, shared_from_this()));
+             }
+             break;
+         default:
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 2a4ea72..704e9ba 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -612,6 +612,36 @@ namespace litehtml
+         if(doc->has_marker_pseudos && css().get_display() == display_list_item) marker_context::compute(*this);
+         if(recursive)
+         {
++            const auto mode = css().text().whitespace;
++            if(mode != text_layout::collapse && mode != text_layout::discard)
++            {
++                // Preserve separate line breaks, tab stops and wrapping points,
++                // including when a media query starts preserving whitespace.
++                // Rebuild only on the first expansion and avoid repeated inserts.
++                elements_list expanded;
++                for(auto it = m_children.begin(); it != m_children.end(); ++it)
++                {
++                    auto* space = (*it)->is_space() ? dynamic_cast<const el_space*>(it->get()) : nullptr;
++                    if(space && space->source().size() > 1 &&
++                       space->source().find_first_not_of(" \t\r\n\f") == std::string::npos)
++                    {
++                        if(expanded.empty())
++                        {
++                            expanded.reserve(m_children.size() + space->source().size() - 1);
++                            expanded.insert(expanded.end(), m_children.begin(), it);
++                        }
++                        for(char ch : space->source())
++                        {
++                            const char value[] = {ch, 0};
++                            auto part = std::make_shared<el_space>(value, doc);
++                            part->parent(shared_from_this());
++                            expanded.push_back(std::move(part));
++                        }
++                        (*it)->parent(nullptr);
++                    } else if(!expanded.empty()) expanded.push_back(*it);
++                }
++                if(!expanded.empty()) m_children.swap(expanded);
++            }
+             bool trim = css().text().trim & text_layout::discard_inner;
+             for(const auto& el : m_children)
+             {

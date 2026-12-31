@@ -1,0 +1,92 @@
+diff --git a/include/litehtml/stylesheet.h b/include/litehtml/stylesheet.h
+index c37ed04..aa5cd47 100644
+--- a/include/litehtml/stylesheet.h
++++ b/include/litehtml/stylesheet.h
+@@ -2,6 +2,7 @@
+ #define LITEHTML_STYLESHEET_H
+ 
+ #include <cstdint>
++#include <optional>
+ #include <utility>
+ 
+ #include "css_selector.h"
+@@ -9,6 +10,9 @@
+ 
+ namespace litehtml
+ {
++    bool is_css_property(string_id id);
++    std::optional<bool> evaluate_supports_condition(const css_token_vector& tokens, document_container* container,
++                                                   bool allow_declaration = false);
+ 
+     // https://www.w3.org/TR/cssom-1/#css-declarations
+     struct raw_declaration
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 703dec0..a7fd672 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -12,17 +12,23 @@ namespace litehtml
+     // ( <declaration> )  https://drafts.csswg.org/css-conditional-3/#typedef-supports-decl
+     static bool eval_supports_declaration(const css_token_vector& tokens, document_container* container)
+     {
+-        // a <supports-decl> holds exactly one declaration
+-        for(const auto& token : tokens)
+-        {
+-            if(token.ch == ';')
+-            {
+-                return false;
+-            }
+-        }
+-        // the declaration is supported if litehtml was able to parse it
++        int i = 0;
++        skip_whitespace(tokens, i);
++        const auto& property = at(tokens, i++);
++        if(property.type != IDENT) return false;
++        skip_whitespace(tokens, i);
++        if(at(tokens, i++).ch != ':') return false;
++        skip_whitespace(tokens, i);
++        if(!is_declaration_value(tokens, i)) return false;
++
++        // Unknown properties can otherwise pass via inherit or deferred var() substitution.
++        const auto name = property.ident();
++        const auto id = _id(name);
++        if(!is_css_property(id) && !(name.size() > 2 && name[0] == '-' && name[1] == '-')) return false;
++        css_token_vector value(tokens.begin() + i, tokens.end());
++        remove_whitespace(value);
+         style st;
+-        st.add(tokens, "", container);
++        st.add_property(id, value, "", false, container);
+         return !st.empty();
+     }
+ 
+@@ -119,16 +125,19 @@ namespace litehtml
+         return true;
+     }
+ 
+-    static bool eval_supports_condition(const css_token_vector& tokens, document_container* container)
++    std::optional<bool> evaluate_supports_condition(const css_token_vector& tokens, document_container* container,
++                                                   bool allow_declaration)
+     {
+         int  index  = 0;
+         bool result = false;
+         if(!parse_supports_condition(tokens, index, result, container))
+         {
+-            return false;
++            if(allow_declaration) return eval_supports_declaration(tokens, container);
++            return std::nullopt;
+         }
+         skip_whitespace(tokens, index);
+-        return index == static_cast<int>(tokens.size()) && result;
++        if(index != static_cast<int>(tokens.size())) return std::nullopt;
++        return result;
+     }
+ 
+     // https://drafts.csswg.org/css-cascade-5/#typedef-layer-name
+@@ -256,7 +265,7 @@ namespace litehtml
+                         break;
+                     }
+                     auto condition = normalize(rule->prelude, f_componentize);
+-                    if(eval_supports_condition(condition, doc->container()))
++                    if(evaluate_supports_condition(condition, doc->container()).value_or(false))
+                     {
+                         parse_raw_rules(css_parser::parse_stylesheet(std::move(rule->block.value), false), baseurl, doc,
+                                         media, false, layer);

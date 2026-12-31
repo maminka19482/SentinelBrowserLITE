@@ -1,0 +1,240 @@
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 9b3b87c..e8c1f9b 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -257,6 +257,7 @@ namespace litehtml
+             {
+                 return value->get<Type>();
+             }
++            if(value->is<css_wide>() && value->get<css_wide>() == css_wide::initial) return default_value;
+             if(inherited || value->is<inherit>())
+             {
+                 if(auto _parent = parent())
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 7f2e47b..85901c1 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -60,8 +60,10 @@ namespace litehtml
+     };
+ 
+     struct transform_functions;
++    enum class css_wide { initial, unset, revert, revert_layer };
++
+     struct property_value
+-        : variant<invalid, inherit, int, int_vector, css_length, length_vector, float, web_color, color_vector,
++        : variant<invalid, inherit, css_wide, int, int_vector, css_length, length_vector, float, web_color, color_vector,
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+                   grid_track_list, grid_track_size, grid_line, grid_template_areas, css_quotes, svg_paint,
+                   text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>,
+@@ -114,6 +116,14 @@ namespace litehtml
+ 
+       private:
+         props_map                              m_properties;
++        // Only declarations that cross a layer or origin need a fallback.
++        using fallback_list = std::vector<std::pair<string_id, property_value>>;
++        std::shared_ptr<fallback_list>          m_fallbacks;
++        bool                                    m_has_all = false;
++        static bool cascade_wins(const property_value& a, const property_value& b);
++        void save_fallback(string_id name, const property_value& candidate);
++        const property_value* rollback(string_id name, string_id alias, bool all) const;
++        void wide_property(string_id name, const property_value& value);
+         std::uint32_t                          m_next_order = 0;
+         static std::map<string_id, css_values> m_valid_values;
+ 
+@@ -150,6 +160,8 @@ namespace litehtml
+         void clear()
+         {
+             m_properties.clear();
++            m_fallbacks.reset();
++            m_has_all = false;
+             m_next_order = 0;
+         }
+ 
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index e5eeb8a..9a8c231 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -490,6 +490,15 @@ namespace litehtml
+         const auto* registration = doc ? doc->registration(name) : nullptr;
+         if(const property_value* value = m_style.find_property(name))
+         {
++            if(value->is<css_wide>())
++            {
++                if(value->get<css_wide>() == css_wide::initial)
++                {
++                    if(registration) result = registration->initial;
++                    return registration && !result.empty();
++                }
++                if(registration) return registration->fallback(*this, name, result);
++            }
+             if(value->is<invalid>())
+             {
+                 return registration && registration->fallback(*this, name, result);
+diff --git a/src/style.cpp b/src/style.cpp
+index 804b717..6195ebc 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -325,6 +325,16 @@ namespace litehtml
+ 
+         {_background_position_, {_background_position_x_, _background_position_y_}},
+ 
++        {_mask_position_, {_mask_position_x_, _mask_position_y_}},
++        {_border_spacing_, {__litehtml_border_spacing_x_, __litehtml_border_spacing_y_}},
++        {_border_radius_, {_border_top_left_radius_x_, _border_top_right_radius_x_, _border_bottom_right_radius_x_,
++                           _border_bottom_left_radius_x_, _border_top_left_radius_y_, _border_top_right_radius_y_,
++                           _border_bottom_right_radius_y_, _border_bottom_left_radius_y_}},
++        {_border_top_left_radius_, {_border_top_left_radius_x_, _border_top_left_radius_y_}},
++        {_border_top_right_radius_, {_border_top_right_radius_x_, _border_top_right_radius_y_}},
++        {_border_bottom_right_radius_, {_border_bottom_right_radius_x_, _border_bottom_right_radius_y_}},
++        {_border_bottom_left_radius_, {_border_bottom_left_radius_x_, _border_bottom_left_radius_y_}},
++
+         {_mask_,
+          {_mask_image_, _mask_image_baseurl_, _mask_position_x_, _mask_position_y_, _mask_size_, _mask_repeat_,
+           _mask_origin_, _mask_clip_, _mask_mode_, _mask_composite_}                                                      },
+@@ -1210,15 +1220,20 @@ namespace litehtml
+     }
+ 
+     void style::inherit_property(string_id name, bool important)
++    {
++        wide_property(name, property_value(inherit{}, important));
++    }
++
++    void style::wide_property(string_id name, const property_value& value)
+     {
+         if(const int side = border_side_radius_index(_s(name)); side >= 0)
+         {
+             for(const int corner : {border_side_first_corner[side], border_side_second_corner[side]})
+             {
+                 add_parsed_property(static_cast<string_id>(_border_top_left_radius_x_ + corner),
+-                                    property_value(inherit(), important));
++                                    value);
+                 add_parsed_property(static_cast<string_id>(_border_top_left_radius_y_ + corner),
+-                                    property_value(inherit(), important));
++                                    value);
+             }
+             return;
+         }
+@@ -1227,11 +1242,11 @@ namespace litehtml
+         {
+             for(auto atomic : atomic_properties)
+             {
+-                add_parsed_property(atomic, property_value(inherit(), important));
++                add_parsed_property(atomic, value);
+             }
+         } else
+         {
+-            add_parsed_property(name, property_value(inherit(), important));
++            add_parsed_property(name, value);
+         }
+     }
+ 
+@@ -1398,6 +1413,37 @@ namespace litehtml
+             return;
+         }
+ 
++        static const auto all = _id("all");
++        if(value.size() == 1 && value[0].type == IDENT)
++        {
++            const auto keyword = value[0].ident();
++            const bool rollback = keyword == "revert" || keyword == "revert-layer";
++            const bool specialized = transform_property_index(name) >= 0 || interaction_property_index(name) >= 0 ||
++                font_property_index(name) >= 0 ||
++                (name > _text_shadow_ && is_one_of(_s(name), "place-items", "place-self", "place-content",
++                    "size", "min-size", "max-size", "container", "contain-intrinsic-size",
++                    "page-break-before", "page-break-after", "page-break-inside")) ||
++                text_property_index(name) >= 0 || is_one_of(name, _text_align_, _text_indent_, _text_transform_,
++                                                            _white_space_, _font_variant_);
++            if(rollback || (!specialized && is_one_of(keyword, "inherit", "initial", "unset")))
++            {
++                if(!is_css_property(name) && !is_variable_unit(_s(name))) return;
++                property_value marker = keyword == "inherit" ? property_value(inherit{}, important) :
++                    property_value(keyword == "initial" ? css_wide::initial : keyword == "unset" ? css_wide::unset :
++                                   keyword == "revert" ? css_wide::revert : css_wide::revert_layer, important);
++                if(specialized)
++                {
++                    // Let the property parser identify its own longhands.
++                    style expanded;
++                    expanded.add_property(name, css_token_vector{css_token(IDENT, "inherit")}, baseurl, important, container);
++                    for(auto key : expanded.ordered_property_names()) add_parsed_property(key, marker);
++                    return;
++                }
++                return wide_property(name, marker);
++            }
++        }
++        if(name == all && vars == var_check::none) return;
++
+         if(transform_property_index(name) >= 0)
+         {
+             return parse_transform(name, value, important, vars != var_check::none);
+@@ -4730,7 +4776,7 @@ namespace litehtml
+     // https://drafts.csswg.org/css-cascade-5/#cascade-sort
+     // Returns true when declaration a wins over declaration b. When both declarations have the same scope and
+     // layer, a is expected to have the later declaration order.
+-    static bool cascade_wins(const property_value& a, const property_value& b)
++    bool style::cascade_wins(const property_value& a, const property_value& b)
+     {
+         if(a.m_important != b.m_important)
+         {
+@@ -4755,17 +4801,18 @@ namespace litehtml
+         value.m_cascade_scope = m_cascade_scope;
+         value.m_cascade_rank  = m_cascade_rank;
+ 
++        static const auto all = _id("all");
++        if(name == all) m_has_all = true;
+         auto prop = m_properties.find(name);
+-        if(prop != m_properties.end())
++        if(prop == m_properties.end())
+         {
+-            if(cascade_wins(value, prop->second))
+-            {
+-                prop->second = value;
+-            }
+-        } else
+-        {
+-            m_properties[name] = value;
++            m_properties.emplace(name, std::move(value));
++            return;
+         }
++        const bool wins = cascade_wins(value, prop->second);
++        if(value.m_cascade_scope != prop->second.m_cascade_scope || value.m_cascade_rank != prop->second.m_cascade_rank)
++            save_fallback(name, wins ? prop->second : value);
++        if(wins) prop->second = std::move(value);
+     }
+ 
+     void style::remove_property(string_id name, bool important)
+@@ -4819,18 +4866,23 @@ namespace litehtml
+ 
+     const property_value* style::find_property(string_id name, css_direction direction) const
+     {
+-        auto       it      = m_properties.find(name);
+-        const auto logical = m_properties.find(logical_inline_for_physical(name, direction));
+-        if(logical != m_properties.end() && logical != it &&
+-           (it == m_properties.end() || cascade_wins(logical->second, it->second)))
+-        {
+-            return &logical->second;
+-        }
+-        if(it != m_properties.end())
+-        {
+-            return &it->second;
+-        }
+-        return nullptr;
++        const auto alias = logical_inline_for_physical(name, direction);
++        const auto it = m_properties.find(name);
++        const property_value* winner = it == m_properties.end() ? nullptr : &it->second;
++        const auto consider = [&](string_id key) {
++            const auto found = m_properties.find(key);
++            if(found != m_properties.end() && (!winner || cascade_wins(found->second, *winner)))
++                winner = &found->second;
++        };
++        if(alias != name) consider(alias);
++        // all participates in the same order and importance comparison as a
++        // longhand, without expanding to hundreds of entries on every node.
++        const bool include_all = m_has_all && name != _direction_ && _s(name) != "unicode-bidi" &&
++                                 !is_variable_unit(_s(name));
++        if(include_all) consider(_id("all"));
++        if(winner && winner->is<css_wide>() && winner->get<css_wide>() >= css_wide::revert)
++            return rollback(name, alias, include_all);
++        return winner;
+     }
+ 
+     const property_value& style::get_property(string_id name) const

@@ -1,0 +1,70 @@
+diff --git a/src/document.cpp b/src/document.cpp
+index 3d71672..42c002d 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -473,11 +473,41 @@ namespace litehtml
+                     if(ret)
+                     {
+                         elements_list child;
++                        // The DOM and its source snapshot retain the complete disclosure. Only
++                        // the first direct summary participates in layout while it is closed.
++                        const bool details = node->v.element.tag == GUMBO_TAG_DETAILS;
++                        const bool closed  = details && !ret->get_attr("open");
++                        GumboNode* summary = nullptr;
++                        if(details)
++                        {
++                            for(unsigned int i = 0; i < node->v.element.children.length; ++i)
++                            {
++                                auto* part = static_cast<GumboNode*>(node->v.element.children.data[i]);
++                                if(part->type == GUMBO_NODE_ELEMENT && part->v.element.tag == GUMBO_TAG_SUMMARY)
++                                {
++                                    summary = part;
++                                    break;
++                                }
++                            }
++                            if(summary)
++                            {
++                                create_node(summary, child, parseTextNode, true, source);
++                                for(auto& el : child) ret->appendChild(el);
++                            } else
++                            {
++                                auto fallback = create_element("summary", {});
++                                fallback->appendChild(std::make_shared<el_text>("Details", shared_from_this()));
++                                ret->appendChild(fallback);
++                            }
++                        }
+                         for(unsigned int i = 0; i < node->v.element.children.length; i++)
+                         {
++                            auto* part = static_cast<GumboNode*>(node->v.element.children.data[i]);
++                            if(part == summary) continue;
++                            if(closed && !(part->type == GUMBO_NODE_ELEMENT &&
++                               (part->v.element.tag == GUMBO_TAG_STYLE || part->v.element.tag == GUMBO_TAG_LINK))) continue;
+                             child.clear();
+-                            create_node(static_cast<GumboNode*>(node->v.element.children.data[i]), child, parseTextNode,
+-                                        true, source);
++                            create_node(part, child, parseTextNode, true, source);
+                             std::for_each(child.begin(), child.end(),
+                                           [&ret](element::ptr& el) { ret->appendChild(el); });
+                         }
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index b7128f9..d290080 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1215,7 +1215,16 @@ namespace litehtml
+ 
+     bool litehtml::html_tag::can_be_focused() const
+     {
+-        return !is_inert() && tab_index().has_value();
++        if(is_inert()) return false;
++        if(tab_index().has_value()) return true;
++        if(tag() == _summary_)
++        {
++            auto owner = parent();
++            if(owner && owner->tag() == _details_)
++                for(const auto& child : owner->children())
++                    if(child->tag() == _summary_) return child.get() == this;
++        }
++        return false;
+     }
+ 
+     std::optional<int> litehtml::html_tag::tab_index() const

@@ -1,0 +1,95 @@
+diff --git a/src/gumbo/src/utf8.h b/src/gumbo/src/utf8.h
+--- a/src/gumbo/src/utf8.h
++++ b/src/gumbo/src/utf8.h
+@@ -87,6 +87,10 @@
+ // Advances the current position by one code point.
+ void utf8iterator_next(Utf8Iterator* iter);
+ 
++// In RAWTEXT and script data, only '<' is special in printable ASCII.
++// Stop before line breaks, controls and UTF-8 for normal preprocessing.
++size_t utf8iterator_consume_raw_ascii(Utf8Iterator* iter);
++
+ // Returns the current code point as an integer.
+ int utf8iterator_current(const Utf8Iterator* iter);
+ 
+diff --git a/src/gumbo/src/utf8.c b/src/gumbo/src/utf8.c
+--- a/src/gumbo/src/utf8.c
++++ b/src/gumbo/src/utf8.c
+@@ -220,6 +220,20 @@
+   read_char(iter);
+ }
+ 
++size_t utf8iterator_consume_raw_ascii(Utf8Iterator* iter) {
++  const char* p = iter->_start;
++  while (p < iter->_end && (unsigned char)*p >= 0x20 &&
++         (unsigned char)*p < 0x7f && *p != '<') ++p;
++  const size_t length = p - iter->_start;
++  if (length) {
++    iter->_pos.column += (unsigned)length;
++    iter->_pos.offset += (unsigned)length;
++    iter->_start = p;
++    read_char(iter);
++  }
++  return length;
++}
++
+ int utf8iterator_current(const Utf8Iterator* iter) { return iter->_current; }
+ 
+ void utf8iterator_get_position(
+diff --git a/src/gumbo/src/tokenizer.h b/src/gumbo/src/tokenizer.h
+--- a/src/gumbo/src/tokenizer.h
++++ b/src/gumbo/src/tokenizer.h
+@@ -91,6 +91,9 @@
+ void gumbo_tokenizer_set_is_current_node_foreign(
+     struct GumboInternalParser* parser, bool is_foreign);
+ 
++// Called only after a character in the tree builder's text insertion mode.
++GumboStringPiece gumbo_lex_raw_run(struct GumboInternalParser* parser);
++
+ // Lexes a single token from the specified buffer, filling the output with the
+ // parsed GumboToken data structure.  Returns true for a successful
+ // tokenization, false if a parse error occurs.
+diff --git a/src/gumbo/src/tokenizer.c b/src/gumbo/src/tokenizer.c
+--- a/src/gumbo/src/tokenizer.c
++++ b/src/gumbo/src/tokenizer.c
+@@ -2920,6 +2920,23 @@
+     handle_processing_instruction_state,
+ };
+ 
++GumboStringPiece gumbo_lex_raw_run(GumboParser* parser) {
++  GumboTokenizerState* t = parser->_tokenizer_state;
++  GumboStringPiece span = {NULL, 0};
++  // Keep end-tag lookahead, escaped script data, buffered characters and
++  // character references in the normal tokenizer. No entity decoding occurs
++  // in either of these two ordinary states.
++  if ((t->_state == GUMBO_LEX_RAWTEXT || t->_state == GUMBO_LEX_SCRIPT) &&
++      !t->_temporary_buffer_emit && !t->_reconsume_current_input &&
++      t->_buffered_emit_char == kGumboNoChar &&
++      t->_token_start == utf8iterator_get_char_pointer(&t->_input)) {
++    span.data = t->_token_start;
++    span.length = utf8iterator_consume_raw_ascii(&t->_input);
++    if (span.length) reset_token_start_point(t);
++  }
++  return span;
++}
++
+ bool gumbo_lex(GumboParser* parser, GumboToken* output) {
+   // Because of the spec requirements that...
+   //
+diff --git a/src/gumbo/src/parser.c b/src/gumbo/src/parser.c
+--- a/src/gumbo/src/parser.c
++++ b/src/gumbo/src/parser.c
+@@ -3406,6 +3406,13 @@
+   if (token->type == GUMBO_TOKEN_CHARACTER ||
+       token->type == GUMBO_TOKEN_WHITESPACE) {
+     insert_text_token(parser, token);
++    // The first non-space character already classified the text node. Batch
++    // more characters without changing the treatment of all-whitespace nodes.
++    TextNodeBufferState* text = &parser->_parser_state->_text_node;
++    if (text->_type == GUMBO_NODE_TEXT) {
++      GumboStringPiece span = gumbo_lex_raw_run(parser);
++      if (span.length) gumbo_string_buffer_append_string(parser, &span, &text->_buffer);
++    }
+   } else {
+     // We provide only bare-bones script handling that doesn't involve any of
+     // the parser-pause/already-started/script-nesting flags or re-entrant

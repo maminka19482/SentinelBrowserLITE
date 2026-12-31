@@ -1,0 +1,167 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 6dcaf67..7eabb6e 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -337,6 +337,11 @@ namespace litehtml
+         void append_children_from_string(element& parent, const char* str, bool replace_existing);
+         void dump(dumper& cout);
+ 
++        // Parse synchronously from a caller-owned buffer. No reference survives the call.
++        static document::ptr createFromBytes(const std::string& bytes, document_container* container,
++                                             const std::string& master_styles = litehtml::master_css,
++                                             const std::string& user_styles   = {});
++
+         // see doc/document_createFromString.txt
+         static document::ptr createFromString(estring str, document_container* container,
+                                               const std::string& master_styles = litehtml::master_css,
+@@ -358,7 +363,7 @@ namespace litehtml
+       private:
+         uint_ptr add_font(const font_description& descr, font_metrics* fm);
+ 
+-        std::shared_ptr<element> parse_html(estring str);
++        std::shared_ptr<element> parse_html(const std::string& str, encoding initial, confidence certainty);
+         void         create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root,
+                                  const std::string* source);
+         bool         update_media_lists(const media_features& features);
+diff --git a/include/litehtml/encodings.h b/include/litehtml/encodings.h
+index 6ed7b5a..8810caf 100644
+--- a/include/litehtml/encodings.h
++++ b/include/litehtml/encodings.h
+@@ -88,6 +88,7 @@ namespace litehtml
+     };
+ 
+     encoding bom_sniff(const std::string& str);
++    void     encoding_sniffing_algorithm(const std::string& str, encoding& charset, confidence& certainty);
+     void     encoding_sniffing_algorithm(estring& str);
+ 
+     encoding get_encoding(std::string label);
+diff --git a/src/document.cpp b/src/document.cpp
+index 1f589d0..0930ff4 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -171,6 +171,17 @@ namespace litehtml
+         }
+     }
+ 
++    document::ptr document::createFromBytes(const std::string& bytes, document_container* container,
++                                            const std::string& master_styles, const std::string& user_styles)
++    {
++        auto doc = std::make_shared<document>(container);
++        sbl::load_profile::mark("parse_start", bytes.size());
++        auto root = doc->parse_html(bytes, encoding::null, confidence::certain);
++        sbl::load_profile::mark("parser_released");
++        doc->finalize_from_external_root(root, master_styles, user_styles);
++        return doc;
++    }
++
+     document::ptr document::createFromString(estring str, document_container* container,
+                                              const std::string& master_styles, const std::string& user_styles)
+     {
+@@ -179,7 +190,8 @@ namespace litehtml
+ 
+         // Release the source and temporary parse tree before applying CSS and laying out boxes.
+         sbl::load_profile::mark("parse_start", str.size());
+-        auto root = doc->parse_html(std::move(str));
++        auto root = doc->parse_html(str, str.encoding, str.confidence);
++        std::string().swap(str);
+         sbl::load_profile::mark("parser_released");
+         doc->finalize_from_external_root(root, master_styles, user_styles);
+ 
+@@ -367,9 +379,9 @@ namespace litehtml
+         return encoding::null;
+     }
+ 
+-    element::ptr document::parse_html(estring str)
++    element::ptr document::parse_html(const std::string& str, encoding initial, confidence certainty)
+     {
+-        encoding_sniffing_algorithm(str);
++        encoding_sniffing_algorithm(str, initial, certainty);
+         std::string decoded;
+         const std::string* source = &str;
+         sbl::GumboTree tree(str.size());
+@@ -384,16 +396,16 @@ namespace litehtml
+             }
+             return tree.parse(*source);
+         };
+-        auto* output = parse(str.encoding);
++        auto* output = parse(initial);
+         if(!output || !output->root) return nullptr;
+-        if(str.confidence == confidence::tentative)
++        if(certainty == confidence::tentative)
+         {
+             // The prescan can miss a later meta charset. Keep the original bytes for one retry.
+             const auto meta = get_meta_encoding(output->root);
+             if(meta != encoding::null)
+             {
+-                const auto charset = adjust_meta_encoding(meta, str.encoding);
+-                if(charset != str.encoding)
++                const auto charset = adjust_meta_encoding(meta, initial);
++                if(charset != initial)
+                 {
+                     output = parse(charset);
+                     if(!output || !output->root) return nullptr;
+diff --git a/src/encodings.cpp b/src/encodings.cpp
+index 53cca2d..4a3e6b5 100644
+--- a/src/encodings.cpp
++++ b/src/encodings.cpp
+@@ -8317,14 +8317,14 @@ namespace litehtml
+ 
+     // https://html.spec.whatwg.org/multipage/parsing.html#encoding-sniffing-algorithm
+     // see also doc/document_createFromString.txt
+-    void encoding_sniffing_algorithm(estring& str)
++    void encoding_sniffing_algorithm(const std::string& str, encoding& charset, confidence& certainty)
+     {
+         // 1. If the result of BOM sniffing is an encoding, return that encoding with confidence certain.
+         encoding encoding = bom_sniff(str);
+         if(encoding != encoding::null)
+         {
+-            str.encoding   = encoding;
+-            str.confidence = confidence::certain;
++            charset   = encoding;
++            certainty = confidence::certain;
+             return;
+         }
+ 
+@@ -8334,7 +8334,7 @@ namespace litehtml
+ 
+         // 4. HTTP encoding -> return { encoding, confidence: certain}
+ 
+-        if(str.encoding != encoding::null && str.confidence == confidence::certain)
++        if(charset != encoding::null && certainty == confidence::certain)
+         {
+             return;
+         }
+@@ -8345,8 +8345,8 @@ namespace litehtml
+         encoding = prescan_for_encoding(str);
+         if(encoding != encoding::null)
+         {
+-            str.encoding   = encoding;
+-            str.confidence = confidence::tentative;
++            charset   = encoding;
++            certainty = confidence::tentative;
+             return;
+         }
+ 
+@@ -8360,13 +8360,18 @@ namespace litehtml
+         //    may be UTF-8 or depends on locale or smth else
+ 
+         // if str has no encoding, use the default one
+-        if(str.encoding == encoding::null)
++        if(charset == encoding::null)
+         {
+-            str.encoding = encoding::utf_8;
+-            str.confidence =
++            charset = encoding::utf_8;
++            certainty =
+                 confidence::tentative; // tentative means it will be overridden by <meta> encoding if present
+         }
+-        // otherwise use str.encoding (tentative)
++        // otherwise use charset (tentative)
++    }
++
++    void encoding_sniffing_algorithm(estring& str)
++    {
++        encoding_sniffing_algorithm(str, str.encoding, str.confidence);
+     }
+ 
+ } // namespace litehtml

@@ -1,0 +1,198 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 13c718c..12439b8 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -7,6 +7,8 @@
+ #include "css_fonts.h"
+ #include "css_text.h"
+ #include "css_motion.h"
++#include "css_ident.h"
++#include "page_names.h"
+ #include "gradient.h"
+ #include "html.h"
+ #include "style.h"
+@@ -605,15 +607,20 @@ namespace litehtml
+     }
+ 
+     // var( <custom-property-name> , <declaration-value>? )
++    static bool ident_function(const css_token& tok)
++    {
++        return tok.type == CV_FUNCTION && equal_i(tok.name(), "ident");
++    }
++
+     bool check_var_syntax(const css_token_vector& args)
+     {
+-        if(args.empty() || args[0].type != IDENT)
++        if(args.empty() || (args[0].type != IDENT && !ident_function(args[0])))
+         {
+             return false;
+         }
+ 
+         const std::string& name = args[0].name();
+-        if(name.substr(0, 2) != "--" || name.size() <= 2)
++        if(args[0].type == IDENT && (name.substr(0, 2) != "--" || name.size() <= 2))
+         {
+             return false;
+         }
+@@ -789,6 +796,7 @@ namespace litehtml
+         bool numeric = true;
+         int siblings = 0;
+         int index = 1;
++        const css_attribute_reader* read = nullptr;
+ 
+         bool resolve_tree(css_token& tok, const html_tag* el)
+         {
+@@ -1108,6 +1116,13 @@ namespace litehtml
+             {
+                 if(!conditional_value(tok.value)) return var_check::invalid;
+                 if(found != var_check::environment) found = var_check::valid;
++            } else if(ident_function(tok))
++            {
++                // As with var(), the computed argument type may depend on other substitutions.
++                if(!is_declaration_value(tok.value) || std::any_of(tok.value.begin(), tok.value.end(), [](const auto& t) {
++                       return is_one_of(t.type, COMMA, CURLY_BLOCK);
++                   })) return var_check::invalid;
++                if(found != var_check::environment) found = var_check::valid;
+             } else if(tok.type == CV_FUNCTION && equal_i(tok.name(), "first-valid"))
+             {
+                 if(depth != 0 || tokens.size() != 1 || !valid_choices(tok.value)) return var_check::invalid;
+@@ -2805,7 +2820,6 @@ namespace litehtml
+                 // auto | none | [<string> <string>]+
+                 if(value.size() == 1)
+                 {
+-                    const auto ident = value[0].ident();
+                     if(ident == "auto" || ident == "none")
+                     {
+                         add_parsed_property(
+@@ -4975,7 +4989,7 @@ namespace litehtml
+         {
+             if(tok.type == CV_FUNCTION && equal_i(tok.name(), "var"))
+             {
+-                names.push_back(_id(tok.value.front().name()));
++                if(tok.value.front().type == IDENT) names.push_back(_id(tok.value.front().name()));
+             }
+             if(tok.is_component_value() && !collect_var_names(tok.value, names, budget, depth + 1))
+             {
+@@ -5020,6 +5034,52 @@ namespace litehtml
+         return false;
+     }
+ 
++    // A generated ident is one token even if its value contains spaces,
++    // delimiters, or leading digits. Keep its serialized form safe to reparse.
++    static bool build_ident(css_token& tok)
++    {
++        std::string name, repr;
++        for(const auto& arg : tok.value)
++        {
++            tok.from_attribute |= arg.from_attribute;
++            if(arg.type == STRING || arg.type == IDENT) name += arg.str();
++            else
++            {
++                css_length number;
++                if(!number.from_token(arg, arg.type == NUMBER ? f_integer : f_number) || !std::isfinite(number.val()))
++                    return false;
++                const double value = std::floor(double(number.val()) + .5);
++                if(value < -2147483648. || value > 2147483647.) return false;
++                name += std::to_string(static_cast<int>(value));
++            }
++            if(name.size() > max_var_budget) return false;
++        }
++        if(name.empty()) return false;
++        constexpr char hex[] = "0123456789abcdef";
++        for(size_t i = 0; i < name.size(); ++i)
++        {
++            const unsigned char ch = name[i];
++            const bool digit = ch >= '0' && ch <= '9';
++            if(ch < 0x20 || ch == 0x7f || (digit && (!i || (i == 1 && name[0] == '-'))))
++            {
++                repr += '\\';
++                if(ch >= 16) repr += hex[ch >> 4];
++                repr += hex[ch & 15];
++                repr += ' ';
++            } else
++            {
++                if(!(digit || ch >= 128 || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_' ||
++                     (ch == '-' && name.size() > 1))) repr += '\\';
++                repr += char(ch);
++            }
++        }
++        tok.type = IDENT;
++        tok.str() = std::move(name);
++        tok.repr = std::move(repr);
++        tok.value.clear();
++        return true;
++    }
++
+     // https://drafts.csswg.org/css-variables/#using-variables
+     // var( <custom-property-name> , <declaration-value>? )
+     // Repeated references in independent operands are allowed; depth and aggregate token
+@@ -5035,6 +5095,13 @@ namespace litehtml
+         for(int i = 0; i < static_cast<int>(tokens.size()); i++)
+         {
+             auto& tok = tokens[i];
++            // CSSOM supplies the already expanded custom properties, attributes
++            // and sibling numbers. Leave unrelated functions for their own parser.
++            if(!el && tok.type == CV_FUNCTION && !tree_function(tok) && !ident_function(tok) && !equal_i(tok.name(), "attr"))
++            {
++                if(!subst_var(tok.value, property, el, used_vars, depth + 1, budget, state)) return false;
++                continue;
++            }
+             if(tree_function(tok))
+             {
+                 if(!state.resolve_tree(tok, el)) return false;
+@@ -5079,9 +5146,11 @@ namespace litehtml
+                     attribute_reference ref;
+                     const auto& args = tok.value;
+                     if(!ref.parse(args)) return false;
+-                    const auto owner = is_one_of(el->tag(), __tag_before_, __tag_after_) ? el->parent() : nullptr;
++                    const auto owner = el && is_one_of(el->tag(), __tag_before_, __tag_after_) ? el->parent() : nullptr;
+                     const auto* origin = owner ? owner.get() : el;
+-                    const auto* text = origin->get_attr(args.front().ident().c_str());
++                    const auto attr_name = args.front().ident();
++                    const auto external = state.read ? (*state.read)(attr_name) : std::nullopt;
++                    const auto* text = external ? external->c_str() : origin ? origin->get_attr(attr_name.c_str()) : nullptr;
+                     if(!ref.read(text, selected, budget))
+                     {
+                         if(args.size() > ref.fallback) selected.assign(args.begin() + ref.fallback + 1, args.end());
+@@ -5133,6 +5202,12 @@ namespace litehtml
+                 const bool inherited = equal_i(tok.name(), "inherit");
+                 auto args = std::move(tok.value);
+                 remove_whitespace(args);
++                if(!args.empty() && ident_function(args.front()))
++                {
++                    auto& generated = args.front();
++                    if(!subst_var(generated.value, property, el, used_vars, depth + 1, budget, state) ||
++                       !build_ident(generated)) return false;
++                }
+                 if(!check_var_syntax(args))
+                 {
+                     return false;
+@@ -5202,11 +5277,28 @@ namespace litehtml
+             {
+                 return false;
+             }
++            if(ident_function(tok) && !build_ident(tok)) return false;
+             if(numeric && !resolve_random(tok.value, el, state.property, ordinal)) return false;
+         }
+         return true;
+     }
+ 
++    std::optional<std::string> substitute_identifiers(const std::string& text, int index, int count,
++                                                      const css_attribute_reader& read)
++    {
++        sbl::PageNames names;
++        sbl::PageNames::Scope scope(names);
++        auto tokens = normalize(text, f_componentize | f_remove_whitespace);
++        std::set<string_id> seen;
++        size_t budget = max_var_budget;
++        substitution_state state{empty_id, 0, false, count, index, &read};
++        if(!subst_var(tokens, empty_id, nullptr, seen, 0, budget, state) || attribute_url(tokens) || tokens.empty())
++            return std::nullopt;
++        auto value = get_repr(tokens, 0, -1, true);
++        if(value.size() > 1024) return std::nullopt;
++        return value;
++    }
++
+     bool subst_vars_(string_id name, css_token_vector& tokens, const html_tag* el)
+     {
+         std::set<string_id> used_vars = {name};

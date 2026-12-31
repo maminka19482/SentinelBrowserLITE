@@ -1,0 +1,63 @@
+diff --git a/include/litehtml/document_container.h b/include/litehtml/document_container.h
+index ccc2fcc..3460d07 100644
+--- a/include/litehtml/document_container.h
++++ b/include/litehtml/document_container.h
+@@ -39,6 +39,9 @@ namespace litehtml
+     {
+       public:
+         virtual void add_font_face(const css_token_vector&, const std::shared_ptr<media_query_list_list>&) {}
++        virtual bool has_conditional_fonts() const { return false; }
++        virtual void add_palette_values(const css_token_vector&, const css_token_vector&,
++                                        const std::shared_ptr<media_query_list_list>&) {}
+         virtual void add_feature_values(const css_token_vector&, const css_token_vector&,
+                                         const std::shared_ptr<media_query_list_list>&) {}
+         virtual litehtml::uint_ptr create_font(const font_description& descr, const document* doc,
+diff --git a/src/document.cpp b/src/document.cpp
+index 78195cf..1f589d0 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -2752,8 +2752,14 @@ namespace litehtml
+             // Conditional font-face and font-feature-values rules can change
+             // the selected face without changing the CSS font description.
+             // Preserve old handles until the replacement tree is ready.
+-            fonts_map previous;
+-            if(changed) previous.swap(m_fonts);
++            struct retired_fonts {
++                document_container* container;
++                fonts_map previous;
++                ~retired_fonts() {
++                    for(auto& font : previous) container->delete_font(font.second.font);
++                }
++            } retired{m_container, {}};
++            if(changed && m_container->has_conditional_fonts()) retired.previous.swap(m_fonts);
+             m_uses_viewport_width = m_uses_viewport_height = false;
+             rebuild_selection_style();
+             style_sharing pass(*this);
+@@ -2762,7 +2768,6 @@ namespace litehtml
+             pass.finish();
+             resolve_generated_quotes();
+             rebuild_render_tree();
+-            for(auto& font : previous) m_container->delete_font(font.second.font);
+             return true;
+         }
+         return false;
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 9409c8b..87f05ae 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -315,6 +315,15 @@ namespace litehtml
+                     }
+                     break;
+                 }
++                if(!m_current_query && equal_i(rule->name, "font-palette-values"))
++                {
++                    if(rule->block.type == CURLY_BLOCK && doc && doc->container())
++                    {
++                        doc->container()->add_palette_values(rule->prelude, rule->block.value, media);
++                        import_allowed = false;
++                    }
++                    break;
++                }
+                 if(!m_current_query && equal_i(rule->name, "font-feature-values"))
+                 {
+                     if(rule->block.type == CURLY_BLOCK && doc && doc->container())

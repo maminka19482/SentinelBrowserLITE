@@ -1,0 +1,67 @@
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -36799,6 +36799,11 @@
+     int pc_stack_size;
+ } StackSizeState;
+ 
++static inline int ss_catch_pos(const StackSizeState *s, int pos)
++{
++    return s->catch_pos_tab ? s->catch_pos_tab[pos] : -1;
++}
++
+ /* 'op' is only used for error indication */
+ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
+                                 int pos, int op, int stack_len, int catch_pos)
+@@ -36820,9 +36825,9 @@
+             JS_ThrowInternalError(ctx, "inconsistent stack size: %d %d (pc=%d)",
+                                   s->stack_level_tab[pos], stack_len, pos);
+             return -1;
+-        } else if (s->catch_pos_tab[pos] != catch_pos) {
++        } else if (ss_catch_pos(s, pos) != catch_pos) {
+             JS_ThrowInternalError(ctx, "inconsistent catch position: %d %d (pc=%d)",
+-                                  s->catch_pos_tab[pos], catch_pos, pos);
++                                  ss_catch_pos(s, pos), catch_pos, pos);
+             return -1;
+         } else {
+             return 0;
+@@ -36831,7 +36836,18 @@
+ 
+     /* mark as explored and store the stack size */
+     s->stack_level_tab[pos] = stack_len;
+-    s->catch_pos_tab[pos] = catch_pos;
++    /* Most functions never enter a catch or iterator cleanup region.
++       All previously visited PCs have the implicit value -1. */
++    if (catch_pos >= 0) {
++        if (unlikely(!s->catch_pos_tab)) {
++            size_t size = sizeof(s->catch_pos_tab[0]) * s->bc_len;
++            s->catch_pos_tab = js_malloc(ctx, size);
++            if (!s->catch_pos_tab)
++                return -1;
++            memset(s->catch_pos_tab, 0xff, size);
++        }
++        s->catch_pos_tab[pos] = catch_pos;
++    }
+ 
+     /* queue the new PC to explore */
+     if (js_resize_array(ctx, (void **)&s->pc_stack, sizeof(s->pc_stack[0]),
+@@ -36860,9 +36876,7 @@
+     for(i = 0; i < s->bc_len; i++)
+         s->stack_level_tab[i] = 0xffff;
+     s->pc_stack = NULL;
+-    s->catch_pos_tab = js_malloc(ctx, sizeof(s->catch_pos_tab[0]) * s->bc_len);
+-    if (!s->catch_pos_tab)
+-        goto fail;
++    s->catch_pos_tab = NULL;
+ 
+     s->stack_len_max = 0;
+     s->pc_stack_len = 0;
+@@ -36877,7 +36891,7 @@
+             goto fail;
+         pos = s->pc_stack[--s->pc_stack_len];
+         stack_len = s->stack_level_tab[pos];
+-        catch_pos = s->catch_pos_tab[pos];
++        catch_pos = ss_catch_pos(s, pos);
+         op = bc_buf[pos];
+         if (op == 0 || op >= OP_COUNT) {
+             JS_ThrowInternalError(ctx, "invalid opcode (op=%d, pc=%d)", op, pos);

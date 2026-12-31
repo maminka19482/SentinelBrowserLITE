@@ -4,11 +4,14 @@
 #include "reader.h"
 #include "loader.h"
 #include "script.h"
+#include "video.h"
+#include "wheel_input.h"
 #include <commctrl.h>
 #include <array>
 #include <memory>
 #include <algorithm>
 #include <cmath>
+#include <unordered_set>
 
 namespace sbl {
 using Path = std::filesystem::path;
@@ -18,7 +21,8 @@ enum Command : int {
     Address = 101, NewTab, CloseTab, Back, Forward, Refresh, ReadPage, Bookmark, Menu,
     Go, FocusAddress, NextTab, PrevTab, ShowBookmarks, ShowHistory, OpenFile, SavePage,
     ZoomIn, ZoomOut, ZoomReset, Theme, Fullscreen, Reopen, ClearHistory, PrintPage,
-    ShowTabs, FocusPage, Cancel, OpenMenu, MoreTabs, BlockSite, ConvertImage, FirstTab = 200, TabBase = 1000
+    ShowTabs, FocusPage, Cancel, OpenMenu, MoreTabs, BlockSite, ConvertImage, ClearSiteData,
+    FirstTab = 200, TabBase = 1000
 };
 constexpr UINT CloseById = WM_APP + 1;
 constexpr UINT ViewportChanged = WM_APP + 3;
@@ -31,11 +35,17 @@ struct LivePage {
     PageData data;
     std::unique_ptr<Reader> view;
     std::unique_ptr<Script> script;
+    std::unique_ptr<Video> video;
     ScriptViewport viewport;
     std::deque<Job> pending;
+    // Completions still occupy one of the page's network slots while JS is suspended.
+    std::vector<Result> deferred;
+    std::unordered_set<ModuleKey,ModuleKey::Hash> requested_modules;
+    std::vector<ModuleSource> modules;
     unsigned in_flight = 0, critical = 0;
-    ULONGLONG tick_at = 0, render_at = 0;
-    bool started = false;
+    ULONGLONG tick_at = 0, render_at = 0, image_at = 0, scrolling_until = 0;
+    Reader::ImageUpdate image_update = Reader::ImageUpdate::None;
+    bool started = false, styles_changed = false;
 };
 
 struct HistoryEntry {
@@ -50,6 +60,7 @@ struct Tab {
     Text url, title, message, notice, draft;
     Path file;
     std::shared_ptr<Load> load;
+    StorageSession storage_session;
     std::shared_ptr<LivePage> web;
     std::vector<HistoryEntry> past, future;
     std::string history_state;
@@ -86,6 +97,7 @@ private:
     std::vector<Text> closed_;
     unsigned next_id_ = 1;
     ULONGLONG timer_due_ = 0;
+    bool startup_ready_ = false;
     int active_ = -1;
     HWND window_ = nullptr, address_ = nullptr, page_ = nullptr;
     std::array<HWND, FirstTab> controls_{};
@@ -94,7 +106,8 @@ private:
     RECT bounds_{}, field_{}, home_{}, notice_rect_{};
     WINDOWPLACEMENT placement_{sizeof(WINDOWPLACEMENT)};
     DWORD style_ = 0;
-    int dpi_ = 96, width_ = 0, height_ = 0, wheel_ = 0;
+    int dpi_ = 96, width_ = 0, height_ = 0;
+    WheelInput wheel_;
     bool dark_ = false, fullscreen_ = false, minimized_ = false, closing_ = false;
     bool setting_ = false, laying_out_ = false, resize_posted_ = false;
     HWND hovered_ = nullptr;
@@ -118,7 +131,7 @@ private:
     void location_changed(Tab& tab, Text url, bool traversal);
     void travel(Tab& tab, bool back);
     void popup(Tab& opener, Text url, std::optional<std::string> post = {});
-    void submit();
+    void submit(bool new_tab = false);
     void open_local(const Path& file);
     void open_picker();
     void toggle_reader(Tab& tab);
@@ -144,13 +157,16 @@ private:
     Text caption(const Tab& tab) const;
     void received(Result result);
     void queue_resources(Tab& tab);
-    void queue_images(Tab& tab);
+    void queue_layout_resources(Tab& tab);
     void send_jobs(Tab& tab);
     void start_scripts(Tab& tab);
+    void finish_loading(Tab& tab);
     ScriptViewport script_viewport() const;
     void queue_resize();
     bool apply(Tab& tab, ScriptUpdate update, bool gesture = false);
     bool render(Tab& tab, bool preserve = true);
+    void layout_finished(Tab& tab, int previous_scroll, bool preserve);
+    void present_images(Tab& tab);
     void changed(Tab& tab);
     void fail(Tab& tab, const wchar_t* message);
     void visibility(Tab& tab, bool show);

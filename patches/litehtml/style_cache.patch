@@ -1,0 +1,98 @@
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index 82f6a2b..ba75a62 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -161,7 +161,7 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+     if(local && !*local)
+     {
+         auto doc = get_document();
+-        if(doc && doc->sharing) shared = doc->sharing->text_for(el_parent->m_css);
++        if(doc && doc->sharing) shared = doc->sharing->text_for(el_parent);
+         if(shared && *shared) *local = *shared;
+     }
+     if(local && *local)
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 704e9ba..6a5b8e3 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -329,6 +329,7 @@ namespace litehtml
+ 
+     void litehtml::html_tag::apply_stylesheet(const litehtml::css& stylesheet)
+     {
++        style_sharing::cascade cascade(get_document()->sharing, m_style);
+         for(const auto& sel : stylesheet.selectors())
+         {
+             // optimization
+@@ -412,7 +413,7 @@ namespace litehtml
+                         {
+                             if(!content_none)
+                             {
+-                                add_style(*sel->m_style);
++                                cascade.append(*sel->m_style);
+                             }
+                         }
+                         us.m_used = true;
+@@ -441,7 +442,7 @@ namespace litehtml
+                                 apply_before_after();
+                             } else
+                             {
+-                                add_style(*sel->m_style);
++                                cascade.append(*sel->m_style);
+                                 us.m_used = true;
+                             }
+                         }
+@@ -450,13 +451,14 @@ namespace litehtml
+                         apply_before_after();
+                     } else
+                     {
+-                        add_style(*sel->m_style);
++                        cascade.append(*sel->m_style);
+                         us.m_used = true;
+                     }
+                 }
+                 m_used_styles.append(std::move(us));
+             }
+         }
++        cascade.apply();
+ 
+         for(auto& el : m_children)
+         {
+@@ -2246,9 +2248,11 @@ namespace litehtml
+         // Presentational hints must be applied after the UA rules and before the author rules, the
+         // same position they had when parse_attributes() ran.
+         bool       hints_applied = !m_extra || m_extra->hints.read().empty();
+-        const auto apply_hints   = [this, &hints_applied]() {
++        style_sharing::cascade cascade(get_document()->sharing, m_style);
++        const auto apply_hints   = [this, &hints_applied, &cascade]() {
+             if(!hints_applied)
+             {
++                cascade.apply();
+                 m_style.combine(m_extra->hints.read());
+                 hints_applied = true;
+             }
+@@ -2308,7 +2312,7 @@ namespace litehtml
+                                 used = true;
+                             } else
+                             {
+-                                add_style(*usel.m_selector->m_style);
++                                cascade.append(*usel.m_selector->m_style);
+                                 used = true;
+                             }
+                         }
+@@ -2330,7 +2334,7 @@ namespace litehtml
+                         used = true;
+                     } else
+                     {
+-                        add_style(*usel.m_selector->m_style);
++                        cascade.append(*usel.m_selector->m_style);
+                         used = true;
+                     }
+                 }
+@@ -2339,6 +2343,7 @@ namespace litehtml
+         }
+ 
+         apply_hints();
++        cascade.apply();
+ 
+         if(!m_extra) return;
+         auto& selection_rules = m_extra->selection_rules;

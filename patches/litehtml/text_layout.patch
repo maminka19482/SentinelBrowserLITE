@@ -1,0 +1,1075 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index 7df1489..2411793 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -43,6 +43,9 @@ namespace litehtml
+         overflow         m_overflow_x  = overflow_visible;
+         overflow         m_overflow_y  = overflow_visible;
+         white_space      m_white_space = white_space_normal;
++        text_layout      m_text;
++        std::shared_ptr<const struct text_overflow_style> m_text_overflow;
++        void compute_text(const html_tag& el, const std::shared_ptr<document>& doc);
+         style_display    m_display     = display_inline;
+         visibility       m_visibility  = visibility_visible;
+         appearance       m_appearance  = appearance_none;
+@@ -191,6 +194,10 @@ namespace litehtml
+         overflow get_overflow_x() const;
+         overflow get_overflow_y() const;
+ 
++        const text_layout& text() const { return m_text; }
++        const text_overflow_style* text_overflow() const { return m_text_overflow.get(); }
++        void set_text_layout(const text_layout& value) { m_text = value; }
++        text_align line_alignment(bool last) const;
+         white_space get_white_space() const;
+         void        set_white_space(white_space mWhiteSpace);
+ 
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index 127db61..7f4facb 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -439,13 +439,16 @@ namespace litehtml
+         text_transform_none,
+         text_transform_capitalize,
+         text_transform_uppercase,
+-        text_transform_lowercase
++        text_transform_lowercase,
++        text_transform_case_mask = 3,
++        text_transform_full_width = 4,
++        text_transform_full_size_kana = 8
+     };
+ 
+     // ==========================================================
+     // CSS Property: white-space
+     // ==========================================================
+-    inline constexpr auto white_space_strings = split_css_values<5>("normal;nowrap;pre;pre-line;pre-wrap");
++    inline constexpr auto white_space_strings = split_css_values<6>("normal;nowrap;pre;pre-line;pre-wrap;break-spaces");
+ 
+     enum white_space
+     {
+@@ -453,7 +456,33 @@ namespace litehtml
+         white_space_nowrap,
+         white_space_pre,
+         white_space_pre_line,
+-        white_space_pre_wrap
++        white_space_pre_wrap,
++        white_space_break_spaces
++    };
++
++    // Longhands with separate inheritance and cascade, including combinations
++    // that have no equivalent legacy white-space keyword.
++    struct text_layout
++    {
++        enum collapse_mode : unsigned char { collapse, discard, preserve, preserve_breaks, preserve_spaces, break_spaces };
++        enum trim_edges : unsigned char { discard_before = 1, discard_after = 2, discard_inner = 4 };
++        enum wrap_style : unsigned char { automatic, balance, stable, pretty };
++        enum justification : unsigned char { auto_justify, none, inter_word, inter_character };
++        enum separator : unsigned char { original, space, ideographic };
++        enum word_break_mode : unsigned char { normal, keep_all, break_all };
++        enum overflow_wrap_mode : unsigned char { normal_wrap, break_word, anywhere };
++        enum line_break_mode : unsigned char { auto_line, loose, normal_line, strict, anywhere_line };
++        float tab_size = 8, line_step = 0, line_padding = 0;
++        collapse_mode whitespace = collapse;
++        unsigned char trim = 0;
++        wrap_style wrap = automatic;
++        signed char align_last = -1;
++        justification justify = auto_justify;
++        separator word_space = original;
++        word_break_mode word_break = normal;
++        overflow_wrap_mode overflow_wrap = normal_wrap;
++        line_break_mode line_break = auto_line;
++        bool nowrap = false, tab_number = true, hanging = false, each_line = false;
+     };
+ 
+     // ==========================================================
+diff --git a/include/litehtml/document_container.h b/include/litehtml/document_container.h
+index 0015aba..5f3a30b 100644
+--- a/include/litehtml/document_container.h
++++ b/include/litehtml/document_container.h
+@@ -44,6 +44,11 @@ namespace litehtml
+         virtual void               draw_text(litehtml::uint_ptr hdc, const char* text, litehtml::uint_ptr hFont,
+                                              litehtml::web_color color, const litehtml::position& pos,
+                                              const litehtml::clipping* clip)                                     = 0;
++        virtual void draw_faded_text(uint_ptr hdc, const char* text, uint_ptr font, web_color color,
++                                     const position& pos, const clipping* clip, float, float, float, float)
++        {
++            draw_text(hdc, text, font, color, pos, clip);
++        }
+         // Draws one text shadow behind text. Default no-op for containers without shadow support.
+         virtual void draw_text_shadow(litehtml::uint_ptr /*hdc*/, const char* /*text*/, litehtml::uint_ptr /*hFont*/,
+                                       const litehtml::position& /*pos*/, const litehtml::text_shadow_paint& /*shadow*/,
+diff --git a/include/litehtml/el_text.h b/include/litehtml/el_text.h
+index b55a136..b4225f4 100644
+--- a/include/litehtml/el_text.h
++++ b/include/litehtml/el_text.h
+@@ -13,7 +13,7 @@ namespace litehtml
+         std::string m_text;
+         // Most runs render their source verbatim. Common whitespace substitutions
+         // need no allocation, even on pages containing thousands of single spaces.
+-        enum class whitespace : unsigned char { original, space, tab, empty };
++        enum class whitespace : unsigned char { original, space, tab, empty, ideographic, trimmed };
+         std::unique_ptr<std::string> m_transformed_text;
+         size                         m_size;
+         bool                         m_draw_spaces;
+@@ -25,6 +25,8 @@ namespace litehtml
+         el_text(const char* text, const document::ptr& doc);
+ 
+         void get_text(std::string& text) const override;
++        bool is_tab() const { return m_whitespace == whitespace::tab; }
++        void trim_space() { m_whitespace = whitespace::trimmed; m_size = {}; }
+ 
+         const std::string* rendered_text() const override
+         {
+diff --git a/include/litehtml/line_box.h b/include/litehtml/line_box.h
+index 94da290..cc8c019 100644
+--- a/include/litehtml/line_box.h
++++ b/include/litehtml/line_box.h
+@@ -246,7 +246,7 @@ namespace litehtml
+         }
+ 
+         void    add_item(line_box_item item);
+-        bool    can_hold(const line_box_item& item, white_space ws) const;
++        bool    can_hold(const line_box_item& item, white_space ws, pixel_t wrap_width) const;
+         bool    is_empty() const;
+         pixel_t baseline() const;
+         pixel_t top_margin() const;
+@@ -255,7 +255,7 @@ namespace litehtml
+         // Moves the line and the inline boxes it added by (dx, dy).
+         void shift(pixel_t dx, pixel_t dy);
+ 
+-        std::vector<line_box_item>   finish(bool last_box, const containing_block_context& containing_block_size);
++        std::vector<line_box_item>   finish(bool last_box, const containing_block_context& containing_block_size, const css_properties& block);
+         std::vector<line_box_item>   new_width(pixel_t left, pixel_t right);
+         std::shared_ptr<render_item> get_last_text_part() const;
+         std::shared_ptr<render_item> get_first_text_part() const;
+diff --git a/include/litehtml/render_inline_context.h b/include/litehtml/render_inline_context.h
+index f9b838c..9a39d2b 100644
+--- a/include/litehtml/render_inline_context.h
++++ b/include/litehtml/render_inline_context.h
+@@ -44,6 +44,11 @@ namespace litehtml
+         size_t m_line_count = 0;
+         line_box& last_line() { return m_line_boxes[m_line_count - 1]; }
+         pixel_t                         m_max_line_width;
++        pixel_t                         m_wrap_width;
++        pixel_t line_indent(size_t index, const containing_block_context& self_size) const;
++        pixel_t preferred_wrap_width(pixel_t width) const;
++        bool split_word(const std::shared_ptr<render_item>& item, const size& measured,
++                        const containing_block_context& self_size, formatting_context* fmt_ctx);
+ 
+         void    calc_intrinsic_size() override;
+         pixel_t _render_content(pixel_t x, pixel_t y, bool second_pass, const containing_block_context& self_size,
+diff --git a/include/litehtml/render_text.h b/include/litehtml/render_text.h
+index 15a3afb..771e0e9 100644
+--- a/include/litehtml/render_text.h
++++ b/include/litehtml/render_text.h
+@@ -5,12 +5,22 @@
+ 
+ namespace litehtml
+ {
++    // Truncation is a paint effect. Preserve full layout and selection ranges.
++    struct text_overflow_paint
++    {
++        std::string replacement;
++        float shift = 0;
++        float left = 0, right = 0, fade_left = 0, fade_right = 0;
++        bool replace = false;
++    };
++
+     class render_text : public render_item
+     {
+       protected:
+         void calc_intrinsic_size() override;
+ 
+       public:
++        std::unique_ptr<text_overflow_paint> overflow_paint;
+         explicit render_text(std::shared_ptr<element> src_el) :
+             render_item(std::move(src_el))
+         {
+@@ -30,6 +40,16 @@ namespace litehtml
+         // Text hit testing uses m_pos and returns the enclosing element.
+         bool is_point_inside(pixel_t, pixel_t) const override { return false; }
+     };
++    // A word that crosses lines keeps its one DOM text node. Only a split
++    // run needs child boxes carrying display strings and UTF-16 ranges.
++    class render_text_part : public render_text
++    {
++      public:
++        std::string value;
++        unsigned start, end;
++        render_text_part(const std::shared_ptr<element>& source, std::string part, unsigned first, unsigned last) :
++            render_text(source), value(std::move(part)), start(first), end(last) {}
++    };
+ } // namespace litehtml
+ 
+ #endif // LITEHTML_RENDER_TEXT_H
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 3d6ba84..2e2b770 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -37,11 +37,17 @@ namespace litehtml
+         cascade_scope_user,
+     };
+ 
++    struct text_indent_value
++    {
++        css_length distance;
++        bool hanging = false, each_line = false;
++    };
++
+     struct property_value
+         : variant<invalid, inherit, int, int_vector, css_length, length_vector, float, web_color, color_vector,
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+                   grid_track_list, grid_track_size, grid_line, grid_template_areas, css_quotes, svg_paint,
+-                  text_shadow_vector>
++                  text_shadow_vector, text_indent_value>
+     {
+         bool                     m_important = false;
+         bool                     m_has_var   = false; // css_token_vector, parsing is delayed because of var()
+@@ -139,6 +145,7 @@ namespace litehtml
+       private:
+         void parse_interaction(string_id, const css_token_vector&, bool, bool, document_container*);
+         void parse_font_option(string_id, const css_token_vector&, bool, bool);
++        void parse_text_option(string_id, const css_token_vector&, bool, bool);
+         void inherit_property(string_id name, bool important);
+ 
+         void parse_background(const css_token_vector& tokens, const std::string& baseurl, bool important,
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 7b3d0f9..235af78 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -1,6 +1,7 @@
+ #include "html.h"
+ #include "css_properties.h"
+ #include "css_fonts.h"
++#include "css_text.h"
+ #include <algorithm>
+ #include <cmath>
+ #include "document.h"
+@@ -52,14 +53,10 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     };
+     m_overflow_x = compute_overflow(overflow_x, overflow_y);
+     m_overflow_y = compute_overflow(overflow_y, overflow_x);
+-    m_text_align =
+-        static_cast<text_align>(el->get_property<int>(_text_align_, true, text_align_left, offset(m_text_align)));
+     m_vertical_align = static_cast<vertical_align>(
+         el->get_property<int>(_vertical_align_, false, va_baseline, offset(m_vertical_align)));
+     m_text_transform = static_cast<text_transform>(
+         el->get_property<int>(_text_transform_, true, text_transform_none, offset(m_text_transform)));
+-    m_white_space =
+-        static_cast<white_space>(el->get_property<int>(_white_space_, true, white_space_normal, offset(m_white_space)));
+     m_caption_side = static_cast<caption_side>(
+         el->get_property<int>(_caption_side_, true, caption_side_top, offset(m_caption_side)));
+     m_mix_blend_mode = static_cast<mix_blend_mode>(
+@@ -427,7 +424,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     m_content = el->get_property<std::string>(_content_, false, "", offset(m_content));
+     m_cursor  = el->get_property<std::string>(_cursor_, true, "auto", offset(m_cursor));
+ 
+-    m_css_text_indent = el->get_property<css_length>(_text_indent_, true, 0, offset(m_css_text_indent));
++    compute_text(*el, doc);
+     doc->cvt_units(m_css_text_indent, m_font_metrics, 0_px);
+ 
+     m_list_style_type = static_cast<list_style_type>(
+@@ -808,6 +805,7 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+     descr.emphasis_color       = m_text_emphasis_color;
+     descr.emphasis_position    = m_text_emphasis_position;
+     compute_font_options(*el, descr);
++    compute_text_spacing(*el, descr);
+ 
+     m_font_description = descr;
+     m_font             = doc->get_font(descr, &m_font_metrics);
+@@ -1147,6 +1145,21 @@ std::string litehtml::css_properties::layout_signature() const
+ 
+     add_int("white_space", static_cast<int>(m_white_space));
+     add_int("text_align", static_cast<int>(m_text_align));
++    add_int("whitespace", m_text.whitespace);
++    add_int("trim", m_text.trim);
++    add_int("nowrap", m_text.nowrap);
++    add_int("wrap_style", m_text.wrap);
++    add_int("align_last", m_text.align_last);
++    add_int("justify", m_text.justify);
++    add_int("word_space", m_text.word_space);
++    add_int("word_break", m_text.word_break);
++    add_int("overflow_wrap", m_text.overflow_wrap);
++    add_int("line_break", m_text.line_break);
++    add_int("indent_flags", int(m_text.hanging) | (m_text.each_line << 1));
++    add_float("tab_size", m_text.tab_number ? m_text.tab_size : -m_text.tab_size);
++    add_float("line_step", m_text.line_step);
++    add_float("line_padding", m_text.line_padding);
++    if(m_text_overflow) append_overflow_hash(ret, *m_text_overflow);
+     add_int("text_transform", static_cast<int>(m_text_transform));
+     add_int("vertical_align", static_cast<int>(m_vertical_align));
+     add_int("caption_side", static_cast<int>(m_caption_side));
+@@ -1188,6 +1201,7 @@ std::string litehtml::css_properties::layout_signature() const
+     // depends on the family, size, weight, style and metrics below.
+     add_length("font_size", m_font_size);
+     add("font_family", m_font_family);
++    if(m_font_description.options) append_font_hash(ret, *m_font_description.options);
+     add_length("font_weight", m_font_weight);
+     add_int("font_style", static_cast<int>(m_font_style));
+     add_float("font_metrics_size", m_font_metrics.font_size.value());
+diff --git a/src/document_container.cpp b/src/document_container.cpp
+index b0ece92..c4cc76d 100644
+--- a/src/document_container.cpp
++++ b/src/document_container.cpp
+@@ -8,7 +8,7 @@ void litehtml::document_container::split_text(const char* text, const std::funct
+     std::u32string str_in = static_cast<const char32_t*>(utf8_to_utf32(text));
+     for(auto c : str_in)
+     {
+-        if(c <= ' ' && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'))
++        if(c == 0x200b || (c <= ' ' && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f')))
+         {
+             if(!str.empty())
+             {
+diff --git a/src/el_space.cpp b/src/el_space.cpp
+index c95fe5f..d8e5013 100644
+--- a/src/el_space.cpp
++++ b/src/el_space.cpp
+@@ -9,21 +9,15 @@ litehtml::el_space::el_space(const char* text, const std::shared_ptr<document>&
+ 
+ bool litehtml::el_space::is_white_space() const
+ {
+-    white_space ws = css().get_white_space();
+-    return ws == white_space_normal || ws == white_space_nowrap || ws == white_space_pre_line;
++    const auto mode = css().text().whitespace;
++    return mode == text_layout::collapse || (mode == text_layout::preserve_breaks && !is_break());
+ }
+ 
+ bool litehtml::el_space::is_break() const
+ {
+-    white_space ws = css().get_white_space();
+-    if(ws == white_space_pre || ws == white_space_pre_line || ws == white_space_pre_wrap)
+-    {
+-        if(m_text == "\n")
+-        {
+-            return true;
+-        }
+-    }
+-    return false;
++    const auto mode = css().text().whitespace;
++    return m_whitespace != whitespace::trimmed && (mode == text_layout::preserve || mode == text_layout::preserve_breaks || mode == text_layout::break_spaces) &&
++           m_text == "\n";
+ }
+ 
+ bool litehtml::el_space::is_space() const
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index ff9ae4f..130bc52 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -2,6 +2,7 @@
+ #include "el_text.h"
+ #include "css_sharing.h"
+ #include "render_item.h"
++#include "render_text.h"
+ #include "document_container.h"
+ #include "utf8_strings.h"
+ #include <algorithm>
+@@ -125,7 +126,13 @@ const std::string& litehtml::el_text::display_text() const
+     {
+     case whitespace::space: return space;
+     case whitespace::tab:   return tab;
++    case whitespace::trimmed:
+     case whitespace::empty: return empty;
++    case whitespace::ideographic:
++        {
++            static const std::string separator("\u3000");
++            return separator;
++        }
+     default:                return m_transformed_text ? *m_transformed_text : m_text;
+     }
+ }
+@@ -168,6 +175,7 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+             css().set_font(el_parent->css().get_font());
+             css().set_font_metrics(el_parent->css().get_font_metrics());
+             css().set_white_space(el_parent->css().get_white_space());
++            css().set_text_layout(el_parent->css().text());
+             css().set_text_transform(el_parent->css().get_text_transform());
+             css().set_visibility(el_parent->css().get_visibility());
+         }
+@@ -186,9 +194,21 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+ 
+     m_transformed_text.reset();
+     m_whitespace = whitespace::original;
+-    if(is_white_space())
++    if(m_text == "\u200b")
++    {
++        const auto word_space = css().text().word_space;
++        if(word_space == text_layout::original) m_whitespace = whitespace::empty;
++        else if(word_space == text_layout::ideographic || (css().get_text_transform() & text_transform_full_width))
++            m_whitespace = whitespace::ideographic;
++        else m_whitespace = whitespace::space;
++    } else if(is_space() && css().text().whitespace == text_layout::discard)
++    {
++        m_whitespace = whitespace::empty;
++    } else if(is_white_space() || (is_space() && css().text().whitespace == text_layout::preserve_spaces) ||
++              m_text == " ")
+     {
+-        m_whitespace = whitespace::space;
++        m_whitespace = (css().get_text_transform() & text_transform_full_width)
++                           ? whitespace::ideographic : whitespace::space;
+     } else if(m_text == "\t")
+     {
+         m_whitespace = whitespace::tab;
+@@ -201,7 +221,7 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+         // A word may be split between several elements (e.g. "T<span>his</span>"). Its continuation must not be
+         // capitalized, so the leading part of the text that continues the previous word is kept as is.
+         std::string word_tail;
+-        if(m_css->get_text_transform() == text_transform_capitalize && is_word_char(prev_char(shared_from_this())))
++        if((m_css->get_text_transform() & text_transform_case_mask) == text_transform_capitalize && is_word_char(prev_char(shared_from_this())))
+         {
+             int idx = 0;
+             while(idx < static_cast<int>(m_text.size()))
+@@ -220,7 +240,12 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+         {
+             get_document()->container()->transform_text(transformed, m_css->get_text_transform());
+         }
+-        if(!word_tail.empty()) transformed.insert(0, word_tail);
++        if(!word_tail.empty())
++        {
++            const int variants = m_css->get_text_transform() & ~text_transform_case_mask;
++            if(variants) get_document()->container()->transform_text(word_tail, static_cast<text_transform>(variants));
++            transformed.insert(0, word_tail);
++        }
+         if(transformed != m_text)
+         {
+             m_transformed_text = std::make_unique<std::string>(std::move(transformed));
+@@ -234,14 +259,24 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+         font = el_parent->css().get_font();
+         fm   = el_parent->css().get_font_metrics();
+     }
+-    if(is_break() || !font)
++    if(is_break() || !font || m_whitespace == whitespace::empty)
+     {
+         m_size.height = 0;
+         m_size.width  = 0;
+     } else
+     {
+         m_size.height = fm.height;
+-        m_size.width  = get_document()->container()->text_width(display_text().c_str(), font);
++        if(m_whitespace == whitespace::ideographic)
++        {
++            // A missing ideographic space in a Western fixed-pitch font can
++            // otherwise measure as a narrow missing-glyph box.
++            m_size.width = fm.font_size;
++        } else if(is_tab())
++        {
++            const auto& t = css().text();
++            const float unit = t.tab_number ? get_document()->container()->text_width(" ", font).value() : 1.f;
++            m_size.width = std::min(css_length::max_math_pixels, unit * t.tab_size);
++        } else m_size.width = get_document()->container()->text_width(display_text().c_str(), font);
+     }
+     m_draw_spaces = fm.draw_spaces;
+ }
+@@ -345,7 +380,13 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+         return;
+     }
+ 
++    if(!ri->children().empty()) return;
++    const auto* part = dynamic_cast<render_text_part*>(ri.get());
++    const auto* effect = static_cast<const render_text&>(*ri).overflow_paint.get();
++    const auto& rendered = effect && effect->replace ? effect->replacement : part ? part->value : display_text();
++    if(rendered.empty()) return;
+     position pos  = ri->pos();
++    if(effect) pos.x += effect->shift;
+     pos.x        += x;
+     pos.y        += y;
+     pos.round();
+@@ -402,7 +443,7 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+ 
+     const bool has_decoration = sel.decoration_line && *sel.decoration_line != text_decoration_line_none;
+ 
+-    if(is_white_space() && !m_draw_spaces && !(selected && has_decoration))
++    if(is_white_space() && !m_draw_spaces && !(selected && has_decoration) && !(effect && effect->replace))
+     {
+         return;
+     }
+@@ -446,10 +487,15 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+             sp.y     = it->y.val();
+             sp.blur  = std::max(0_px, pixel_t(it->blur.val()));
+             sp.color = it->color.is_current_color ? color : it->color;
+-            doc->container()->draw_text_shadow(hdc, display_text().c_str(), font, pos, sp, clip_chain);
++            doc->container()->draw_text_shadow(hdc, rendered.c_str(), font, pos, sp, clip_chain);
+         }
+     }
+-    doc->container()->draw_text(hdc, display_text().c_str(), font, color, pos, clip_chain);
++    if(effect && (effect->fade_left || effect->fade_right))
++    {
++        doc->container()->draw_faded_text(hdc, rendered.c_str(), font, color, pos, clip_chain,
++                                          x.value() + effect->left, x.value() + effect->right,
++                                          effect->fade_left, effect->fade_right);
++    } else doc->container()->draw_text(hdc, rendered.c_str(), font, color, pos, clip_chain);
+ }
+ 
+ std::string litehtml::el_text::dump_get_name()
+diff --git a/src/element.cpp b/src/element.cpp
+index 18fa74b..e705a11 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -744,6 +744,7 @@ namespace litehtml
+         {
+             return;
+         }
++        if(is_space() && !is_break() && rendered_text() && rendered_text()->empty()) return;
+         if(css().get_display() == display_contents)
+         {
+             for(const auto& child : m_children)
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index d59c63d..684f614 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -10,6 +10,7 @@
+ #include "document_container.h"
+ #include "html_microsyntaxes.h"
+ #include "html_tag.h"
++#include "el_space.h"
+ #include "css_interaction.h"
+ #include "internal.h"
+ #include "iterators.h"
+@@ -587,9 +588,32 @@ namespace litehtml
+         handle_counter_properties();
+         if(recursive)
+         {
++            bool trim = css().text().trim & text_layout::discard_inner;
+             for(const auto& el : m_children)
+             {
+                 el->compute_styles();
++                trim |= !el->is_text() && el->css().text().trim != 0;
++            }
++            // Each child is styled before trimming, keeping computed styles shareable
++            // and the source characters available when styles change.
++            if(trim)
++            {
++                const bool inner = css().text().trim & text_layout::discard_inner;
++                bool following = inner;
++                size_t start = 0;
++                for(size_t i = 0; i <= m_children.size(); ++i)
++                {
++                    if(i < m_children.size() && m_children[i]->is_space()) continue;
++                    const int edges = i == m_children.size() ? (inner ? text_layout::discard_before : 0)
++                                                            : m_children[i]->is_text() ? 0 : m_children[i]->css().text().trim;
++                    if(following || (edges & text_layout::discard_before))
++                    {
++                        for(size_t j = start; j < i; ++j)
++                            static_cast<el_space&>(*m_children[j]).trim_space();
++                    }
++                    following = edges & text_layout::discard_after;
++                    start = i + 1;
++                }
+             }
+         }
+     }
+diff --git a/src/line_box.cpp b/src/line_box.cpp
+index 05b1641..692a16d 100644
+--- a/src/line_box.cpp
++++ b/src/line_box.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "line_box.h"
++#include "css_text.h"
+ #include "perf.h"
+ #include "element.h"
+ #include "render_item.h"
+@@ -233,7 +234,8 @@ litehtml::pixel_t litehtml::line_box::calc_va_baseline(const va_context& current
+ }
+ 
+ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool                            last_box,
+-                                                                const containing_block_context& containing_block_size)
++                                                                const containing_block_context& containing_block_size,
++                                                                const css_properties& block)
+ {
+     LITEHTML_PERF_COUNT("layout: line boxes");
+     std::vector<line_box_item> ret_items;
+@@ -308,10 +310,11 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+     pixel_t spacing_x            = 0_px; // Number of pixels to distribute between elements
+     pixel_t shift_x              = 0_px; // Shift elements by X to apply the text-align
+ 
++    m_text_align = block.line_alignment(last_box || finished_with_break);
+     switch(m_text_align)
+     {
+     case text_align_right:
+-        if(m_width < (m_right - m_left))
++        if(m_width < (m_right - m_left) || block.get_direction() == css_direction_rtl)
+         {
+             shift_x = (m_right - m_left) - m_width;
+         }
+@@ -323,7 +326,7 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+         }
+         break;
+     case text_align_justify:
+-        if(m_width < (m_right - m_left) && !last_box && !finished_with_break)
++        if(m_width < (m_right - m_left))
+         {
+             shift_x   = 0_px;
+             spacing_x = (m_right - m_left) - m_width;
+@@ -333,9 +336,19 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+         shift_x = 0_px;
+     }
+ 
+-    int   counter = 0;
+-    float offj    = static_cast<float>(spacing_x) / std::max(1.f, static_cast<float>(m_items.size()) - 1.f);
+-    float cixx    = 0.0f;
++    const bool characters = block.text().justify == text_layout::inter_character;
++    size_t opportunities = 0;
++    if(spacing_x != 0_px)
++    {
++        for(const auto& item : m_items)
++        {
++            if(item.get_type() != line_box_item::type_text_part || item.get_el()->src_el()->is_break()) continue;
++            if(characters || item.get_el()->src_el()->is_space()) ++opportunities;
++        }
++        if(characters && opportunities) --opportunities;
++    }
++    const float adjustment = opportunities ? spacing_x.value() / static_cast<float>(opportunities) : 0.f;
++    size_t gaps = 0;
+ 
+     va_context current_context;
+     // Nested vertical-align contexts are only needed while finishing this line.
+@@ -403,23 +416,15 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+         const auto     type = lbi.get_type();
+         // Apply text-align-justify
+         m_min_width += lbi.get_rendered_min_width();
+-        if(spacing_x != 0_px && counter)
++        if(shift_x != 0_px) lbi.pos().x += shift_x;
++        if(adjustment != 0.f)
+         {
+-            cixx += offj;
+-            if((counter + 1) == static_cast<int>(m_items.size()))
++            lbi.pos().x += std::min(gaps, opportunities) * adjustment;
++            if(type == line_box_item::type_text_part && (characters || lbi.get_el()->src_el()->is_space()))
+             {
+-                cixx += 0.99f;
++                if(!characters) lbi.pos().width += adjustment;
++                ++gaps;
+             }
+-            lbi.pos().x += pixel_t(cixx);
+-        }
+-        counter++;
+-        if((m_text_align == text_align_right || spacing_x != 0_px) && counter == static_cast<int>(m_items.size()))
+-        {
+-            // Forcible justify the last element to the right side for text align right and justify;
+-            lbi.pos().x = m_right - lbi.pos().width;
+-        } else if(shift_x != 0_px)
+-        {
+-            lbi.pos().x += shift_x;
+         }
+ 
+         // Calculate new baseline for inline start/continue
+@@ -570,9 +575,12 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+     m_height =
+         std::max({line_max_height.height(), top_aligned_max_height.max_height, bottom_aligned_max_height.max_height});
+ 
+-    const pixel_t top_shift =
+-        -std::min(line_max_height.top, line_max_height.bottom - bottom_aligned_max_height.max_height);
+-    m_baseline = line_max_height.bottom;
++    const float step = block.text().line_step;
++    const double height = m_height.value();
++    const pixel_t leading = step > 0 ? static_cast<float>(std::max(0., std::ceil(height / step) * step - height)) : 0.f;
++    m_height += leading;
++    const pixel_t top_shift = leading / 2_px - std::min(line_max_height.top, line_max_height.bottom - bottom_aligned_max_height.max_height);
++    m_baseline = line_max_height.bottom + leading / 2_px;
+ 
+     struct inline_item_box
+     {
+@@ -717,6 +725,8 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+     }
+ 
+     m_min_width += closing_width;
++    if(block.text_overflow() && block.get_overflow_x() != overflow_visible)
++        place_overflow_markers(*this, block, containing_block_size.render_width);
+     return ret_items;
+ }
+ 
+@@ -767,7 +777,7 @@ litehtml::pixel_t litehtml::line_box::clone_closing_width() const
+     return width;
+ }
+ 
+-bool litehtml::line_box::can_hold(const line_box_item& item, white_space ws) const
++bool litehtml::line_box::can_hold(const line_box_item& item, white_space ws, pixel_t wrap_width) const
+ {
+     if(!item.get_el()->src_el()->is_inline())
+     {
+@@ -803,14 +813,16 @@ bool litehtml::line_box::can_hold(const line_box_item& item, white_space ws) con
+             return true;
+         }
+ 
+-        if(ws == white_space_nowrap || ws == white_space_pre ||
++        if(item.get_el()->css().text().nowrap || ws == white_space_nowrap || ws == white_space_pre ||
+            (ws == white_space_pre_wrap && item.get_el()->src_el()->is_space()))
+         {
+             return true;
+         }
+ 
+-        if(m_left + m_width + item.width() + clone_closing_width() > m_right)
++        const pixel_t limit = wrap_width > 0_px ? std::min(m_right, m_left + wrap_width) : m_right;
++        if(m_left + m_width + item.width() + clone_closing_width() > limit)
+         {
++            if(last_el && !allow_text_break(*last_el->src_el(), *item.get_el()->src_el())) return true;
+             return false;
+         }
+     }
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index 19d4e4e..9e42bed 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -1,5 +1,8 @@
+ #include "render_inline_context.h"
+ #include "css_values.h"
++#include "el_text.h"
++#include "render_text.h"
++#include <cmath>
+ #include "document.h"
+ #include "iterators.h"
+ #include "types.h"
+@@ -39,17 +42,8 @@ void litehtml::render_item_inline_context::for_each_inline(
+ template <class Callback>
+ void litehtml::render_item_inline_context::for_each_inline_impl(Callback&& callback, bool const_process) const
+ {
+-    white_space ws = src_el()->css().get_white_space();
+-
+-    bool skip_spaces = false;
+-
+     std::shared_ptr<render_item> last_space;
+ 
+-    if(ws == white_space_normal || ws == white_space_nowrap || ws == white_space_pre_line)
+-    {
+-        skip_spaces = true;
+-    }
+-
+     // Rendering keeps a leading space: it stops a lone clearing <br> from making the line empty
+     bool was_space = const_process;
+ 
+@@ -61,26 +55,19 @@ void litehtml::render_item_inline_context::for_each_inline_impl(Callback&& callb
+         {
+         case iterator_item_type_child:
+             {
+-                // skip spaces to make rendering a bit faster
+-                if(skip_spaces)
++                // White-space is inherited and can change on a nested inline.
++                if(el->src_el()->is_white_space())
+                 {
+-                    if(el->src_el()->is_white_space())
++                    if(was_space)
+                     {
+-                        if(was_space)
+-                        {
+-                            if(!const_process)
+-                            {
+-                                el->skip(true);
+-                            }
+-                            return;
+-                        }
+-                        last_space = el;
+-                        was_space  = true;
++                        if(!const_process) el->skip(true);
+                         return;
+                     }
+-                    // skip all spaces after line break
+-                    was_space = el->src_el()->is_break();
++                    last_space = el;
++                    was_space = true;
++                    return;
+                 }
++                was_space = el->src_el()->is_break();
+                 if(last_space && (!el->src_el()->is_float() || !after_float))
+                 {
+                     if(el->src_el()->is_break() && el->css().get_clear() == clear_none)
+@@ -129,6 +116,7 @@ litehtml::pixel_t litehtml::render_item_inline_context::_render_content(pixel_t
+     // Reuse each previous line in place, including its item capacity.
+     m_line_count = 0;
+     m_max_line_width = 0;
++    m_wrap_width = preferred_wrap_width(self_size.render_width);
+ 
+     for_each_inline_impl(
+         [&](const std::shared_ptr<render_item>& el, iterator_item_type item_type) {
+@@ -185,6 +173,71 @@ litehtml::pixel_t litehtml::render_item_inline_context::_render_content(pixel_t
+     return m_max_line_width;
+ }
+ 
++litehtml::pixel_t litehtml::render_item_inline_context::line_indent(size_t index, const containing_block_context& self_size) const
++{
++    const auto& text = css().text();
++    bool indent = index == 0;
++    if(index && text.each_line)
++    {
++        const auto previous = m_line_boxes[index - 1].get_last_text_part();
++        indent = previous && previous->src_el()->is_break();
++    }
++    if(indent == text.hanging) return 0_px;
++    return css().get_text_indent().calc_percent(src_el()->tag() == _button_ ? self_size.render_width : self_size.width);
++}
++
++// Balance short paragraphs by finding the narrowest greedy measure that keeps
++// the same number of lines. Leave floats and atomic boxes to normal layout.
++litehtml::pixel_t litehtml::render_item_inline_context::preferred_wrap_width(pixel_t width) const
++{
++    const auto& style = css().text();
++    if(style.nowrap || (style.wrap != text_layout::balance && style.wrap != text_layout::pretty)) return 0_px;
++    const float available = width.value() - 2 * style.line_padding;
++    if(available <= 0) return 0_px;
++    std::vector<std::pair<float, float>> words;
++    float space = 0, lower = 0;
++    bool simple = true;
++    for_each_inline_impl([&](const auto& el, iterator_item_type type) {
++        if(!simple || type != iterator_item_type_child) return;
++        if(!el->src_el()->is_text() || el->src_el()->is_break() || words.size() >= 1024)
++        {
++            simple = false;
++            return;
++        }
++        size sz;
++        el->src_el()->get_content_size(sz, width);
++        if(el->src_el()->is_white_space()) space = sz.width.value();
++        else
++        {
++            lower = std::max(lower, sz.width.value());
++            words.emplace_back(space, sz.width.value());
++            space = 0;
++        }
++    }, true);
++    if(!simple || lower >= available || words.size() < 2) return 0_px;
++    const auto lines = [&](float measure) {
++        int count = 1;
++        float used = 0;
++        for(const auto& [gap, word] : words)
++        {
++            if(used && used + gap + word > measure) { ++count; used = 0; }
++            used += (used ? gap : 0) + word;
++        }
++        return std::make_pair(count, used);
++    };
++    const auto [count, last] = lines(available);
++    if(count < 2 || (style.wrap == text_layout::balance && count > 6) ||
++       (style.wrap == text_layout::pretty && last > words.back().second)) return 0_px;
++    float high = available;
++    for(int i = 0; i < 20 && high - lower > .01f; ++i)
++    {
++        const float mid = (high + lower) / 2;
++        if(lines(mid).first > count) lower = mid;
++        else high = mid;
++    }
++    return pixel_t(high);
++}
++
+ void litehtml::render_item_inline_context::fix_line_width(element_float flt, const containing_block_context& self_size,
+                                                           formatting_context* fmt_ctx)
+ {
+@@ -234,13 +287,12 @@ void litehtml::render_item_inline_context::fix_line_width(element_float flt, con
+                     line_left += src_el()->css().marker_width();
+                 }
+ 
+-                if(src_el()->css().get_text_indent().has_percentage() ||
+-                   pixel_t(src_el()->css().get_text_indent().val()) != 0_px)
+-                {
+-                    line_left += src_el()->css().get_text_indent().calc_percent(
+-                        src_el()->tag() == _button_ ? self_size.render_width : self_size.width);
+-                }
+             }
++            line_left += css().text().line_padding;
++            line_right -= css().text().line_padding;
++            const pixel_t indent = line_indent(m_line_count - 1, self_size);
++            if(css().get_direction() == css_direction_rtl) line_right -= indent;
++            else line_left += indent;
+ 
+             auto items = last_line().new_width(line_left, line_right);
+             for(auto& item : items)
+@@ -258,7 +310,7 @@ std::vector<litehtml::line_box_item> litehtml::render_item_inline_context::finis
+ 
+     if(m_line_count != 0)
+     {
+-        ret = last_line().finish(end_of_render, self_size);
++        ret = last_line().finish(end_of_render, self_size, css());
+ 
+         if(last_line().is_empty() && end_of_render)
+         {
+@@ -285,38 +337,30 @@ litehtml::pixel_t litehtml::render_item_inline_context::new_box(const line_box_i
+     line_top = fmt_ctx->get_cleared_top(el.get_el(), line_top);
+ 
+     pixel_t first_line_margin = 0_px;
+-    pixel_t text_indent       = 0_px;
+-    if(m_line_count == 0)
+-    {
+-        if(src_el()->css().get_list_style_position() == list_style_position_inside)
+-        {
+-            first_line_margin = src_el()->css().marker_width();
+-        }
+-        if(src_el()->css().get_text_indent().has_percentage() ||
+-           pixel_t(src_el()->css().get_text_indent().val()) != 0_px)
+-        {
+-            text_indent = src_el()->css().get_text_indent().calc_percent(
+-                src_el()->tag() == _button_ ? self_size.render_width : self_size.width);
+-        }
+-    }
++    if(m_line_count == 0 && css().get_list_style_position() == list_style_position_inside)
++        first_line_margin = css().marker_width();
++    const pixel_t indent = line_indent(m_line_count, self_size);
++    const bool rtl = css().get_direction() == css_direction_rtl;
++    const pixel_t extra_left = first_line_margin + css().text().line_padding + (rtl ? 0_px : indent);
++    const pixel_t extra_right = pixel_t(css().text().line_padding) + (rtl ? indent : 0_px);
+ 
+     formatting_context::el_position el_pos;
+     el_pos.container_width  = self_size.render_width;
+     el_pos.el_pos           = el.pos();
+     el_pos.el_pos.y         = line_top;
+     el_pos.el_pos.x         = 0;
+-    el_pos.el_pos.width    += text_indent + first_line_margin;
++    el_pos.el_pos.width    += extra_left + extra_right;
+     auto new_pos            = fmt_ctx->place_to_left(el_pos);
+ 
+     if(m_line_count == m_line_boxes.size())
+     {
+-        m_line_boxes.emplace_back(new_pos.top, new_pos.left + first_line_margin + text_indent,
+-                                  new_pos.left + new_pos.width, css().line_height(), css().get_font_metrics(),
++        m_line_boxes.emplace_back(new_pos.top, new_pos.left + extra_left,
++                                  new_pos.left + new_pos.width - extra_right, css().line_height(), css().get_font_metrics(),
+                                   css().get_text_align(), src_el()->get_document()->mode());
+     } else
+     {
+         line_box& line = m_line_boxes[m_line_count];
+-        line.reset(new_pos.top, new_pos.left + first_line_margin + text_indent, new_pos.left + new_pos.width,
++        line.reset(new_pos.top, new_pos.left + extra_left, new_pos.left + new_pos.width - extra_right,
+                    css().line_height(), css().get_font_metrics(), css().get_text_align(),
+                    src_el()->get_document()->mode());
+     }
+@@ -369,7 +413,40 @@ void litehtml::render_item_inline_context::place_inline(line_box_item item, cons
+         } else if(item.get_el()->src_el()->css().get_display() == display_inline_text)
+         {
+             litehtml::size sz;
+-            item.get_el()->src_el()->get_content_size(sz, self_size.render_width);
++            const auto& el = item.get_el();
++            if(el->src_el()->is_text()) static_cast<render_text&>(*el).overflow_paint.reset();
++            const auto& t = el->css().text();
++            if(el->src_el()->is_text() && !el->src_el()->is_space() &&
++               (t.overflow_wrap != text_layout::normal_wrap || t.word_break == text_layout::break_all ||
++                t.line_break == text_layout::anywhere_line || css().text().justify == text_layout::inter_character))
++            {
++                if(auto* part = dynamic_cast<render_text_part*>(el.get()))
++                {
++                    sz.width = part->pos().width;
++                    sz.height = part->pos().height;
++                } else
++                {
++                    el->src_el()->get_content_size(sz, self_size.render_width);
++                    el->children().clear();
++                    if(split_word(el, sz, self_size, fmt_ctx)) return;
++                }
++            } else
++            {
++                if(!el->children().empty() && el->src_el()->is_text()) el->children().clear();
++                el->src_el()->get_content_size(sz, self_size.render_width);
++            }
++            if(item.get_el()->src_el()->is_space() && static_cast<el_text&>(*item.get_el()->src_el()).is_tab() &&
++               sz.width > 0_px && m_line_count)
++            {
++                const float spacing = sz.width.value();
++                const auto last = last_line().get_last_text_part();
++                if(!last || !last->src_el()->is_break())
++                {
++                    const float x = last_line().right().value();
++                    sz.width = spacing - std::fmod(x, spacing);
++                    if(sz.width.value() < spacing / 16) sz.width += spacing;
++                }
++            }
+             item.get_el()->pos() = sz;
+             item.set_rendered_min_width(sz.width);
+         }
+@@ -379,7 +456,7 @@ void litehtml::render_item_inline_context::place_inline(line_box_item item, cons
+ 
+     if(m_line_count != 0)
+     {
+-        if(last_line().can_hold(item, src_el()->css().get_white_space()))
++        if(last_line().can_hold(item, item.get_el()->css().get_white_space(), m_wrap_width))
+         {
+             add_box = false;
+         }
+@@ -529,27 +606,17 @@ void litehtml::render_item_inline_context::calc_intrinsic_size()
+         line_max_width = min_run_width = css().get_text_indent().calc_percent(0_px);
+     }
+ 
+-    white_space ws = src_el()->css().get_white_space();
+-
+-    bool skip_spaces = ws == white_space_normal || ws == white_space_nowrap || ws == white_space_pre_line;
+-
+     for_each_inline_impl(
+         [&](const std::shared_ptr<render_item>& el, iterator_item_type item_type) {
+             switch(item_type)
+             {
+             case iterator_item_type_child:
+                 {
+-                    if(skip_spaces)
++                    if(el->src_el()->is_white_space())
+                     {
+-                        if(el->src_el()->is_white_space())
+-                        {
+-                            if(spaces_width == 0_px)
+-                            {
+-                                spaces_width += el->get_intrinsic_max_size().width;
+-                            }
+-                            min_run_width = 0_px;
+-                            return;
+-                        }
++                        if(spaces_width == 0_px) spaces_width += el->get_intrinsic_max_size().width;
++                        min_run_width = 0_px;
++                        return;
+                     }
+                     line_max_width += el->get_intrinsic_max_size().width;
+                     line_height     = std::max(line_height, el->get_intrinsic_min_size().height);
+@@ -571,6 +638,9 @@ void litehtml::render_item_inline_context::calc_intrinsic_size()
+                     if(el->src_el()->css().get_display() == display_inline_text && !el->src_el()->is_float())
+                     {
+                         // Plain text can be glued to the adjacent text without a break opportunity.
++                        const auto& text = el->css().text();
++                        if(text.word_break == text_layout::break_all || text.line_break == text_layout::anywhere_line ||
++                           text.overflow_wrap == text_layout::anywhere || el->src_el()->is_space()) min_run_width = 0_px;
+                         min_run_width += el->get_intrinsic_min_size().width;
+                         m_intrinsic_min_size.width = std::max(m_intrinsic_min_size.width, min_run_width + cloned_width);
+                     } else
+@@ -609,7 +679,7 @@ void litehtml::render_item_inline_context::calc_intrinsic_size()
+     m_intrinsic_min_size.height  = std::max(m_intrinsic_min_size.height, line_height) + content_offset_height();
+     m_intrinsic_min_size.width  += content_offset_width();
+     m_intrinsic_max_size.height += content_offset_height();
+-    if(ws == white_space_nowrap)
++    if(css().text().nowrap)
+     {
+         m_intrinsic_min_size = m_intrinsic_max_size;
+     }
+diff --git a/src/render_text.cpp b/src/render_text.cpp
+index ea5353e..e9e184d 100644
+--- a/src/render_text.cpp
++++ b/src/render_text.cpp
+@@ -1,4 +1,5 @@
+ #include "render_text.h"
++#include "css_text.h"
+ 
+ void litehtml::render_text::calc_intrinsic_size()
+ {
+@@ -12,6 +13,7 @@ void litehtml::render_text::calc_intrinsic_size()
+     {
+         sz.height = src_el()->css().line_height().computed_value;
+     }
+-    m_intrinsic_min_size.width = m_intrinsic_max_size.width = sz.width;
++    m_intrinsic_max_size.width = sz.width;
++    m_intrinsic_min_size.width = min_word_width(*src_el(), sz.width);
+     m_intrinsic_min_size.height = m_intrinsic_max_size.height = sz.height;
+ }
+diff --git a/src/style.cpp b/src/style.cpp
+index ae6af6c..42a8b12 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -2,6 +2,7 @@
+ #include "css_queries.h"
+ #include "css_interaction.h"
+ #include "css_fonts.h"
++#include "css_text.h"
+ #include "css_motion.h"
+ #include "gradient.h"
+ #include "html.h"
+@@ -1400,6 +1401,11 @@ namespace litehtml
+         {
+             return parse_interaction(name, value, important, vars != var_check::none, container);
+         }
++        if(name == _text_align_ || name == _white_space_ || name == _text_indent_ || name == _text_transform_ ||
++           text_property_index(name) >= 0)
++        {
++            return parse_text_option(name, value, important, vars != var_check::none);
++        }
+         if(name == _font_variant_ || font_property_index(name) >= 0)
+         {
+             return parse_font_option(name, value, important, vars != var_check::none);

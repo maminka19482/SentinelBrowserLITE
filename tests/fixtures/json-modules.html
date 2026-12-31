@@ -1,0 +1,34 @@
+<title>Loading JSON modules</title>
+<script type="importmap">{"imports":{"config":"/data/config","also":"/data/config"}}</script>
+<script type="module">
+import {n} from '/data/number.js';
+import config from 'config' with {type: 'json'};
+import * as ns from 'also' with {type: 'json'};
+window.initial = ns;
+config.answer += n;
+</script>
+<script>
+window.onload = async () => {
+    const json = {with:{type:'json'}};
+    try {
+        const [config, again, module] = await Promise.all([
+            import('config', json), import('/data/config#same', json), import('/data/main.js')
+        ]);
+        if (config !== initial || again !== config || config.default.answer !== 42 ||
+            config.default !== module.config || module.answer !== 42 || Object.keys(config).join() !== 'default')
+            throw Error('identity or value');
+        const port = location.search.split('=')[1];
+        const errors = await Promise.allSettled([
+            import('/data/config'), import('/data/wrong.js', json), import('/data/malformed', json),
+            import('/data/bad-mime', json), import('/data/large', json), import('/data/named.js'),
+            import('/module-out?port=' + port, json), import('http://127.0.0.1:' + port + '/foreign', json),
+            import('/data/never',{with:{type:'json',other:'no'}}), import('/data/never\0tail',json),
+            import('/data/missing',json), import('/data/no-type',json)
+        ]);
+        if (errors.some(e => e.status !== 'rejected') || window.partial) throw Error('invalid import');
+        const [cached, negative] = await Promise.allSettled([import('also',json), import('/data/malformed',json)]);
+        if (cached.value !== config || negative.status !== 'rejected') throw Error('repeat');
+        document.title = 'JSON modules passed';
+    } catch (e) { document.title = 'FAILED: ' + e.message; }
+};
+</script>

@@ -1,0 +1,210 @@
+diff --git a/include/litehtml/borders.h b/include/litehtml/borders.h
+index a4ddefc..bf52a87 100644
+--- a/include/litehtml/borders.h
++++ b/include/litehtml/borders.h
+@@ -2,6 +2,8 @@
+ #define LITEHTML_BORDERS_H
+ 
+ #include <algorithm>
++#include <array>
++#include <memory>
+ #include <string>
+ 
+ #include "css_length.h"
+@@ -10,6 +12,7 @@
+ 
+ namespace litehtml
+ {
++    struct border_decoration;
+     struct css_border
+     {
+         css_length   width;
+@@ -60,6 +63,7 @@ namespace litehtml
+ 
+         pixel_t bottom_left_x;
+         pixel_t bottom_left_y;
++        std::array<float, 4> exponents{2, 2, 2, 2};
+ 
+         void operator+=(const margins& mg)
+         {
+@@ -140,10 +144,12 @@ namespace litehtml
+ 
+         css_length bottom_left_x;
+         css_length bottom_left_y;
++        std::array<float, 4> exponents{2, 2, 2, 2};
+ 
+         border_radiuses calc_percents(pixel_t width, pixel_t height) const
+         {
+             border_radiuses ret;
++            ret.exponents = exponents;
+             ret.bottom_left_x  = bottom_left_x.calc_percent(width);
+             ret.bottom_left_y  = bottom_left_y.calc_percent(height);
+             ret.top_left_x     = top_left_x.calc_percent(width);
+@@ -164,6 +170,7 @@ namespace litehtml
+         css_border        right;
+         css_border        bottom;
+         css_border_radius radius;
++        std::shared_ptr<const border_decoration> decoration;
+ 
+         css_borders() = default;
+ 
+@@ -187,6 +194,7 @@ namespace litehtml
+         border          right;
+         border          bottom;
+         border_radiuses radius;
++        std::shared_ptr<const border_decoration> decoration;
+ 
+         borders()                   = default;
+         borders(const borders& val) = default;
+@@ -195,7 +203,8 @@ namespace litehtml
+             left(val.left),
+             top(val.top),
+             right(val.right),
+-            bottom(val.bottom)
++            bottom(val.bottom),
++            decoration(val.decoration)
+         {
+         }
+ 
+@@ -212,6 +221,7 @@ namespace litehtml
+             right  = val.right;
+             top    = val.top;
+             bottom = val.bottom;
++            decoration = val.decoration;
+             return *this;
+         }
+     };
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index ce0b32c..a02079b 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -66,8 +66,9 @@ namespace litehtml
+     struct anchor_function;
+     struct anchor_options;
+     struct gap_pattern;
++    struct border_pattern;
+     struct property_value
+-        : variant<invalid, inherit, css_wide, int, int_vector, css_length, length_vector, float, web_color, color_vector,
++        : variant<invalid, inherit, css_wide, std::shared_ptr<const border_pattern>, int, int_vector, css_length, length_vector, float, web_color, color_vector,
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+                   grid_track_list, grid_track_size, grid_line, grid_template_areas, css_quotes, svg_paint,
+                   text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>,
+@@ -185,6 +186,7 @@ namespace litehtml
+         void parse_interaction(string_id, const css_token_vector&, bool, bool, document_container*);
+         void parse_font_option(string_id, const css_token_vector&, bool, bool);
+         void parse_text_option(string_id, const css_token_vector&, bool, bool);
++        void parse_border_option(string_id, const css_token_vector&, bool, bool, document_container*);
+         void parse_image_option(string_id, const css_token_vector&, bool, bool);
+         void parse_anchor_option(string_id, const css_token_vector&, bool, bool);
+         void parse_anchor_length(string_id, const css_token_vector&, bool);
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index e2f41d6..2a45ce0 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "css_properties.h"
++#include "css_borders.h"
+ #include "css_transform.h"
+ #include "css_fonts.h"
+ #include "css_text.h"
+@@ -356,6 +357,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     m_css_borders.radius.bottom_right_y = el->get_property<css_length>(_border_bottom_right_radius_y_, false, 0.0,
+                                                                        offset(m_css_borders.radius.bottom_right_y));
+ 
++    compute_border_decoration(*el, m_css_borders);
+     doc->cvt_units(m_css_borders.radius.top_left_x, m_font_metrics, 0_px);
+     doc->cvt_units(m_css_borders.radius.top_left_y, m_font_metrics, 0_px);
+     doc->cvt_units(m_css_borders.radius.top_right_x, m_font_metrics, 0_px);
+@@ -494,6 +496,8 @@ void litehtml::css_properties::compute_box_shadow(const html_tag* el, const docu
+     const size_t count = m_box_shadow_offsets.size();
+     for(size_t i = 0; i < count; i++)
+     {
++        // Keep none in the offset list for parallel list indexing, but never paint it.
++        if(m_box_shadow_offsets[i].width.is_predefined()) continue;
+         box_shadow shadow;
+         shadow.x = m_box_shadow_offsets[i].width;
+         shadow.y = m_box_shadow_offsets[i].height;
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 410f20f..e90817b 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1486,6 +1486,8 @@ namespace litehtml
+         content_box          -= ri->get_paddings();
+ 
+         css_borders bdr;
++        bdr.radius.exponents = m_css->get_borders().radius.exponents;
++        bdr.decoration = m_css->get_borders().decoration;
+ 
+         // The corners of a split box belong to its first (top) and last (bottom) fragment; the
+         // corners of an inline element belong to its first (left) and last (right) box.
+diff --git a/src/style.cpp b/src/style.cpp
+index 650869c..0bf9705 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1,4 +1,5 @@
+ #include "css_values.h"
++#include "css_borders.h"
+ #include "css_queries.h"
+ #include "css_interaction.h"
+ #include "css_svg.h"
+@@ -76,6 +77,11 @@ namespace litehtml
+                     return direction == css_direction_rtl ? property.start : property.end;
+                 }
+             }
++            if((name >= _border_top_left_radius_x_ && name <= _border_bottom_left_radius_y_) || name > _text_shadow_)
++            {
++                const auto logical = logical_corner_id(name, direction == css_direction_rtl);
++                if(logical != name) return logical;
++            }
+             return name > _text_shadow_ ? logical_interaction(name, direction == css_direction_rtl) : name;
+         }
+ 
+@@ -1336,6 +1342,19 @@ namespace litehtml
+             else if(key == "contain-intrinsic-block-size") name = _id("contain-intrinsic-height");
+         }
+ 
++        // The logical marker changes the mapping of the four slots, independent of
++        // the direction at parse time. Use the regular shorthand for validation.
++        if(value.size() > 1 && value.front().ident() == "logical" &&
++           is_one_of(name, _margin_, _padding_, _border_color_, _border_width_, _border_style_))
++        {
++            if(vars != var_check::none) return add_parsed_property(name, property_value(value, important, true));
++            style parsed;
++            parsed.add_property(name, slice(value, 1), baseurl, important, container);
++            if(parsed.m_properties.size() != 4) return;
++            for(auto key : parsed.ordered_property_names())
++                add_parsed_property(logical_inline_for_physical(key, css_direction_ltr), parsed.m_properties.at(key));
++            return;
++        }
+         const auto alias = logical_property_alias(name);
+         if(alias != name && logical_inline_for_physical(alias, css_direction_ltr) == name)
+         {
+@@ -1413,6 +1432,13 @@ namespace litehtml
+             return;
+         }
+ 
++        if(border_property_index(name) >= 0 ||
++           (is_one_of(name, _border_color_, _border_left_color_, _border_top_color_, _border_right_color_, _border_bottom_color_,
++                      _border_, _border_top_, _border_right_, _border_bottom_, _border_left_) &&
++            std::any_of(value.begin(), value.end(), [](const auto& t) { return t.type == CV_FUNCTION && equal_i(t.name(), "stripes"); })))
++        {
++            return parse_border_option(name, value, important, vars != var_check::none, container);
++        }
+         if(name > _text_shadow_ && parse_block_spacing(name, value, important, vars != var_check::none)) return;
+         if(((name >= _column_rule_ && name <= _column_rule_width_) || name > _text_shadow_) &&
+            parse_gap_rule(name, value, important, vars != var_check::none, container)) return;
+@@ -2364,7 +2390,12 @@ namespace litehtml
+                 for(const auto& layer : layers)
+                 {
+                     css_length offset[2];
+-                    if(!parse_two_lengths(layer, offset, f_length))
++                    if(layer.size() == 1 && layer.front().ident() == "none")
++                    {
++                        offsets.emplace_back(css_length::predef_value(), css_length::predef_value());
++                        continue;
++                    }
++                    if(layer.size() != 2 || !parse_two_lengths(layer, offset, f_length))
+                     {
+                         valid = false;
+                         break;

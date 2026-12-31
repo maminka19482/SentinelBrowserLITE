@@ -1,0 +1,76 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 57b04e9..d5c15ae 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -143,6 +143,49 @@ namespace litehtml
+             bool whole_value = false;
+         };
+ 
++        std::optional<style_display> parse_display_3(const css_token_vector& value)
++        {
++            if(value.size() < 2 || value.size() > 3)
++            {
++                return std::nullopt;
++            }
++            std::string outside, inside;
++            bool list_item = false;
++            for(const auto& tok : value)
++            {
++                const auto keyword = tok.ident();
++                if(!list_item && keyword == "list-item")
++                {
++                    list_item = true;
++                } else if(outside.empty() && is_one_of(keyword, "block", "inline"))
++                {
++                    outside = keyword;
++                } else if(inside.empty() && is_one_of(keyword, "flow", "flow-root", "table", "flex", "grid"))
++                {
++                    inside = keyword;
++                } else
++                {
++                    return std::nullopt;
++                }
++            }
++            // Native list-item is block flow. A plain block cannot establish a flow-root.
++            const bool in_line = outside == "inline";
++            if(list_item)
++            {
++                if(in_line || (!inside.empty() && inside != "flow"))
++                {
++                    return std::nullopt;
++                }
++                return display_list_item;
++            }
++            if(inside == "flow") return in_line ? display_inline : display_block;
++            if(inside == "table") return in_line ? display_inline_table : display_table;
++            if(inside == "flex") return in_line ? display_inline_flex : display_flex;
++            if(inside == "grid") return in_line ? display_inline_grid : display_grid;
++            if(in_line && inside == "flow-root") return display_inline_block;
++            return std::nullopt;
++        }
++
+         std::optional<logical_property_pair> logical_property_pair_of(string_id name)
+         {
+             switch(name)
+@@ -596,9 +639,19 @@ namespace litehtml
+                 add_parsed_property(name, property_value(translations, important));
+                 return;
+             }
+-            //  =============================  SINGLE KEYWORD  =============================
+-
+         case _display_:
++            if(value.size() > 1)
++            {
++                if(const auto display = parse_display_3(value); display.has_value())
++                {
++                    add_parsed_property(name, property_value(*display, important));
++                }
++                break;
++            }
++            [[fallthrough]];
++
++        //  =============================  SINGLE KEYWORD  =============================
++
+         case _visibility_:
+         case _position_:
+         case _float_:

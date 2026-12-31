@@ -1,0 +1,297 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index fc26984..2322aee 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -46,6 +46,13 @@ namespace litehtml
+         unsigned char trim = 0;
+     };
+ 
++    struct line_clamp_style
++    {
++        int lines = 0; // none
++        bool discard = false;
++        std::shared_ptr<const std::string> marker;
++    };
++
+     class css_properties
+     {
+       private:
+@@ -57,6 +64,8 @@ namespace litehtml
+         white_space      m_white_space = white_space_normal;
+         text_layout      m_text;
+         block_spacing    m_spacing;
++        std::shared_ptr<const line_clamp_style> m_limit;
++        void compute_line_limit(const html_tag& el);
+         void compute_spacing(const html_tag& el, const std::shared_ptr<document>& doc);
+         std::shared_ptr<const struct text_overflow_style> m_text_overflow;
+         void compute_text(const html_tag& el, const std::shared_ptr<document>& doc);
+@@ -206,6 +215,8 @@ namespace litehtml
+         overflow get_overflow_x() const;
+         overflow get_overflow_y() const;
+ 
++        const line_clamp_style* limit() const { return m_limit.get(); }
++        bool discards_overflow() const { return m_limit && m_limit->discard; }
+         const block_spacing& spacing() const { return m_spacing; }
+         int margin_trim() const
+         {
+diff --git a/include/litehtml/line_box.h b/include/litehtml/line_box.h
+index cc8c019..58ffe7d 100644
+--- a/include/litehtml/line_box.h
++++ b/include/litehtml/line_box.h
+@@ -142,6 +142,7 @@ namespace litehtml
+ 
+     class line_box
+     {
++        friend struct clamp_layout;
+         // An inline box (background/border rectangle) added to an element while finishing a line.
+         // The index addresses the box inside the element's inline boxes, so the box can be moved
+         // when only this line moves to another column.
+diff --git a/include/litehtml/render_block.h b/include/litehtml/render_block.h
+index 17fedcd..a577620 100644
+--- a/include/litehtml/render_block.h
++++ b/include/litehtml/render_block.h
+@@ -26,6 +26,7 @@ namespace litehtml
+             return 0_px;
+         }
+ 
++        void clamp_lines(const containing_block_context& self_size);
+         void calc_intrinsic_size() override {}
+ 
+         pixel_t _render(pixel_t x, pixel_t y, const containing_block_context& containing_block_size,
+diff --git a/include/litehtml/render_inline.h b/include/litehtml/render_inline.h
+index e164009..dff8f0f 100644
+--- a/include/litehtml/render_inline.h
++++ b/include/litehtml/render_inline.h
+@@ -52,6 +52,10 @@ namespace litehtml
+         {
+             return index < m_boxes.size() ? &m_boxes[index] : nullptr;
+         }
++        void trim_inline_boxes(size_t count) override
++        {
++            if(count < m_boxes.size()) m_boxes.resize(count);
++        }
+         void clear_inline_boxes() override
+         {
+             m_boxes.clear();
+diff --git a/include/litehtml/render_inline_context.h b/include/litehtml/render_inline_context.h
+index 9a39d2b..fa83a78 100644
+--- a/include/litehtml/render_inline_context.h
++++ b/include/litehtml/render_inline_context.h
+@@ -39,6 +39,10 @@ namespace litehtml
+       protected:
+         template <class Callback> void for_each_inline_impl(Callback&& callback, bool const_process) const;
+ 
++        friend struct clamp_layout;
++        pixel_t m_marker_offset = -1_px;
++        pixel_t m_marker_width = 0_px;
++        void draw_block_ellipsis(uint_ptr hdc, const position& origin, const clipping* clip) const override;
+         std::vector<litehtml::line_box> m_line_boxes;
+         // During layout the active lines are a prefix of the previous pass's storage.
+         size_t m_line_count = 0;
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index e582a97..b251d6d 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -110,6 +110,8 @@ namespace litehtml
+         bool                     m_has_stacked_descendants      = false;
+         bool                     m_borders_overridden           = false;
+         bool                     m_skip                         = false;
++        bool                     m_ancestor_skipped             = false;
++        void propagate_skip(bool value);
+         bool                     m_anchor_hidden                = false;
+         unsigned char            m_trimmed_margins = 0;
+         void                     apply_block_step();
+@@ -359,12 +361,14 @@ namespace litehtml
+ 
+         bool skip() const
+         {
+-            return m_skip;
++            return m_skip || m_ancestor_skipped;
+         }
+ 
+         void skip(bool val)
+         {
++            if(val == m_skip) return;
+             m_skip = val;
++            if(!m_ancestor_skipped && !m_children.empty()) propagate_skip(val);
+         }
+ 
+         // Element right (including margins, padding, and borders)
+@@ -801,7 +805,7 @@ namespace litehtml
+ 
+         bool is_visible() const
+         {
+-            return !m_skip && !m_anchor_hidden && src_el()->css().get_display() != display_none &&
++            return !skip() && !m_anchor_hidden && src_el()->css().get_display() != display_none &&
+                    src_el()->css().get_visibility() == visibility_visible;
+         }
+ 
+@@ -875,7 +879,7 @@ namespace litehtml
+         // columns with. Out-of-flow boxes don't take space in the flow.
+         bool is_fragment_flow_box() const
+         {
+-            return css().get_display() != display_none && css().get_float() == float_none &&
++            return !skip() && css().get_display() != display_none && css().get_float() == float_none &&
+                    css().get_position() != element_position_absolute && css().get_position() != element_position_fixed;
+         }
+         /**
+@@ -964,6 +968,8 @@ namespace litehtml
+ 
+         virtual void set_inline_boxes(position::vector& /*boxes*/) {};
+         virtual void add_inline_box(const position& /*box*/) {};
++        virtual void trim_inline_boxes(size_t /*count*/) {}
++        virtual void draw_block_ellipsis(uint_ptr, const position&, const clipping*) const {}
+         virtual void clear_inline_boxes() {};
+         // Adds an inline box and returns its index, so a line box can move just the boxes it added.
+         // The default returns 0 and has no storage; only inline boxes keep inline box records.
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index a02079b..476f16e 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -238,6 +238,7 @@ namespace litehtml
+         void parse_align_self(string_id name, const css_token_vector& tokens, bool important);
+         void parse_grid(string_id name, const css_token_vector& tokens, bool important);
+         void parse_columns(const css_token_vector& tokens, bool important);
++        bool parse_line_clamp(string_id name, const css_token_vector& tokens, bool important, bool variables);
+         bool parse_block_spacing(string_id name, const css_token_vector& tokens, bool important, bool variables);
+         bool parse_gap_rule(string_id name, const css_token_vector& tokens, bool important, bool variables,
+                             document_container* container);
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 2a45ce0..69b7f13 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -427,6 +427,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+ 
+     compute_text(*el, doc);
+     compute_spacing(*el, doc);
++    compute_line_limit(*el);
+     doc->cvt_units(m_css_text_indent, m_font_metrics, 0_px);
+ 
+     m_list_style_type = static_cast<list_style_type>(
+@@ -1150,6 +1151,12 @@ std::string litehtml::css_properties::layout_signature() const
+         add_int("block_spacing", m_spacing.trim | m_spacing.align << 8 | m_spacing.insert << 12 | m_spacing.round << 16);
+     add_float("line_padding", m_text.line_padding);
+     if(m_text_overflow) append_overflow_hash(ret, *m_text_overflow);
++    if(m_limit)
++    {
++        add_int("line_count", m_limit->lines);
++        add_int("discard", m_limit->discard);
++        if(m_limit->marker) ret += ":marker=" + std::to_string(m_limit->marker->size()) + ':' + *m_limit->marker;
++    }
+     add_int("text_transform", static_cast<int>(m_text_transform));
+     add_int("vertical_align", static_cast<int>(m_vertical_align));
+     add_int("caption_side", static_cast<int>(m_caption_side));
+diff --git a/src/element.cpp b/src/element.cpp
+index ab000a7..ba096d3 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -988,7 +988,7 @@ namespace litehtml
+         }
+         // A multi-column container establishes an independent block formatting context.
+         // https://drafts.csswg.org/css-multicol-1/#the-multi-column-model
+-        if(m_css->spacing().step >= 0 && is_block_box()) return true;
++        if((m_css->spacing().step >= 0 || m_css->discards_overflow()) && is_block_box()) return true;
+         if(m_css->is_multicol_container() || m_css->isolates_layout() ||
+            (m_css->has_size_container() && m_css->has_principal_box()))
+         {
+diff --git a/src/render_block.cpp b/src/render_block.cpp
+index 3985fde..2fe8640 100644
+--- a/src/render_block.cpp
++++ b/src/render_block.cpp
+@@ -269,6 +269,7 @@ litehtml::pixel_t litehtml::render_item_block::_render(pixel_t x, pixel_t y,
+         natural_width = _render_content(x, y, second_pass, natural_size, &natural_fmt_ctx);
+     }
+     auto ret_width = content_measured ? measured_width : _render_content(x, y, second_pass, self_size, fmt_ctx);
++    if(css().discards_overflow() && !css().is_multicol_container()) clamp_lines(self_size);
+     if(clamped)
+     {
+         ret_width = natural_width;
+diff --git a/src/render_block_context.cpp b/src/render_block_context.cpp
+index 54f66b9..39dd9ca 100644
+--- a/src/render_block_context.cpp
++++ b/src/render_block_context.cpp
+@@ -7,7 +7,7 @@
+ 
+ namespace
+ {
+-    bool in_flow(const litehtml::render_item& item);
++    bool in_flow(const litehtml::render_item& item, bool before_layout = false);
+     bool moves_with_cell_content(const litehtml::render_item& el)
+     {
+         return el.src_el()->css().get_display() != litehtml::display_none &&
+@@ -32,11 +32,12 @@ litehtml::pixel_t litehtml::render_item_block_context::_render_content(pixel_t /
+     const render_item* last = nullptr;
+     if(trim & trim_bottom)
+     {
+-        auto it = std::find_if(m_children.rbegin(), m_children.rend(), [](const auto& item) { return in_flow(*item); });
++        auto it = std::find_if(m_children.rbegin(), m_children.rend(), [](const auto& item) { return in_flow(*item, true); });
+         if(it != m_children.rend()) last = it->get();
+     }
+     for(const auto& el : m_children)
+     {
++        el->skip(false); // Restore children discarded by an earlier layout at a different width.
+         // we don't need to process absolute and fixed positioned element on the second pass
+         if(second_pass)
+         {
+@@ -181,10 +182,10 @@ litehtml::pixel_t litehtml::render_item_block_context::_render_content(pixel_t /
+ namespace
+ {
+     // A box whose own contents take part in the normal flow of its parent.
+-    bool in_flow(const litehtml::render_item& item)
++    bool in_flow(const litehtml::render_item& item, bool before_layout)
+     {
+         const auto& style = item.css();
+-        return style.get_display() != litehtml::display_none && style.get_float() == litehtml::float_none &&
++        return (before_layout || !item.skip()) && style.get_display() != litehtml::display_none && style.get_float() == litehtml::float_none &&
+                !litehtml::is_one_of(style.get_position(), litehtml::element_position_absolute,
+                                     litehtml::element_position_fixed);
+     }
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index 9e42bed..3374f02 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -115,6 +115,7 @@ litehtml::pixel_t litehtml::render_item_inline_context::_render_content(pixel_t
+ {
+     // Reuse each previous line in place, including its item capacity.
+     m_line_count = 0;
++    m_marker_offset = -1_px;
+     m_max_line_width = 0;
+     m_wrap_width = preferred_wrap_width(self_size.render_width);
+ 
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index fb62935..585c0b7 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -1716,6 +1716,11 @@ void litehtml::render_item::calc_document_size(litehtml::size& sz, pixel_t x, pi
+ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t x, pixel_t y, bool transformed_ancestor,
+                                                     pixel_t* min_x, const finalize_options* options)
+ {
++    if(skip())
++    {
++        m_bounds = {};
++        return;
++    }
+     if(options != nullptr)
+     {
+         if(options->fixed && options->rt != render_no_fixed && css().get_display() != display_none &&
+@@ -2137,6 +2142,8 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+             }
+         }
+     }
++    if(flag == draw_inlines && css().limit() && css().limit()->marker)
++        draw_block_ellipsis(hdc, pos, child_cur_clipping);
+ }
+ 
+ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
+diff --git a/src/style.cpp b/src/style.cpp
+index 0bf9705..d4c131c 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1439,6 +1439,7 @@ namespace litehtml
+         {
+             return parse_border_option(name, value, important, vars != var_check::none, container);
+         }
++        if(name > _text_shadow_ && parse_line_clamp(name, value, important, vars != var_check::none)) return;
+         if(name > _text_shadow_ && parse_block_spacing(name, value, important, vars != var_check::none)) return;
+         if(((name >= _column_rule_ && name <= _column_rule_width_) || name > _text_shadow_) &&
+            parse_gap_rule(name, value, important, vars != var_check::none, container)) return;

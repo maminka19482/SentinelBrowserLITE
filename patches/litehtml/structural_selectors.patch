@@ -1,0 +1,668 @@
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index 8d5c38b..5553a9b 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -7,6 +7,8 @@
+ #include "document.h"
+ #include <algorithm>
+ #include <set>
++#include <climits>
++#include <string_view>
+ 
+ namespace litehtml
+ {
+@@ -274,103 +276,77 @@ namespace litehtml
+         }
+     };
+ 
+-    // NOTE: "+ 5" is not valid, and strtol correctly fails to parse it
+-    bool to_int(const std::string& s, int& number)
++    // Read integer tokens from their representation. A float loses low digits
++    // before the CSS integer limit, which can change even/odd matching.
++    static int nth_integer(std::string_view digits, bool negative = false)
+     {
+-        if(s == "")
++        if(digits.front() == '+' || digits.front() == '-')
+         {
+-            return false;
++            negative = digits.front() == '-';
++            digits.remove_prefix(1);
+         }
+-
+-        const char* ptr = s.c_str();
+-        char*       end;
+-        int         n = strtol(ptr, &end, 10);
+-
+-        if(end != ptr + s.size())
++        int value = 0;
++        for(const char ch : digits)
+         {
+-            return false;
++            if(ch < '0' || ch > '9') break; // dimension unit
++            const int digit = ch - '0';
++            if(value > (INT_MAX - digit) / 10) return negative ? INT_MIN : INT_MAX;
++            value = value * 10 + digit;
+         }
+-
+-        number = n;
+-        return true;
++        return negative ? -value : value;
+     }
+ 
+     // https://www.w3.org/TR/css-syntax-3/#anb-syntax
+-    // I don't use the formal grammar because it creates a lot of unnecessary complexity.
+-    // Deviations from the standard:
+-    // * escapes are not allowed
+-    // * comments are allowed inside numbers and identifiers: ev/**/en
+-    an_b parse_an_b(std::string s)
++    // Token boundaries matter. For example, 2n-1 is one dimension, n- 1
++    // starts with an ident ending in a dash, and n 1 is invalid.
++    static an_b parse_an_b(const css_token_vector& tokens, int& i)
+     {
+-        lcase(trim(s));
+-        if(s == "even")
+-        {
+-            return {2, 0};
+-        }
+-        if(s == "odd")
+-        {
+-            return {2, 1};
+-        }
+-
+-        int a, b;
+-
+-        int i = static_cast<int>(s.find('n'));
+-        if(i == -1)
+-        {
+-            if(!to_int(s, b))
+-            {
+-                return {};
+-            }
+-            return {0, b};
+-        }
+-
+-        auto str_a = s.substr(0, i);
+-        auto str_b = s.substr(i + 1);
+-
+-        if(is_one_of(str_a, "", "+", "-"))
+-        {
+-            a = str_a == "-" ? -1 : 1;
+-        } else
+-        {
+-            if(!to_int(str_a, a))
+-            {
+-                return {};
+-            }
+-        }
+-
+-        trim(str_b); // spaces after n are allowed: 2n + 3
+-        if(str_b != "")
+-        {
+-            if(str_b[0] == '+' || str_b[0] == '-')
++        skip_whitespace(tokens, i);
++        const bool plus = at(tokens, i).ch == '+';
++        if(plus) ++i;
++        const auto& first = at(tokens, i++);
++        int a = 1;
++        std::string unit;
++        if(first.type == IDENT && !first.name().empty())
++        {
++            unit = first.ident();
++            if(!plus)
+             {
+-                while(is_whitespace(str_b[1]))
++                if(unit == "odd") return {2, 1};
++                if(unit == "even") return {2, 0};
++                if(unit.front() == '-')
+                 {
+-                    str_b.erase(1, 1); // spaces after sign are allowed
++                    a = -1;
++                    unit.erase(0, 1);
+                 }
+             }
+-
+-            if(!to_int(str_b, b))
+-            {
+-                return {};
+-            }
+-        } else
++        } else if(!plus && (first.type == NUMBER || first.type == DIMENSION) &&
++                  first.n.number_type == css_number_integer && !first.repr.empty())
+         {
+-            b = 0;
+-        }
++            a = nth_integer(first.repr);
++            if(first.type == NUMBER) return {0, a};
++            unit = lowcase(first.unit());
++        } else return {};
+ 
+-        return {a, b};
+-    }
++        if(unit.size() > 2 && unit.compare(0, 2, "n-") == 0 &&
++           unit.find_first_not_of("0123456789", 2) == std::string::npos)
++            return {a, nth_integer(std::string_view(unit).substr(2), true)};
++        if(unit != "n" && unit != "n-") return {};
+ 
+-    int find_of_keyword(const css_token_vector& tokens)
+-    {
+-        for(int i = 0; i < static_cast<int>(tokens.size()); i++)
++        skip_whitespace(tokens, i);
++        int sign = unit == "n-" ? '-' : 0;
++        if(!sign && is_one_of(at(tokens, i).ch, '+', '-'))
+         {
+-            if(tokens[i].ident() == "of")
+-            {
+-                return i;
+-            }
++            sign = tokens[i++].ch;
++            skip_whitespace(tokens, i);
+         }
+-        return -1;
++        const auto& offset = at(tokens, i);
++        if(!sign && offset.type != NUMBER) return {a, 0};
++        if(offset.type != NUMBER || offset.n.number_type != css_number_integer || offset.repr.empty()) return {};
++        const bool signed_number = offset.repr.front() == '-' || offset.repr.front() == '+';
++        if(signed_number == (sign != 0)) return {};
++        ++i;
++        return {a, nth_integer(offset.repr, sign == '-')};
+     }
+ 
+     // Feature queries must reject an unsupported branch even in a forgiving list.
+@@ -381,6 +357,7 @@ namespace litehtml
+         unsigned      depth = 0;
+         const css_selector::ptr* anchor = nullptr;
+         bool* explicit_nesting = nullptr;
++        bool          dom = false;
+     };
+ 
+     static css_selector::vector parse_list(const css_token_vector& tokens, int options, selector_context ctx);
+@@ -398,30 +375,17 @@ namespace litehtml
+ 
+         const auto& tokens = token.value;
+ 
+-        // find "of" keyword
+-        int i = of_keyword ? find_of_keyword(tokens) : -1;
+-        if(i >= 0)
++        int i = 0;
++        const auto x = parse_an_b(tokens, i);
++        if(!x.valid) return {};
++        skip_whitespace(tokens, i);
++        if(i != static_cast<int>(tokens.size()))
+         {
+-            const auto& selector_tokens = slice(tokens, i + 1);
+-
+-            // The standard doesn't specify if pseudo-elements are allowed in this selector list.
+-            // But specifying them will make selector match nothing anyway because
+-            // "The structural pseudo-classes only apply to elements in the document tree;
+-            // they must never match pseudo-elements." https://www.w3.org/TR/selectors-4/#structural-pseudos
+-            // So I parse as if they were not allowed.
+-            selector.selector_list = parse_list(selector_tokens, strict_mode | forbid_pseudo_elements, ctx);
++            if(!of_keyword || tokens[i].ident() != "of") return {};
++            selector.selector_list = parse_list(slice(tokens, i + 1), strict_mode | forbid_pseudo_elements, ctx);
+             if(selector.selector_list.empty()) return {};
+         }
+ 
+-        // get string representation of everything between "nth-child(" and "of" or ")", except for comments
+-        std::string str = get_repr(tokens, 0, i); // Note: i == -1 works as expected
+-
+-        an_b x = parse_an_b(str);
+-        if(!x.valid)
+-        {
+-            return {};
+-        }
+-
+         selector.a = x.a;
+         selector.b = x.b;
+ 
+@@ -592,7 +556,7 @@ namespace litehtml
+ 
+             if(ctx.query && is_one_of(b.ident(), "host", "visited")) return {};
+             index += 2;
+-            return {select_pseudo_class, b.ident() == "scope" ? "root" : b.ident()};
++            return {select_pseudo_class, !ctx.dom && b.ident() == "scope" ? "root" : b.ident()};
+         }
+         if(b.type == CV_FUNCTION)
+         {
+@@ -661,7 +625,7 @@ namespace litehtml
+ 
+         case SQUARE_BLOCK:
+             selector = parse_attribute_selector(tok0);
+-            if(ctx.query && selector.prefix != empty_id && selector.prefix != star_id) return {};
++            if((ctx.query || ctx.dom) && selector.prefix != empty_id && selector.prefix != star_id) return {};
+             if(selector)
+             {
+                 index++;
+@@ -765,7 +729,7 @@ namespace litehtml
+ 
+         // <type-selector>?
+         wq_name wq_name    = parse_type_selector(tokens, index);
+-        if(ctx.query && !wq_name.prefix.empty() && wq_name.prefix != "*") return nullptr;
++        if((ctx.query || ctx.dom) && !wq_name.prefix.empty() && wq_name.prefix != "*") return nullptr;
+         selector->m_prefix = _id(wq_name.prefix);
+         selector->m_tag    = _id(wq_name.name);
+ 
+@@ -968,6 +932,13 @@ namespace litehtml
+         return parse_list(tokens, options, {mode});
+     }
+ 
++    css_selector::vector parse_dom_selector_list(const css_token_vector& tokens)
++    {
++        selector_context ctx{no_quirks_mode};
++        ctx.dom = true; // Keep :scope distinct from :root for element queries.
++        return parse_list(tokens, strict_mode, ctx);
++    }
++
+     css_selector::vector parse_nested_selector_list(const css_token_vector& tokens,
+                                                     const css_selector::ptr& anchor, document_mode mode)
+     {
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 2c03332..2a4ea72 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -841,6 +841,49 @@ namespace litehtml
+         return res;
+     }
+ 
++    static bool tree_element(const element::ptr& child)
++    {
++        return !child->is_text() && !child->is_comment() &&
++               !is_one_of(child->tag(), __tag_before_, __tag_after_);
++    }
++
++    static bool matches_nth(std::int64_t position, int a, int b)
++    {
++        const auto difference = position - b;
++        return !difference || (a && (difference > 0) == (a > 0) && difference % a == 0);
++    }
++
++    // :has() needs only one complete match. Walk from the anchor in selector
++    // order without materializing (and repeatedly copying) whole subtrees.
++    static bool matches_relative(const element& anchor, const css_selector* const* chain, size_t length)
++    {
++        const auto& part = *chain[length - 1];
++        const auto match = [&](const element::ptr& candidate) {
++            return candidate->select(part.m_right, true) &&
++                   (length == 1 || matches_relative(*candidate, chain, length - 1));
++        };
++        if(part.m_combinator == combinator_child || part.m_combinator == combinator_descendant)
++        {
++            for(const auto& child : anchor.children())
++            {
++                if(!tree_element(child)) continue;
++                if(match(child)) return true;
++                if(part.m_combinator == combinator_descendant && matches_relative(*child, chain, length)) return true;
++            }
++        } else if(const auto parent = anchor.parent())
++        {
++            bool following = false;
++            for(const auto& sibling : parent->children())
++            {
++                if(!following) { following = sibling.get() == &anchor; continue; }
++                if(!tree_element(sibling)) continue;
++                if(match(sibling)) return true;
++                if(part.m_combinator == combinator_adjacent_sibling) break;
++            }
++        }
++        return false;
++    }
++
+     int html_tag::select_pseudoclass(const css_attribute_selector& sel)
+     {
+         element::ptr el_parent = parent();
+@@ -848,37 +891,37 @@ namespace litehtml
+         switch(sel.name)
+         {
+         case _only_child_:
+-            if(!el_parent || !el_parent->is_only_child(shared_from_this(), false))
++            if(el_parent && !el_parent->is_only_child(shared_from_this(), false))
+             {
+                 return select_no_match;
+             }
+             break;
+         case _only_of_type_:
+-            if(!el_parent || !el_parent->is_only_child(shared_from_this(), true))
++            if(el_parent && !el_parent->is_only_child(shared_from_this(), true))
+             {
+                 return select_no_match;
+             }
+             break;
+         case _first_child_:
+-            if(!el_parent || !el_parent->is_nth_child(shared_from_this(), 0, 1, false))
++            if(el_parent && !el_parent->is_nth_child(shared_from_this(), 0, 1, false))
+             {
+                 return select_no_match;
+             }
+             break;
+         case _first_of_type_:
+-            if(!el_parent || !el_parent->is_nth_child(shared_from_this(), 0, 1, true))
++            if(el_parent && !el_parent->is_nth_child(shared_from_this(), 0, 1, true))
+             {
+                 return select_no_match;
+             }
+             break;
+         case _last_child_:
+-            if(!el_parent || !el_parent->is_nth_last_child(shared_from_this(), 0, 1, false))
++            if(el_parent && !el_parent->is_nth_last_child(shared_from_this(), 0, 1, false))
+             {
+                 return select_no_match;
+             }
+             break;
+         case _last_of_type_:
+-            if(!el_parent || !el_parent->is_nth_last_child(shared_from_this(), 0, 1, true))
++            if(el_parent && !el_parent->is_nth_last_child(shared_from_this(), 0, 1, true))
+             {
+                 return select_no_match;
+             }
+@@ -888,49 +931,17 @@ namespace litehtml
+         case _nth_last_child_:
+         case _nth_last_of_type_:
+             {
++                // A detached element or the root is its own sole inclusive sibling.
+                 if(!el_parent)
+-                {
+-                    return select_no_match;
+-                }
+-
+-                int num = sel.a;
+-                int off = sel.b;
+-                if(!num && !off)
+-                {
+-                    return select_no_match;
+-                }
+-
+-                switch(sel.name)
+-                {
+-                case _nth_child_:
+-                    if(!el_parent->is_nth_child(shared_from_this(), num, off, false, sel.selector_list))
+-                    {
+-                        return select_no_match;
+-                    }
+-                    break;
+-                case _nth_of_type_:
+-                    if(!el_parent->is_nth_child(shared_from_this(), num, off, true))
+-                    {
+-                        return select_no_match;
+-                    }
+-                    break;
+-                case _nth_last_child_:
+-                    if(!el_parent->is_nth_last_child(shared_from_this(), num, off, false, sel.selector_list))
+-                    {
+-                        return select_no_match;
+-                    }
+-                    break;
+-                case _nth_last_of_type_:
+-                    if(!el_parent->is_nth_last_child(shared_from_this(), num, off, true))
+-                    {
+-                        return select_no_match;
+-                    }
+-                    break;
+-                default:
+-                    break;
+-                }
++                    return matches_nth(1, sel.a, sel.b) &&
++                           (sel.selector_list.empty() || select(sel.selector_list, true)) ? select_match : select_no_match;
++                const bool type = is_one_of(sel.name, _nth_of_type_, _nth_last_of_type_);
++                const bool reverse = is_one_of(sel.name, _nth_last_child_, _nth_last_of_type_);
++                const bool matched = reverse ?
++                    el_parent->is_nth_last_child(shared_from_this(), sel.a, sel.b, type, sel.selector_list) :
++                    el_parent->is_nth_child(shared_from_this(), sel.a, sel.b, type, sel.selector_list);
++                return matched ? select_match : select_no_match;
+             }
+-            break;
+         case _is_:
+         case _where_: // :where() matches like :is(), it only differs in specificity
+             if(!select(sel.selector_list, true))
+@@ -945,117 +956,19 @@ namespace litehtml
+             }
+             break;
+         case _has_:
++            for(const auto& relative : sel.selector_list)
+             {
+-                std::function<void(const element::ptr&, std::vector<element::ptr>&)> append_descendants;
+-                append_descendants = [&](const element::ptr& source, std::vector<element::ptr>& result) {
+-                    for(const auto& child : source->children())
+-                    {
+-                        if(child->css().get_display() == display_inline_text)
+-                        {
+-                            continue;
+-                        }
+-                        result.push_back(child);
+-                        append_descendants(child, result);
+-                    }
+-                };
+-
+-                auto related_elements = [&](const element::ptr& source, css_combinator combinator) {
+-                    std::vector<element::ptr> result;
+-                    if(combinator == combinator_descendant)
+-                    {
+-                        append_descendants(source, result);
+-                    } else if(combinator == combinator_child)
+-                    {
+-                        for(const auto& child : source->children())
+-                        {
+-                            if(child->css().get_display() != display_inline_text)
+-                            {
+-                                result.push_back(child);
+-                            }
+-                        }
+-                    } else if(combinator == combinator_adjacent_sibling || combinator == combinator_general_sibling)
+-                    {
+-                        auto sibling_parent = source->parent();
+-                        if(!sibling_parent)
+-                        {
+-                            return result;
+-                        }
+-
+-                        bool found_source = false;
+-                        for(const auto& sibling : sibling_parent->children())
+-                        {
+-                            if(sibling->css().get_display() == display_inline_text)
+-                            {
+-                                continue;
+-                            }
+-                            if(found_source)
+-                            {
+-                                result.push_back(sibling);
+-                                if(combinator == combinator_adjacent_sibling)
+-                                {
+-                                    break;
+-                                }
+-                            } else if(sibling == source)
+-                            {
+-                                found_source = true;
+-                            }
+-                        }
+-                    }
+-                    return result;
+-                };
+-
+-                bool matches = false;
+-                for(const auto& relative_selector : sel.selector_list)
++                const auto* part = relative.get();
++                if(!part->m_left)
+                 {
+-                    std::vector<const css_selector*>         selector_chain;
+-                    std::function<void(const css_selector&)> append_selector_chain;
+-                    append_selector_chain = [&](const css_selector& selector) {
+-                        if(selector.m_left)
+-                        {
+-                            append_selector_chain(*selector.m_left);
+-                        }
+-                        selector_chain.push_back(&selector);
+-                    };
+-                    append_selector_chain(*relative_selector);
+-
+-                    std::vector<element::ptr> candidates =
+-                        related_elements(shared_from_this(), selector_chain.front()->m_combinator);
+-                    candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+-                                                    [&](const element::ptr& el) {
+-                                                        return el->select(selector_chain.front()->m_right) ==
+-                                                               select_no_match;
+-                                                    }),
+-                                     candidates.end());
+-
+-                    for(size_t i = 1; i < selector_chain.size() && !candidates.empty(); i++)
+-                    {
+-                        std::vector<element::ptr> next_candidates;
+-                        for(const auto& candidate : candidates)
+-                        {
+-                            auto related = related_elements(candidate, selector_chain[i]->m_combinator);
+-                            for(const auto& related_candidate : related)
+-                            {
+-                                if(related_candidate->select(selector_chain[i]->m_right) != select_no_match)
+-                                {
+-                                    next_candidates.push_back(related_candidate);
+-                                }
+-                            }
+-                        }
+-                        candidates = std::move(next_candidates);
+-                    }
+-
+-                    if(!candidates.empty())
+-                    {
+-                        matches = true;
+-                        break;
+-                    }
+-                }
+-                if(!matches)
+-                {
+-                    return select_no_match;
++                    if(matches_relative(*this, &part, 1)) return select_match;
++                    continue;
+                 }
++                std::vector<const css_selector*> chain;
++                for(; part; part = part->m_left.get()) chain.push_back(part);
++                if(matches_relative(*this, chain.data(), chain.size())) return select_match;
+             }
+-            break;
++            return select_no_match;
+         case _lang_:
+             return matches_language(*this, sel.value) ? select_match : select_no_match;
+         case _dir_:
+@@ -2026,80 +1939,33 @@ namespace litehtml
+         }
+     }
+ 
+-    bool html_tag::is_nth_child(const element::ptr& el, int num, int off, bool of_type,
+-                                const css_selector::vector& selector_list) const
++    template<class Iterator>
++    static bool nth_sibling(Iterator first, Iterator last, const element::ptr& subject,
++                            int a, int b, bool of_type, const css_selector::vector& filter)
+     {
+-        int idx = 1;
+-        for(const auto& child : m_children)
++        if(a <= 0 && b <= 0) return false;
++        std::int64_t position = 0;
++        for(; first != last; ++first)
+         {
+-            if(child->css().get_display() != display_inline_text &&
+-               !is_one_of(child->tag(), __tag_before_, __tag_after_))
+-            {
+-                if((!of_type && selector_list.empty()) || (of_type && child->tag() == el->tag()) ||
+-                   child->select(selector_list))
+-                {
+-                    if(el == child)
+-                    {
+-                        if(num != 0)
+-                        {
+-                            if((idx - off) * num >= 0 && (idx - off) % num == 0)
+-                            {
+-                                return true;
+-                            }
+-
+-                        } else if(idx == off)
+-                        {
+-                            return true;
+-                        }
+-                        return false;
+-                    }
+-                    idx++;
+-                }
+-                if(el == child)
+-                {
+-                    break;
+-                }
+-            }
++            const auto& child = *first;
++            if(!tree_element(child) || (of_type && child->tag() != subject->tag())) continue;
++            const bool included = filter.empty() || child->select(filter, true);
++            if(child == subject) return included && matches_nth(position + 1, a, b);
++            if(included && ++position >= b && a <= 0) return false;
+         }
+         return false;
+     }
+ 
++    bool html_tag::is_nth_child(const element::ptr& el, int num, int off, bool of_type,
++                                const css_selector::vector& selector_list) const
++    {
++        return nth_sibling(m_children.begin(), m_children.end(), el, num, off, of_type, selector_list);
++    }
++
+     bool html_tag::is_nth_last_child(const element::ptr& el, int num, int off, bool of_type,
+                                      const css_selector::vector& selector_list) const
+     {
+-        int idx = 1;
+-        for(auto child = m_children.rbegin(); child != m_children.rend(); child++)
+-        {
+-            if((*child)->css().get_display() != display_inline_text &&
+-               !is_one_of((*child)->tag(), __tag_before_, __tag_after_))
+-            {
+-                if((!of_type && selector_list.empty()) || (of_type && (*child)->tag() == el->tag()) ||
+-                   (*child)->select(selector_list))
+-                {
+-                    if(el == (*child))
+-                    {
+-                        if(num != 0)
+-                        {
+-                            if((idx - off) * num >= 0 && (idx - off) % num == 0)
+-                            {
+-                                return true;
+-                            }
+-
+-                        } else if(idx == off)
+-                        {
+-                            return true;
+-                        }
+-                        return false;
+-                    }
+-                    idx++;
+-                }
+-                if(el == (*child))
+-                {
+-                    break;
+-                }
+-            }
+-        }
+-        return false;
++        return nth_sibling(m_children.rbegin(), m_children.rend(), el, num, off, of_type, selector_list);
+     }
+ 
+     litehtml::element::ptr litehtml::html_tag::find_adjacent_sibling(const element::ptr& el,
+@@ -2110,7 +1976,7 @@ namespace litehtml
+         element::ptr ret;
+         for(auto& e : m_children)
+         {
+-            if(e->css().get_display() != display_inline_text)
++            if(tree_element(e))
+             {
+                 if(e == el)
+                 {
+@@ -2146,7 +2012,7 @@ namespace litehtml
+         element::ptr ret = nullptr;
+         for(auto& e : m_children)
+         {
+-            if(e->css().get_display() != display_inline_text)
++            if(tree_element(e))
+             {
+                 if(e == el)
+                 {
+@@ -2180,8 +2046,7 @@ namespace litehtml
+         int child_count = 0;
+         for(const auto& child : m_children)
+         {
+-            if(child->css().get_display() != display_inline_text &&
+-               !is_one_of(child->tag(), __tag_before_, __tag_after_))
++            if(tree_element(child))
+             {
+                 if(!of_type || (of_type && el->tag() == child->tag()))
+                 {

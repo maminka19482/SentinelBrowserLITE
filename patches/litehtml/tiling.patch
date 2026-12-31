@@ -1,0 +1,627 @@
+diff --git a/include/litehtml/background.h b/include/litehtml/background.h
+index bcf7bcf..0f9d3d0 100644
+--- a/include/litehtml/background.h
++++ b/include/litehtml/background.h
+@@ -30,7 +30,9 @@ namespace litehtml
+         // clip_box defines clipping rectangle. Works like border_box. Container must set additional clipping.
+         position clip_box;
+         // origin_box defines origin rectangle.
+-        position              origin_box;
++        position origin_box;
++        // Distance between tile origins. Zero means a single tile on this axis.
++        size tile_step;
+         background_attachment attachment = background_attachment_scroll;
+         background_repeat     repeat     = background_repeat_repeat;
+         // is_root is true for root element. Container can use this flag to apply background to the top window.
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index c4dce4e..43da478 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -348,26 +348,31 @@ namespace litehtml
+     // ==========================================================
+     // CSS Property: background-attachment
+     // ==========================================================
+-    inline constexpr auto background_attachment_strings = split_css_values<2>("scroll;fixed");
++    inline constexpr auto background_attachment_strings = split_css_values<3>("scroll;fixed;local");
+ 
+     enum background_attachment
+     {
+         background_attachment_scroll,
+-        background_attachment_fixed
++        background_attachment_fixed,
++        background_attachment_local
+     };
+ 
+     // ==========================================================
+     // CSS Property: background-repeat
+     // ==========================================================
+-    inline constexpr auto background_repeat_strings = split_css_values<4>("repeat;repeat-x;repeat-y;no-repeat");
+-
+-    enum background_repeat
++    // Two bits per axis. Keep one integer per layer in the computed lists.
++    enum class tile_mode { repeat, no_repeat, space, round };
++    enum background_repeat : int
+     {
+-        background_repeat_repeat,
+-        background_repeat_repeat_x,
+-        background_repeat_repeat_y,
+-        background_repeat_no_repeat
++        background_repeat_repeat = 0,
++        background_repeat_repeat_x = 1,
++        background_repeat_repeat_y = 4,
++        background_repeat_no_repeat = 5
+     };
++    constexpr background_repeat repeat_pair(tile_mode x, tile_mode y)
++    {
++        return static_cast<background_repeat>((static_cast<int>(x) << 2) | static_cast<int>(y));
++    }
+ 
+     // ==========================================================
+     // CSS Property: background-attachment
+diff --git a/include/litehtml/mask.h b/include/litehtml/mask.h
+index 3fae196..5bd6933 100644
+--- a/include/litehtml/mask.h
++++ b/include/litehtml/mask.h
+@@ -22,6 +22,8 @@ namespace litehtml
+         position border_box;
+         // Mask positioning area (mask-origin) after mask-size and mask-position are applied.
+         position origin_box;
++        // Distance between tile origins. Zero means a single tile on this axis.
++        size tile_step;
+         // Mask painting area (mask-clip). Ignored when no_clip is true.
+         position          clip_box;
+         bool              no_clip = false;
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 203032b..3846c50 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -43,6 +43,10 @@ namespace litehtml
+         bool hanging = false, each_line = false;
+     };
+ 
++    struct inline_background_positions
++    {
++        length_vector ltr, rtl;
++    };
+     struct object_position_value
+     {
+         css_length x{50, css_units_percentage}, y{50, css_units_percentage};
+@@ -73,7 +77,7 @@ namespace litehtml
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+                   grid_track_list, grid_track_size, grid_line, grid_template_areas, css_quotes, svg_paint,
+                   text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>,
+-                  object_position_value, object_view_value, image_density,
++                  object_position_value, object_view_value, image_density, inline_background_positions,
+                   std::shared_ptr<const anchor_function>, std::shared_ptr<const anchor_options>,
+                   std::shared_ptr<const svg_layers>,
+                   std::shared_ptr<const gap_pattern>>
+@@ -109,7 +113,7 @@ namespace litehtml
+         css_length position_x{0, css_units_percentage};
+         css_length position_y{0, css_units_percentage};
+         css_size   size{css_length::predef_value(background_size_auto), css_length::predef_value(background_size_auto)};
+-        background_repeat repeat    = background_repeat_repeat;
++        int             repeat      = background_repeat_repeat;
+         int               origin    = mask_box_border;
+         int               clip      = mask_box_border;
+         mask_mode         mode      = mask_mode_match_source;
+diff --git a/src/background.cpp b/src/background.cpp
+index 3ba05cb..058b7ca 100644
+--- a/src/background.cpp
++++ b/src/background.cpp
+@@ -108,87 +108,25 @@ namespace litehtml
+             break;
+         }
+ 
+-        litehtml::size bg_size(layer.origin_box.width, layer.origin_box.height);
+-
+-        if(get_layer_type(idx) == type_image)
+-        {
+-            auto image_layer = get_image_layer(idx);
+-            if(image_layer)
+-            {
+-                auto img_size = background_image_size(*el, image_layer->image_id, layer, m_image[idx].resolution);
+-                if(img_size.width != 0_px && img_size.height != 0_px)
+-                {
+-                    litehtml::size img_new_sz    = img_size;
+-                    pixel_t        img_ar_width  = img_size.width / img_size.height;
+-                    pixel_t        img_ar_height = img_size.height / img_size.width;
+-
+-                    if(size.width.is_predefined())
+-                    {
+-                        switch(size.width.predef())
+-                        {
+-                        case background_size_contain:
+-                            if((layer.origin_box.width * img_ar_height) <= layer.origin_box.height)
+-                            {
+-                                img_new_sz.width  = layer.origin_box.width;
+-                                img_new_sz.height = layer.origin_box.width * img_ar_height;
+-                            } else
+-                            {
+-                                img_new_sz.height = layer.origin_box.height;
+-                                img_new_sz.width  = layer.origin_box.height * img_ar_width;
+-                            }
+-                            break;
+-                        case background_size_cover:
+-                            if((layer.origin_box.width * img_ar_height) >= layer.origin_box.height)
+-                            {
+-                                img_new_sz.width  = layer.origin_box.width;
+-                                img_new_sz.height = layer.origin_box.width * img_ar_height;
+-                            } else
+-                            {
+-                                img_new_sz.height = layer.origin_box.height;
+-                                img_new_sz.width  = layer.origin_box.height * img_ar_width;
+-                            }
+-                            break;
+-                        case background_size_auto:
+-                            if(!size.height.is_predefined())
+-                            {
+-                                img_new_sz.height = size.height.calc_percent(layer.origin_box.height);
+-                                img_new_sz.width  = img_new_sz.height * img_ar_width;
+-                            }
+-                            break;
+-                        }
+-                    } else
+-                    {
+-                        img_new_sz.width = size.width.calc_percent(layer.origin_box.width);
+-                        if(size.height.is_predefined())
+-                        {
+-                            img_new_sz.height = img_new_sz.width * img_ar_height;
+-                        } else
+-                        {
+-                            img_new_sz.height = size.height.calc_percent(layer.origin_box.height);
+-                        }
+-                    }
+-                    bg_size = img_new_sz;
+-                }
+-            }
+-        } else
++        if(idx < static_cast<int>(m_image.size()))
+         {
+-            if(!size.width.is_predefined())
++            if(layer.attachment == background_attachment_local)
+             {
+-                bg_size.width = size.width.calc_percent(layer.origin_box.width);
+-            }
+-            if(!size.height.is_predefined())
++                const auto range = ri->get_scroll_range();
++                ri->scroll_box(layer.origin_box);
++                layer.origin_box.width += range.width;
++                layer.origin_box.height += range.height;
++            } else if(layer.attachment == background_attachment_fixed && !ri->has_transform())
+             {
+-                bg_size.height = size.height.calc_percent(layer.origin_box.height);
++                el->get_document()->container()->get_viewport(layer.origin_box);
+             }
++            litehtml::size natural;
++            const auto& source = m_image[idx];
++            if(source.type == image::type_url && source.image_id)
++                natural = background_image_size(*el, *source.image_id, layer, source.resolution);
++            position_tile(layer.origin_box, layer.tile_step, layer.repeat, size, position_x, position_y, natural);
+         }
+ 
+-        position new_origin_box;
+-        new_origin_box.width  = bg_size.width;
+-        new_origin_box.height = bg_size.height;
+-        new_origin_box.x      = layer.origin_box.x + position_x.calc_percent(layer.origin_box.width - bg_size.width);
+-        new_origin_box.y      = layer.origin_box.y + position_y.calc_percent(layer.origin_box.height - bg_size.height);
+-        layer.origin_box      = new_origin_box;
+-
+         return true;
+     }
+ 
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 094d690..9321cac 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -838,8 +838,16 @@ void litehtml::css_properties::compute_background(const html_tag* el, const docu
+ 
+     const css_size auto_auto(css_length::predef_value(background_size_auto),
+                              css_length::predef_value(background_size_auto));
+-    m_bg.m_position_x = el->get_property<length_vector>(
+-        _background_position_x_, false, {css_length(0, css_units_percentage)}, offset(m_bg.m_position_x));
++    const auto* x_position = el->specified_property(_background_position_x_);
++    if(x_position && x_position->is<inline_background_positions>())
++    {
++        const auto& positions = x_position->get<inline_background_positions>();
++        m_bg.m_position_x = m_direction == css_direction_rtl ? positions.rtl : positions.ltr;
++    } else
++    {
++        m_bg.m_position_x = el->get_property<length_vector>(
++            _background_position_x_, false, {css_length(0, css_units_percentage)}, offset(m_bg.m_position_x));
++    }
+     m_bg.m_position_y = el->get_property<length_vector>(
+         _background_position_y_, false, {css_length(0, css_units_percentage)}, offset(m_bg.m_position_y));
+     m_bg.m_size = el->get_property<size_vector>(_background_size_, false, {auto_auto}, offset(m_bg.m_size));
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index a2e86a5..554d77e 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1637,7 +1637,6 @@ namespace litehtml
+ 
+                 layer.border_box.round();
+                 layer.clip_box.round();
+-                layer.origin_box.round();
+ 
+                 bg->draw_layer(hdc, i, layer, get_document()->container(), clip_chain);
+             }
+diff --git a/src/mask.cpp b/src/mask.cpp
+index f44cc1b..3fc0587 100644
+--- a/src/mask.cpp
++++ b/src/mask.cpp
+@@ -1,4 +1,5 @@
+ #include "mask.h"
++#include "css_images.h"
+ #include "document.h"
+ #include "document_container.h"
+ #include "render_item.h"
+@@ -83,85 +84,10 @@ namespace litehtml
+         const css_length position_y = m_position_y.empty() ? css_length(0, css_units_percentage)
+                                                            : m_position_y[idx % static_cast<int>(m_position_y.size())];
+ 
+-        litehtml::size mask_size(layer.origin_box.width, layer.origin_box.height);
+-
++        litehtml::size natural;
+         if(layer.source.type == image::type_url && layer.source.image_id)
+-        {
+-            auto image_size = layer.source.intrinsic_size(el->get_document()->container());
+-            if(image_size.width != 0_px && image_size.height != 0_px)
+-            {
+-                litehtml::size image_size_scaled = image_size;
+-                const pixel_t  image_ar_width    = image_size.width / image_size.height;
+-                const pixel_t  image_ar_height   = image_size.height / image_size.width;
+-
+-                if(size.width.is_predefined())
+-                {
+-                    switch(size.width.predef())
+-                    {
+-                    case background_size_contain:
+-                        if((layer.origin_box.width * image_ar_height) <= layer.origin_box.height)
+-                        {
+-                            image_size_scaled.width  = layer.origin_box.width;
+-                            image_size_scaled.height = layer.origin_box.width * image_ar_height;
+-                        } else
+-                        {
+-                            image_size_scaled.height = layer.origin_box.height;
+-                            image_size_scaled.width  = layer.origin_box.height * image_ar_width;
+-                        }
+-                        break;
+-                    case background_size_cover:
+-                        if((layer.origin_box.width * image_ar_height) >= layer.origin_box.height)
+-                        {
+-                            image_size_scaled.width  = layer.origin_box.width;
+-                            image_size_scaled.height = layer.origin_box.width * image_ar_height;
+-                        } else
+-                        {
+-                            image_size_scaled.height = layer.origin_box.height;
+-                            image_size_scaled.width  = layer.origin_box.height * image_ar_width;
+-                        }
+-                        break;
+-                    case background_size_auto:
+-                        if(!size.height.is_predefined())
+-                        {
+-                            image_size_scaled.height = size.height.calc_percent(layer.origin_box.height);
+-                            image_size_scaled.width  = image_size_scaled.height * image_ar_width;
+-                        }
+-                        break;
+-                    default:
+-                        break;
+-                    }
+-                } else
+-                {
+-                    image_size_scaled.width = size.width.calc_percent(layer.origin_box.width);
+-                    if(size.height.is_predefined())
+-                    {
+-                        image_size_scaled.height = image_size_scaled.width * image_ar_height;
+-                    } else
+-                    {
+-                        image_size_scaled.height = size.height.calc_percent(layer.origin_box.height);
+-                    }
+-                }
+-                mask_size = image_size_scaled;
+-            }
+-        } else
+-        {
+-            // Gradients fill the positioning area unless a definite mask-size is given.
+-            if(!size.width.is_predefined())
+-            {
+-                mask_size.width = size.width.calc_percent(layer.origin_box.width);
+-            }
+-            if(!size.height.is_predefined())
+-            {
+-                mask_size.height = size.height.calc_percent(layer.origin_box.height);
+-            }
+-        }
+-
+-        position new_origin_box;
+-        new_origin_box.width  = mask_size.width;
+-        new_origin_box.height = mask_size.height;
+-        new_origin_box.x      = layer.origin_box.x + position_x.calc_percent(layer.origin_box.width - mask_size.width);
+-        new_origin_box.y = layer.origin_box.y + position_y.calc_percent(layer.origin_box.height - mask_size.height);
+-        layer.origin_box = new_origin_box;
++            natural = layer.source.intrinsic_size(el->get_document()->container());
++        position_tile(layer.origin_box, layer.tile_step, layer.repeat, size, position_x, position_y, natural);
+ 
+         return true;
+     }
+@@ -180,7 +106,6 @@ namespace litehtml
+             }
+             layer.border_box.round();
+             layer.clip_box.round();
+-            layer.origin_box.round();
+             layers.push_back(std::move(layer));
+         }
+     }
+diff --git a/src/style.cpp b/src/style.cpp
+index 0bd96a9..ba32f45 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -38,7 +38,7 @@ namespace litehtml
+     bool parse_outline_color(const css_token& tok, web_color& color, document_container* container);
+     bool parse_font_family(const css_token_vector& tokens, std::string& font_family);
+     bool parse_font_weight(const css_token& tok, css_length& weight);
+-    static std::optional<int> parse_repeat_style(const css_token_vector& tokens, size_t& index);
++    static std::optional<background_repeat> parse_repeat_style(const css_token_vector& tokens, size_t& index);
+ 
+     // Browsers cap the used value of column-count; a larger count only creates degenerate columns.
+     constexpr double max_column_count = 10000;
+@@ -66,6 +66,11 @@ namespace litehtml
+ 
+         string_id logical_inline_for_physical(string_id name, css_direction direction)
+         {
++            if(name == _background_position_x_ || name == _background_position_y_)
++            {
++                static const auto inline_id = _id("background-position-inline"), block_id = _id("background-position-block");
++                return name == _background_position_x_ ? inline_id : block_id;
++            }
+             for(const auto& property : inline_properties)
+             {
+                 if(name == property.left)
+@@ -292,11 +297,9 @@ namespace litehtml
+ 
+         // these 4 properties are comma-separated lists of keywords, see parse_keyword_comma_list
+         {_background_attachment_,  background_attachment_strings       },
+-        {_background_repeat_,      background_repeat_strings           },
+         {_background_clip_,        background_box_strings              },
+         {_background_origin_,      background_box_strings              },
+ 
+-        {_mask_repeat_,            background_repeat_strings           },
+         {_mask_origin_,            mask_box_strings                    },
+         {_mask_clip_,              mask_clip_strings                   },
+         {_mask_mode_,              mask_mode_strings                   },
+@@ -473,6 +476,18 @@ namespace litehtml
+         return positions;
+     }
+ 
++    static bool parse_logical_position(const css_token_vector& layer, bool rtl, css_length& out)
++    {
++        if(layer.empty() || layer.size() > 2) return false;
++        const auto keyword = layer.front().ident();
++        if(keyword == "center" && layer.size() == 1) return parse_bg_axis_layer(layer, true, out);
++        const bool side = keyword == "start" || keyword == "end";
++        if(!side && (layer.size() == 2 || layer.front().type == IDENT)) return false;
++        css_token_vector physical{css_token(IDENT, (keyword == "end") != rtl ? "right" : "left")};
++        if(!side || layer.size() == 2) physical.push_back(layer.back());
++        return parse_bg_axis_layer(physical, true, out);
++    }
++
+     static std::optional<int> justify_position_value(const std::string& keyword)
+     {
+         if(keyword == "left") return flex_align_items_start;
+@@ -1531,6 +1546,21 @@ namespace litehtml
+             if(is_one_of(key, "anchor-name", "anchor-scope", "position-anchor", "position-area", "position-try",
+                          "position-try-order", "position-try-fallbacks", "position-visibility"))
+                 return parse_anchor_option(name, value, important, vars != var_check::none);
++            if(key == "background-position-inline" || key == "background-position-block")
++            {
++                if(vars != var_check::none) return add_parsed_property(name, property_value(value, important, true));
++                const auto layers = parse_comma_separated_list(value);
++                if(layers.empty()) return;
++                inline_background_positions positions;
++                for(const auto& layer : layers)
++                {
++                    if(!parse_logical_position(layer, false, positions.ltr.emplace_back())) return;
++                    if(key == "background-position-inline" && !parse_logical_position(layer, true, positions.rtl.emplace_back())) return;
++                }
++                if(positions.rtl.empty()) add_parsed_property(name, property_value(positions.ltr, important));
++                else add_parsed_property(name, property_value(positions, important));
++                return;
++            }
+             if(is_one_of(key, "clip-path", "shape-outside", "shape-margin", "shape-image-threshold"))
+                 return parse_shape_option(name, value, baseurl, important, vars != var_check::none);
+             if(is_one_of(key, "object-fit", "object-position", "object-view-box", "image-orientation",
+@@ -2162,6 +2192,7 @@ namespace litehtml
+             break;
+ 
+         case _background_repeat_:
++        case _mask_repeat_:
+             {
+                 auto layers = parse_comma_separated_list(value);
+                 if(layers.empty())
+@@ -2183,7 +2214,7 @@ namespace litehtml
+                 }
+                 if(valid)
+                 {
+-                    add_parsed_property(_background_repeat_, property_value(repeats, important));
++                    add_parsed_property(name, property_value(repeats, important));
+                 }
+             }
+             break;
+@@ -2216,7 +2247,6 @@ namespace litehtml
+             parse_mask_size(value, important);
+             break;
+ 
+-        case _mask_repeat_:
+         case _mask_origin_:
+         case _mask_clip_:
+         case _mask_mode_:
+@@ -3408,46 +3438,47 @@ namespace litehtml
+     }
+ 
+     // <repeat-style> = repeat-x | repeat-y | [ repeat | space | round | no-repeat ]{1,2}
+-    // The four background_repeat modes encode the repeat/no-repeat state of both axes.
+-    // space and round are not representable, so they are rejected instead of being
+-    // silently degraded to ordinary repeat.
+-    static std::optional<int> parse_repeat_axis(const css_token& tok)
++    static std::optional<tile_mode> parse_repeat_axis(const css_token& tok)
+     {
+-        if(tok.ident() == "repeat") return 1;
+-        if(tok.ident() == "no-repeat") return 0;
++        auto word = tok.ident();
++        if(word == "repeat") return tile_mode::repeat;
++        if(word == "no-repeat") return tile_mode::no_repeat;
++        if(word == "space") return tile_mode::space;
++        if(word == "round") return tile_mode::round;
+         return std::nullopt;
+     }
+ 
+-    static std::optional<int> parse_repeat_style(const css_token_vector& tokens, size_t& index)
++    static std::optional<background_repeat> parse_repeat_style(const css_token_vector& tokens, size_t& index)
+     {
+-        if(index >= tokens.size())
+-        {
+-            return std::nullopt;
+-        }
++        if(index >= tokens.size()) return std::nullopt;
+         const auto& first = tokens[index];
+         if(first.ident() == "repeat-x" || first.ident() == "repeat-y")
+         {
+-            index += 1;
++            ++index;
+             return first.ident() == "repeat-x" ? background_repeat_repeat_x : background_repeat_repeat_y;
+         }
+         const auto x = parse_repeat_axis(first);
+-        if(!x)
++        if(!x) return std::nullopt;
++        ++index;
++        if(index < tokens.size())
+         {
+-            return std::nullopt;
+-        }
+-        int    y        = *x;
+-        size_t consumed = 1;
+-        if(index + 1 < tokens.size())
+-        {
+-            if(const auto second = parse_repeat_axis(tokens[index + 1]))
++            if(auto y = parse_repeat_axis(tokens[index]))
+             {
+-                y        = *second;
+-                consumed = 2;
++                ++index;
++                return repeat_pair(*x, *y);
+             }
+         }
+-        index += consumed;
+-        if(*x) return y ? background_repeat_repeat : background_repeat_repeat_x;
+-        return y ? background_repeat_repeat_y : background_repeat_no_repeat;
++        return repeat_pair(*x, *x);
++    }
++
++    static bool consume_repeat(const css_token_vector& tokens, int& i, int& value)
++    {
++        size_t index = static_cast<size_t>(i);
++        auto mode = parse_repeat_style(tokens, index);
++        if(!mode) return false;
++        value = *mode;
++        i = static_cast<int>(index) - 1;
++        return true;
+     }
+ 
+     void style::parse_background(const css_token_vector& tokens, const std::string& baseurl, bool important,
+@@ -3534,16 +3565,9 @@ namespace litehtml
+             {
+                 position_found = true, i--;
+             }
+-            else if(!repeat_found && is_one_of(tokens[i].ident(), "repeat-x", "repeat-y", "repeat", "no-repeat"))
++            else if(!repeat_found && consume_repeat(tokens, i, bg.m_repeat[0]))
+             {
+-                size_t           index  = static_cast<size_t>(i);
+-                const auto repeat = parse_repeat_style(tokens, index);
+-                if(repeat)
+-                {
+-                    bg.m_repeat[0] = *repeat;
+-                    i              = static_cast<int>(index) - 1;
+-                    repeat_found   = true;
+-                }
++                repeat_found = true;
+             } else if(!attachment_found && parse_keyword(tokens[i], bg.m_attachment[0], background_attachment_strings))
+             {
+                 attachment_found = true;
+@@ -3564,11 +3588,41 @@ namespace litehtml
+         return true;
+     }
+ 
++    static bool parse_layer_position(const css_token_vector& tokens, int& index, css_length& x, css_length& y,
++                                     bool allow_three)
++    {
++        const auto horizontal = [](const std::string& word) { return word == "left" || word == "right"; };
++        const auto vertical = [](const std::string& word) { return word == "top" || word == "bottom"; };
++        const auto a = at(tokens, index).ident();
++        if(horizontal(a) || vertical(a) || a == "center")
++        {
++            for(int count = 4; count >= (allow_three ? 3 : 4); --count)
++            {
++                if(index + count > static_cast<int>(tokens.size())) continue;
++                for(int split = 2; split >= count - 2; --split)
++                {
++                    const auto b = tokens[index + split].ident();
++                    const bool first_x = horizontal(a) || (a == "center" && vertical(b));
++                    if(!(first_x ? vertical(b) || b == "center" : horizontal(b) || b == "center")) continue;
++                    const auto start = tokens.begin() + index;
++                    css_length p, q;
++                    if(!parse_bg_axis_layer({start, start + split}, first_x, p) ||
++                       !parse_bg_axis_layer({start + split, start + count}, !first_x, q)) continue;
++                    x = first_x ? p : q;
++                    y = first_x ? q : p;
++                    index += count;
++                    return true;
++                }
++            }
++        }
++        return parse_bg_position(tokens, index, x, y, true);
++    }
++
+     // <bg-position> [ / <bg-size> ]?
+     bool parse_bg_position_size(const css_token_vector& tokens, int& index, css_length& x, css_length& y,
+                                 css_size& size)
+     {
+-        if(!parse_bg_position(tokens, index, x, y, true))
++        if(!parse_layer_position(tokens, index, x, y, true))
+         {
+             return false;
+         }
+@@ -3630,7 +3684,7 @@ namespace litehtml
+     // https://www.w3.org/TR/css-values-4/#position
+     // <bg-position> = [ left | center | right | top | bottom | <length-percentage> ] |
+     //   [ left | center | right | <length-percentage> ]  [ top | center | bottom | <length-percentage> ]
+-    // Side-relative values (like bottom 10%) are not supported, so only 1 or 2 values are parsed (not 3 or 4).
++    // Side-relative values are parsed by parse_layer_position for backgrounds and masks.
+     bool parse_bg_position(const css_token_vector& tokens, int& index, css_length& x, css_length& y,
+                            bool convert_keywords_to_percents)
+     {
+@@ -3900,7 +3954,7 @@ namespace litehtml
+         {
+             css_length x, y;
+             int        index = 0;
+-            if(!parse_bg_position(layer, index, x, y, true) || index != static_cast<int>(layer.size()))
++            if(!parse_layer_position(layer, index, x, y, true) || index != static_cast<int>(layer.size()))
+             {
+                 return;
+             }
+@@ -4005,7 +4059,7 @@ namespace litehtml
+                       parse_bg_position_size(tokens, i, layer.position_x, layer.position_y, layer.size))
+             {
+                 position_found = true, i--;
+-            } else if(!repeat_found && parse_keyword(tokens[i], layer.repeat, background_repeat_strings))
++            } else if(!repeat_found && consume_repeat(tokens, i, layer.repeat))
+             {
+                 repeat_found = true;
+             }
+@@ -4080,7 +4134,7 @@ namespace litehtml
+         {
+             css_length x, y;
+             int        index = 0;
+-            if(!parse_bg_position(layer, index, x, y, true) || index != static_cast<int>(layer.size()))
++            if(!parse_layer_position(layer, index, x, y, false) || index != static_cast<int>(layer.size()))
+             {
+                 return;
+             }

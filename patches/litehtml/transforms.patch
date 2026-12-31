@@ -1,0 +1,640 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index 6476176..e51be19 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -17,6 +17,7 @@ namespace litehtml
+ {
+     class html_tag;
+     class document;
++    struct transform_style;
+ 
+     template <class CssT, class CompT> class css_property
+     {
+@@ -52,8 +53,7 @@ namespace litehtml
+         css_length       m_z_index     = 0;
+         float            m_opacity     = 1.0f;
+         float            m_aspect_ratio = 0;
+-        // Alternating x/y translations; an empty list is transform:none.
+-        length_vector           m_transform;
++        std::shared_ptr<const transform_style> m_transform;
+         text_shadow_vector      m_text_shadows;
+         vertical_align          m_vertical_align = va_baseline;
+         // vertical-align: <length-percentage>: the length (predefined otherwise), and how far it
+@@ -222,9 +222,9 @@ namespace litehtml
+         float get_opacity() const;
+         void  set_opacity(float mOpacity);
+ 
+-        const length_vector& get_transform() const
++        const transform_style* get_transform() const
+         {
+-            return m_transform;
++            return m_transform.get();
+         }
+ 
+         const text_shadow_vector& get_text_shadows() const
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 3bd08fe..2d0c958 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -119,8 +119,6 @@ namespace litehtml
+         // render() skip the post-layout passes that would otherwise walk the tree for nothing.
+         bool m_has_transforms  = false;
+         bool m_has_fixed_boxes = false;
+-        // Non-zero translations are part of m_pos after a render with transforms.
+-        bool m_translations_applied = false;
+         // Bumped by every change that can affect the layout, the bounds or the drawing order.
+         uint64_t m_state_generation = 0;
+         // Inputs and result of the last successful render, used by render_if_needed().
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index d4bdbde..412cd87 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -91,8 +91,6 @@ namespace litehtml
+         // The borders the box is laid out with; the collapsed ones while the table renders a cell.
+         std::unique_ptr<borders> m_paint_borders;
+         position               m_pos;
+-        // Applied only after layout; removed before any subsequent layout pass.
+-        size m_translation;
+         // Only containers eligible for independent relayout need to retain their inputs.
+         struct relayout_inputs
+         {
+@@ -152,20 +150,17 @@ namespace litehtml
+                                         const std::shared_ptr<render_item>& stacking_parent, const position& viewport,
+                                         render_type rt);
+         void render_positioned_element(const std::shared_ptr<render_item>& el, const position& viewport);
+-        void reset_translations();
+-        void apply_translations(render_type rt);
++        void register_fixed_boxes(render_type rt);
+         int  stacking_z_index() const;
+ 
+         // Work done by finalize_layout(); nullptr when calc_document_size() is called directly.
+         struct finalize_options
+         {
+             render_type rt         = render_all;
+-            bool        transforms = false; // apply the css transforms while walking
+             bool        fixed      = false; // register the viewport fixed boxes while walking
+         };
+         void calc_document_size_impl(litehtml::size& sz, pixel_t x, pixel_t y, bool transformed_ancestor,
+                                      pixel_t* min_x, const finalize_options* options);
+-        void apply_translation();
+         containing_block_context calculate_containing_block_context(const containing_block_context& cb_context) const;
+         void                     calc_cb_length(const css_length& len, pixel_t percent_base,
+                                                 containing_block_context::typed_pixel& out_value) const;
+@@ -341,8 +336,9 @@ namespace litehtml
+             return m_pos;
+         }
+ 
++        const position& pos() const { return m_pos; }
+         bool has_transform() const;
+-        bool establishes_positioning_context() const { return has_transform() || css().isolates_layout(); }
++        bool establishes_positioning_context(bool fixed = false) const;
+         bool is_viewport_fixed() const;
+ 
+         // Calculates the position of the element in the document
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 862a7c9..fc4715e 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -43,11 +43,12 @@ namespace litehtml
+         bool hanging = false, each_line = false;
+     };
+ 
++    struct transform_functions;
+     struct property_value
+         : variant<invalid, inherit, int, int_vector, css_length, length_vector, float, web_color, color_vector,
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+                   grid_track_list, grid_track_size, grid_line, grid_template_areas, css_quotes, svg_paint,
+-                  text_shadow_vector, text_indent_value>
++                  text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>>
+     {
+         bool                     m_important = false;
+         bool                     m_has_var   = false; // css_token_vector, parsing is delayed because of var()
+@@ -143,6 +144,7 @@ namespace litehtml
+         void subst_vars(const html_tag* el);
+ 
+       private:
++        void parse_transform(string_id, const css_token_vector&, bool, bool);
+         void parse_interaction(string_id, const css_token_vector&, bool, bool, document_container*);
+         void parse_font_option(string_id, const css_token_vector&, bool, bool);
+         void parse_text_option(string_id, const css_token_vector&, bool, bool);
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 3f44727..746bac8 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "css_properties.h"
++#include "css_transform.h"
+ #include "css_fonts.h"
+ #include "css_text.h"
+ #include <algorithm>
+@@ -409,11 +410,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     m_z_index = el->get_property<css_length>(_z_index_, false, _auto, offset(m_z_index));
+     // The computed value of opacity is clamped to [0, 1]. https://drafts.csswg.org/css-color-4/#propdef-opacity
+     m_opacity   = std::clamp(el->get_property<float>(_opacity_, false, 1.0f, offset(m_opacity)), 0.0f, 1.0f);
+-    m_transform = el->get_property<length_vector>(_transform_, false, {}, offset(m_transform));
+-    for(auto& length : m_transform)
+-    {
+-        doc->cvt_units(length, m_font_metrics, 0_px);
+-    }
++    m_transform = compute_transform(el, m_font_metrics);
+     m_text_shadows = el->get_property<text_shadow_vector>(_text_shadow_, true, {}, offset(m_text_shadows));
+     for(auto& ts : m_text_shadows)
+     {
+@@ -1137,12 +1134,7 @@ std::string litehtml::css_properties::layout_signature() const
+     if(m_intrinsic_fallback.width != 0_px) add_float("intrinsic_width", m_intrinsic_fallback.width.value());
+     if(m_intrinsic_fallback.height != 0_px) add_float("intrinsic_height", m_intrinsic_fallback.height.value());
+     add("z_index", m_z_index.to_string());
+-    add_int("transform_count", static_cast<int>(m_transform.size()));
+-    for(const auto& length : m_transform)
+-    {
+-        add_length("transform", length);
+-    }
+-
++    if(m_transform) add("transform", transform_signature(*m_transform));
+     add_int("white_space", static_cast<int>(m_white_space));
+     add_int("text_align", static_cast<int>(m_text_align));
+     add_int("whitespace", m_text.whitespace);
+diff --git a/src/document.cpp b/src/document.cpp
+index 22e96d1..2d670d4 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "css_interaction.h"
++#include "css_transform.h"
+ #include "document.h"
+ #include "document_container.h"
+ #include "el_anchor.h"
+@@ -811,12 +812,6 @@ namespace litehtml
+             cb_context.quirks_height = cb_context.height;
+             cb_context.render_width  = cb_context.width;
+ 
+-            // Only documents that applied a transform carry a translation in m_pos.
+-            if(m_translations_applied)
+-            {
+-                m_root_render->reset_translations();
+-                m_translations_applied = false;
+-            }
+             if(!m_intrinsic_sizes_valid)
+             {
+                 LITEHTML_PERF_SCOPE("render: intrinsic sizes");
+@@ -831,9 +826,8 @@ namespace litehtml
+             {
+                 m_fixed_boxes.clear();
+                 m_root_render->render_positioned(rt);
+-                m_root_render->apply_translations(rt);
++                m_root_render->register_fixed_boxes(rt);
+                 m_root_render->calc_bounds();
+-                m_translations_applied = m_has_transforms;
+             } else
+             {
+                 {
+@@ -852,7 +846,6 @@ namespace litehtml
+                     m_size.height = 0;
+                     m_root_render->finalize_layout(m_size, rt);
+                 }
+-                m_translations_applied = m_has_transforms;
+             }
+         } else if(rt != render_fixed_only)
+         {
+@@ -903,7 +896,7 @@ namespace litehtml
+ 
+     void document::note_layout_features(const css_properties& style)
+     {
+-        m_has_transforms  = m_has_transforms || !style.get_transform().empty();
++        m_has_transforms  = m_has_transforms || (style.get_transform() && transforms_geometry(*style.get_transform()));
+         m_has_fixed_boxes = m_has_fixed_boxes || style.get_position() == element_position_fixed;
+     }
+ 
+@@ -923,6 +916,9 @@ namespace litehtml
+ 
+         // The root always establishes a stacking context; wrap its whole painting (including
+         // its own background) into the opacity and mask layers when it has them.
++        transform_scope transform(m_container, hdc, *m_root_render, x, y, nullptr);
++        if(!transform.visible) return;
++        if(transform.active()) clip = nullptr;
+         const float root_opacity = m_root->css().get_opacity();
+         const bool  layer        = root_opacity < 1.0f;
+         const mask& root_mask    = m_root->css().get_mask();
+@@ -2457,11 +2453,6 @@ namespace litehtml
+             return box;
+         };
+ 
+-        if(m_translations_applied)
+-        {
+-            m_root_render->reset_translations();
+-            m_translations_applied = false;
+-        }
+         // A style change may add a transform even when the document had none before; the flags are
+         // recomputed by the next full render.
+         m_has_transforms  = true;
+@@ -2498,7 +2489,6 @@ namespace litehtml
+         m_root_render->render_positioned(render_all);
+         m_size = {};
+         m_root_render->finalize_layout(m_size, render_all);
+-        m_translations_applied = m_has_transforms;
+ 
+         // Report the new areas; the old ones were reported before the styles were recomputed.
+         for(const auto& root : roots)
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 8cde386..2181ac6 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -1,5 +1,6 @@
+ #include "render_item.h"
+ #include "css_interaction.h"
++#include "css_transform.h"
+ #include "css_values.h"
+ #include "document.h"
+ #include "document_container.h"
+@@ -54,6 +55,15 @@ namespace
+         const litehtml::mix_blend_mode blend     = el->src_el()->css().get_mix_blend_mode();
+         const bool blended = blend != litehtml::mix_blend_mode_normal && el->creates_stacking_context();
+ 
++        litehtml::transform_scope transform(container, hdc, *el, x, y, draw_clipping);
++        if(!transform.visible) return;
++        if(transform.active())
++        {
++            // All ancestor clips are installed in their original coordinates by the host.
++            // This subtree can extend beyond its untransformed culling rectangle.
++            clip = nullptr;
++            draw_clipping = cur_clipping = abs_clipping = fixed_clipping = nullptr;
++        }
+         if(blended)
+         {
+             container->push_blend(hdc, blend);
+@@ -880,11 +890,19 @@ void litehtml::render_item::render_positioned(render_type rt)
+ 
+ bool litehtml::render_item::has_transform() const
+ {
+-    return !css().get_transform().empty() &&
++    return css().get_transform() && transforms_geometry(*css().get_transform()) &&
+            !is_one_of(css().get_display(), display_inline, display_inline_text, display_none, display_contents) &&
+            supports_atomic_painting(css());
+ }
+ 
++bool litehtml::render_item::establishes_positioning_context(bool fixed) const
++{
++    return has_transform() || css().isolates_layout() ||
++           (has_change_hint(css().get_transform(), fixed ? hint_fixed : hint_absolute) &&
++            !is_one_of(css().get_display(), display_inline, display_inline_text, display_none, display_contents) &&
++            supports_atomic_painting(css()));
++}
++
+ int litehtml::render_item::stacking_z_index() const
+ {
+     if(establishes_positioning_context() && css().get_position() == element_position_static && !is_flex_item() && !is_grid_item())
+@@ -902,7 +920,7 @@ bool litehtml::render_item::is_viewport_fixed() const
+     }
+     for(auto ancestor = parent(); ancestor; ancestor = ancestor->parent())
+     {
+-        if(ancestor->establishes_positioning_context())
++        if(ancestor->establishes_positioning_context(true))
+         {
+             return false;
+         }
+@@ -910,60 +928,14 @@ bool litehtml::render_item::is_viewport_fixed() const
+     return true;
+ }
+ 
+-void litehtml::render_item::reset_translations()
+-{
+-    m_pos.x -= m_translation.width;
+-    m_pos.y -= m_translation.height;
+-    if(m_fragment_boxes)
+-    {
+-        for(auto& fragment : *m_fragment_boxes)
+-        {
+-            fragment.x -= m_translation.width;
+-            fragment.y -= m_translation.height;
+-        }
+-    }
+-    m_translation = {};
+-    for(const auto& child : m_children)
+-    {
+-        child->reset_translations();
+-    }
+-}
+-
+-void litehtml::render_item::apply_translation()
++void litehtml::render_item::register_fixed_boxes(render_type rt)
+ {
+-    if(has_transform())
+-    {
+-        const auto& translations = css().get_transform();
+-        for(size_t i = 0; i < translations.size(); i += 2)
+-        {
+-            m_translation.width  += translations[i].calc_percent(content_width());
+-            m_translation.height += translations[i + 1].calc_percent(content_height());
+-        }
+-        m_pos.x += m_translation.width;
+-        m_pos.y += m_translation.height;
+-        if(m_fragment_boxes)
+-        {
+-            for(auto& fragment : *m_fragment_boxes)
+-            {
+-                fragment.x += m_translation.width;
+-                fragment.y += m_translation.height;
+-            }
+-        }
+-    }
+-}
+-
+-void litehtml::render_item::apply_translations(render_type rt)
+-{
+-    apply_translation();
+-    for(const auto& child : m_children)
+-    {
+-        child->apply_translations(rt);
+-    }
++    for(const auto& child : m_children) child->register_fixed_boxes(rt);
+     // Fixed boxes are registered only by passes that lay them out (see render_positioned_children).
+     if(rt != render_no_fixed && css().get_display() != display_none && is_viewport_fixed())
+     {
+         calc_bounds();
+-        src_el()->get_document()->add_fixed_box(m_bounds);
++        src_el()->get_document()->add_fixed_box(has_transform() ? project_item(*this, 0_px, 0_px).bounds(m_bounds) : m_bounds);
+     }
+ }
+ 
+@@ -986,7 +958,7 @@ void litehtml::render_item::render_positioned_children(render_item&
+             {
+                 for(auto ancestor = el->parent(); ancestor; ancestor = ancestor->parent())
+                 {
+-                    if(ancestor->establishes_positioning_context())
++                    if(ancestor->establishes_positioning_context(true))
+                     {
+                         block = ancestor.get();
+                         break;
+@@ -1648,7 +1620,7 @@ bool litehtml::render_item::creates_stacking_context() const
+     // https://drafts.csswg.org/css-color-4/#propdef-opacity — opacity less than 1 creates a
+     // stacking context painted atomically with that opacity. Table internal boxes are excluded
+     // because their painting does not go through the generic traversal (see supports_atomic_painting).
+-    if(css.get_opacity() < 1.0f && supports_atomic_painting(css))
++    if((css.get_opacity() < 1.0f || has_change_hint(css.get_transform(), hint_stack)) && supports_atomic_painting(css))
+     {
+         return true;
+     }
+@@ -1693,7 +1665,7 @@ void litehtml::render_item::calc_bounds()
+                 if(!el->is_viewport_fixed())
+                 {
+                     el->calc_bounds();
+-                    auto child_bounds  = el->m_bounds;
++                    auto child_bounds = el->has_transform() ? project_item(*el, 0_px, 0_px, false).bounds(el->m_bounds) : el->m_bounds;
+                     child_bounds.x    += m_pos.x;
+                     child_bounds.y    += m_pos.y;
+                     m_bounds.add_bounds(child_bounds);
+@@ -1707,7 +1679,6 @@ void litehtml::render_item::finalize_layout(litehtml::size& sz, render_type rt)
+ {
+     finalize_options options;
+     options.rt         = rt;
+-    options.transforms = src_el()->get_document()->layout_has_transforms();
+     options.fixed      = src_el()->get_document()->layout_has_fixed_boxes();
+     calc_document_size_impl(sz, 0_px, 0_px, false, nullptr, &options);
+ }
+@@ -1721,20 +1692,13 @@ void litehtml::render_item::calc_document_size(litehtml::size& sz, pixel_t x, pi
+ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t x, pixel_t y, bool transformed_ancestor,
+                                                     pixel_t* min_x, const finalize_options* options)
+ {
+-    // The post-layout work of apply_translations() and calc_bounds() is folded into this traversal:
+-    // the transforms must be applied before the bounds use m_pos, and the fixed boxes are registered
+-    // exactly where apply_translations() used to do it.
+     if(options != nullptr)
+     {
+-        if(options->transforms)
+-        {
+-            apply_translation();
+-        }
+         if(options->fixed && options->rt != render_no_fixed && css().get_display() != display_none &&
+            is_viewport_fixed())
+         {
+             calc_bounds();
+-            src_el()->get_document()->add_fixed_box(m_bounds);
++            src_el()->get_document()->add_fixed_box(has_transform() ? project_item(*this, 0_px, 0_px).bounds(m_bounds) : m_bounds);
+         }
+     }
+ 
+@@ -1770,7 +1734,7 @@ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t
+     auto add_bounds = [this](const std::shared_ptr<render_item>& el) {
+         if(!el->is_viewport_fixed())
+         {
+-            auto child_bounds  = el->m_bounds;
++            auto child_bounds = el->has_transform() ? project_item(*el, 0_px, 0_px, false).bounds(el->m_bounds) : el->m_bounds;
+             child_bounds.x    += m_pos.x;
+             child_bounds.y    += m_pos.y;
+             m_bounds.add_bounds(child_bounds);
+@@ -1792,17 +1756,7 @@ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t
+                 {
+                     *min_x = std::min(*min_x, x + overflow_left);
+                 }
+-                // A transformed subtree propagates its visual overflow. Only the transform at
+-                // that boundary also contributes its untransformed layout box to the scroll area.
+-                if(!transformed_ancestor)
+-                {
+-                    sz.width  = std::max(sz.width, x + overflow_right - m_translation.width);
+-                    sz.height = std::max(sz.height, y + bottom() - m_translation.height);
+-                    if(min_x)
+-                    {
+-                        *min_x = std::min(*min_x, x + overflow_left - m_translation.width);
+-                    }
+-                }
++
+             }
+ 
+             if(scroll_container)
+@@ -1885,6 +1839,14 @@ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t
+             add_bounds(el);
+         }
+     }
++    // Transforms expand scrollable overflow without changing normal-flow geometry.
++    if(has_transform() && !is_viewport_fixed())
++    {
++        const auto visual = project_item(*this, 0_px, 0_px, false).bounds(m_bounds);
++        sz.width = std::max(sz.width, x + visual.right());
++        sz.height = std::max(sz.height, y + visual.bottom());
++        if(min_x) *min_x = std::min(*min_x, x + visual.left());
++    }
+ }
+ 
+ void litehtml::render_item::draw_stacking_context(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip,
+@@ -2031,7 +1993,7 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+     // Positioned elements are containing blocks for absolutely positioned descendants, so the
+     // clipping chain restarts at them. In-flow (static/relative) elements inherit the chain.
+     const clipping* child_abs_clipping   = children_abs_clipping(child_cur_clipping, abs_clipping);
+-    const clipping* child_fixed_clipping = establishes_positioning_context() ? child_cur_clipping : fixed_clipping;
++    const clipping* child_fixed_clipping = establishes_positioning_context(true) ? child_cur_clipping : fixed_clipping;
+ 
+     for(const auto& el : m_children)
+     {
+@@ -2215,7 +2177,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
+                                 {
+                                     ret = el->get_element_by_point(client_x, client_y, client_x, client_y, client_x,
+                                                                    client_y, check);
+-                                    if(!ret && el->is_point_inside(client_x, client_y))
++                                    if(!ret && !el->has_transform() && el->is_point_inside(client_x, client_y))
+                                     {
+                                         if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+                                         {
+@@ -2226,7 +2188,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
+                                 {
+                                     ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y,
+                                                                    check);
+-                                    if(!ret && el->is_point_inside(el_pos.x, el_pos.y) &&
++                                    if(!ret && !el->has_transform() && el->is_point_inside(el_pos.x, el_pos.y) &&
+                                        el->is_point_visible(doc_x, doc_y, client_x, client_y))
+                                     {
+                                         if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+@@ -2267,7 +2229,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
+                     if(el->creates_stacking_context())
+                     {
+                         ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, check);
+-                        if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
++                        if(!ret && !el->has_transform() && el->is_point_inside(el_pos.x, el_pos.y))
+                         {
+                             if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+                             {
+@@ -2280,7 +2242,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
+                         ret = el->get_child_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, flag, zindex,
+                                                      check, stacking_context);
+ 
+-                        if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
++                        if(!ret && !el->has_transform() && el->is_point_inside(el_pos.x, el_pos.y))
+                         {
+                             if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+                             {
+@@ -2297,7 +2259,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
+                 {
+                     ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, check);
+ 
+-                    if(!ret && el->is_point_inside(el_pos.x, el_pos.y) && accepts_pointer(el->src_el().get()) &&
++                    if(!ret && !el->has_transform() && el->is_point_inside(el_pos.x, el_pos.y) && accepts_pointer(el->src_el().get()) &&
+                        (!check || check(el)))
+                     {
+                         ret = el->src_el();
+@@ -2391,7 +2353,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
+             if(check_in_flow && !ret)
+             {
+                 ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, check);
+-                if(!ret && el->is_point_inside(el_pos.x, el_pos.y) &&
++                if(!ret && !el->has_transform() && el->is_point_inside(el_pos.x, el_pos.y) &&
+                    el->is_point_visible(doc_x, doc_y, client_x, client_y))
+                 {
+                     if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+@@ -2423,6 +2385,16 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(
+         return nullptr;
+     }
+ 
++    if(has_transform())
++    {
++        // Map the original viewport/document point once through the whole ancestor
++        // chain. The recursive traversal still receives parent-relative coordinates.
++        auto p = get_placement();
++        pixel_t px = doc_x, py = doc_y;
++        if(!unproject_point(*this, px, py)) return nullptr;
++        x = px - p.x + m_pos.x;
++        y = py - p.y + m_pos.y;
++    }
+     element::ptr ret;
+ 
+     std::map<int, bool> z_indexes;
+@@ -2505,7 +2477,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(
+ 
+     if(is_viewport_fixed())
+     {
+-        if(is_point_inside(client_x, client_y))
++        if(is_point_inside(x, y))
+         {
+             if(accepts_pointer(src_el().get()) && (!check || check(this->shared_from_this())))
+             {
+@@ -2583,13 +2555,15 @@ bool litehtml::render_item::is_point_visible(pixel_t doc_x, pixel_t doc_y, pixel
+     for(auto cur = parent(); cur; cur = cur->parent())
+     {
+         const auto cur_position = cur->css().get_position();
+-        if(cur->establishes_positioning_context() || (self_position != element_position_fixed && cur_position != element_position_static))
++        if(cur->establishes_positioning_context(self_position == element_position_fixed) || (self_position != element_position_fixed && cur_position != element_position_static))
+         {
+             apply = true;
+         }
+         if(apply && (cur->clips_overflow_x() || cur->clips_overflow_y()))
+         {
+-            if(!cur->inside_overflow_clip(placement(cur.get()), x, y))
++            auto px = x, py = y;
++            if((src_el()->get_document()->layout_has_transforms() && !unproject_point(*cur, px, py)) ||
++               !cur->inside_overflow_clip(placement(cur.get()), px, py))
+             {
+                 return false;
+             }
+diff --git a/src/style.cpp b/src/style.cpp
+index 42a8b12..11429f7 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1,6 +1,7 @@
+ #include "css_values.h"
+ #include "css_queries.h"
+ #include "css_interaction.h"
++#include "css_transform.h"
+ #include "css_fonts.h"
+ #include "css_text.h"
+ #include "css_motion.h"
+@@ -1397,6 +1398,10 @@ namespace litehtml
+             return;
+         }
+ 
++        if(transform_property_index(name) >= 0)
++        {
++            return parse_transform(name, value, important, vars != var_check::none);
++        }
+         if(interaction_property_index(name) >= 0)
+         {
+             return parse_interaction(name, value, important, vars != var_check::none, container);
+@@ -1765,49 +1770,6 @@ namespace litehtml
+                 break;
+             }
+ 
+-        case _transform_:
+-            {
+-                length_vector translations;
+-                if(!is_one_of(ident, "none", "initial", "unset"))
+-                {
+-                    for(const auto& function : value)
+-                    {
+-                        if(function.type != CV_FUNCTION)
+-                        {
+-                            return;
+-                        }
+-                        const auto  function_name = lowcase(function.name());
+-                        const auto& args          = function.value;
+-                        css_length  x(0), y(0);
+-                        if(function_name == "translate")
+-                        {
+-                            if(args.size() != 1 && (args.size() != 3 || args[1].type != COMMA))
+-                            {
+-                                return;
+-                            }
+-                            if(!x.from_token(args[0], f_length_percentage) ||
+-                               (args.size() == 3 && !y.from_token(args[2], f_length_percentage)))
+-                            {
+-                                return;
+-                            }
+-                        } else if(function_name == "translatex" || function_name == "translatey")
+-                        {
+-                            if(args.size() != 1 ||
+-                               !(function_name == "translatex" ? x : y).from_token(args[0], f_length_percentage))
+-                            {
+-                                return;
+-                            }
+-                        } else
+-                        {
+-                            return;
+-                        }
+-                        translations.push_back(x);
+-                        translations.push_back(y);
+-                    }
+-                }
+-                add_parsed_property(name, property_value(translations, important));
+-                return;
+-            }
+         case _container_type_:
+             if(is_one_of(ident, "initial", "unset")) ident = "normal";
+             if(auto type = css_values(container_type_strings).value_index(ident); type && *type != container_type_none)

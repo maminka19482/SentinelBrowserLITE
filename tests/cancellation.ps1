@@ -22,10 +22,10 @@ function Read-Request($listener, $connections, [int]$timeout) {
     if ($line -notmatch '^GET (/\S*) HTTP/') { throw "Unexpected request: $line" }
     return $Matches[1]
 }
-function Respond($client, [string]$text, [int]$length=$text.Length) {
-    $client.GetStream().Write([Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: text/html`r`nContent-Length: $length`r`nConnection: close`r`n`r`n$text"))
+function Respond($client, [string]$text, [int]$length=$text.Length, [string]$type='text/html') {
+    $client.GetStream().Write([Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: $type`r`nContent-Length: $length`r`nConnection: close`r`n`r`n$text"))
 }
-$times = foreach ($phase in 'headers','body','resources') {
+$times = foreach ($phase in 'headers','body','resources','modules','json') {
     $site = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     $profilePath = Join-Path ([IO.Path]::GetTempPath()) "Sbl-cancel-$([guid]::NewGuid())"
     $connections = [Collections.Generic.List[Net.Sockets.TcpClient]]::new()
@@ -37,6 +37,18 @@ $times = foreach ($phase in 'headers','body','resources') {
         $proc = [Diagnostics.Process]::Start($start)
         if ((Read-Request $site $connections 15000) -ne "/$phase") { throw "Missing /$phase request" }
         if ($phase -eq 'body') { Respond $connections[0] '<tit' 50000 }
+        if ($phase -eq 'modules') {
+            Respond $connections[0] '<title>Waiting</title><script type="module" src="/root.js"></script>'
+            if ((Read-Request $site $connections 6000) -ne '/root.js') { throw 'Missing module entry' }
+            Respond $connections[1] "import './slow.js'; import './queued.js';" -type 'text/javascript'
+            if ((Read-Request $site $connections 6000) -ne '/slow.js') { throw 'Missing static import' }
+            Respond $connections[2] 'export ' 50000 'text/javascript'
+        }
+        if ($phase -eq 'json') {
+            Respond $connections[0] "<script>import('/slow.json',{with:{type:'json'}})</script>"
+            if ((Read-Request $site $connections 6000) -ne '/slow.json') { throw 'Missing JSON import' }
+            Respond $connections[1] '{"value":' 50000 'application/json'
+        }
         if ($phase -eq 'resources') {
             Respond $connections[0] '<title>Stalled images</title><img src="/1"><img src="/2"><img src="/3"><img src="/4">'
             $paths = [Collections.Generic.HashSet[string]]::new()
@@ -65,6 +77,7 @@ $times = foreach ($phase in 'headers','body','resources') {
         $proc.Refresh()
         $watch = [Diagnostics.Stopwatch]::StartNew()
         if (!$proc.CloseMainWindow() -or !$proc.WaitForExit(12000) -or $proc.ExitCode -ne 0) { throw "Failed to exit cleanly at $phase" }
+        if ($phase -eq 'modules' -and $site.Pending()) { throw 'The paired request started while its predecessor was stalled.' }
         Write-Host "Close during stalled ${phase}: $($watch.ElapsedMilliseconds) ms"
         $watch.ElapsedMilliseconds
     } finally {

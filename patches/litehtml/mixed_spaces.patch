@@ -1,0 +1,72 @@
+diff --git a/src/document_container.cpp b/src/document_container.cpp
+index c4cc76d..4146f56 100644
+--- a/src/document_container.cpp
++++ b/src/document_container.cpp
+@@ -4,39 +4,37 @@
+ void litehtml::document_container::split_text(const char* text, const std::function<void(const char*)>& on_word,
+                                               const std::function<void(const char*)>& on_space)
+ {
+-    std::u32string str;
+-    std::u32string str_in = static_cast<const char32_t*>(utf8_to_utf32(text));
+-    for(auto c : str_in)
++    // Emit slices of a single UTF-8 buffer. A whitespace run retains every
++    // source character. html_tag expands it if the cascade requires separate
++    // tab stops, line breaks or preserved spaces (also on a media change).
++    std::string input(text);
++    const auto space = [](char32_t c) {
++        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
++    };
++    int start = 0, pos = 0;
++    const auto emit = [&](int end, const std::function<void(const char*)>& callback) {
++        if(end == start) return;
++        const auto saved = input[end];
++        input[end] = 0;
++        callback(input.c_str() + start);
++        input[end] = saved;
++        start = end;
++    };
++    while(input[pos])
+     {
+-        if(c == 0x200b || (c <= ' ' && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f')))
++        const int before = pos;
++        const auto c = read_utf8_char(input, pos);
++        if(space(c))
+         {
+-            if(!str.empty())
+-            {
+-                on_word(utf32_to_utf8(str));
+-                str.clear();
+-            }
+-            str += c;
+-            on_space(utf32_to_utf8(str));
+-            str.clear();
+-        }
+-        // CJK character range
+-        else if(c >= 0x4E00 && c <= 0x9FCC)
+-        {
+-            if(!str.empty())
+-            {
+-                on_word(utf32_to_utf8(str));
+-                str.clear();
+-            }
+-            str += c;
+-            on_word(utf32_to_utf8(str));
+-            str.clear();
+-        } else
++            emit(before, on_word);
++            while(space(input[pos])) ++pos;
++            emit(pos, on_space);
++        } else if(c == 0x200b || (c >= 0x4E00 && c <= 0x9FCC))
+         {
+-            str += c;
++            // Zero-width spaces and CJK characters have their own break points.
++            emit(before, on_word);
++            emit(pos, c == 0x200b ? on_space : on_word);
+         }
+     }
+-    if(!str.empty())
+-    {
+-        on_word(utf32_to_utf8(str));
+-    }
++    emit(pos, on_word);
+ }

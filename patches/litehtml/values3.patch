@@ -1,0 +1,60 @@
+diff --git a/src/css_length.cpp b/src/css_length.cpp
+index b2ced7f..6b42a67 100644
+--- a/src/css_length.cpp
++++ b/src/css_length.cpp
+@@ -167,9 +167,13 @@ namespace litehtml
+             {"vi", css_units_vw},     {"vb", css_units_vh},
+         };
+ 
++        // CSS Values 3: 1Q = 1/4mm; reuse the millimeter unit with a scaled value.
++        constexpr double quarter_mm_scale = 0.25;
++
+         std::optional<css_units> length_unit(std::string_view name)
+         {
+             if(name == "px") return css_units_px;
++            if(name == "q") return css_units_mm;
+             const auto known = css_values(css_units_strings).value_index(name);
+             if(known && *known != css_units_none && *known != css_units_percentage)
+             {
+@@ -255,11 +259,13 @@ namespace litehtml
+                         }
+                     } else if(token.type == DIMENSION)
+                     {
+-                        const auto unit = length_unit(lowcase(token.unit()));
++                        const auto name = lowcase(token.unit());
++                        const auto unit = length_unit(name);
+                         if(!unit)
+                         {
+                             return nullptr;
+                         }
++                        node->value            *= name == "q" ? quarter_mm_scale : 1.0;
+                         node->unit             = *unit;
+                         node->length_power     = 1;
+                         node->needs_conversion = node->unit != css_units_px;
+@@ -454,7 +460,9 @@ namespace litehtml
+             if(node->op == math::literal && node->unit != css_units_none && node->unit != css_units_percentage)
+             {
+                 // Convert a unit scale, retaining IEEE values inside the calculation.
+-                node->value *= convert(1, node->unit);
++                // Use a whole inch for the mm scale to avoid rounding a single mm before multiplication.
++                const float basis = node->unit == css_units_mm ? 25.4f : 1.0f;
++                node->value = node->value / basis * convert(basis, node->unit);
+                 node->unit   = css_units_px;
+             }
+             for(auto& arg : node->args)
+@@ -614,12 +622,13 @@ namespace litehtml
+                 return false;
+             }
+ 
+-            const auto unit = length_unit(lowcase(token.unit()));
++            const auto name = lowcase(token.unit());
++            const auto unit = length_unit(name);
+             if(!unit)
+             {
+                 return false;
+             }
+-            set_value(token.n.number, *unit);
++            set_value(static_cast<float>(token.n.number * (name == "q" ? quarter_mm_scale : 1.0)), *unit);
+             return true;
+         }
+         if(token.type == PERCENTAGE)

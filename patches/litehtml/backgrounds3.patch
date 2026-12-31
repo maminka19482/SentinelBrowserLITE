@@ -1,0 +1,115 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 3eda457..2c08893 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -29,6 +29,7 @@ namespace litehtml
+     bool parse_outline_color(const css_token& tok, web_color& color, document_container* container);
+     bool parse_font_family(const css_token_vector& tokens, std::string& font_family);
+     bool parse_font_weight(const css_token& tok, css_length& weight);
++    static std::optional<int> parse_repeat_style(const css_token_vector& tokens, size_t& index);
+ 
+     // Browsers cap the used value of column-count; a larger count only creates degenerate columns.
+     constexpr double max_column_count = 10000;
+@@ -1349,6 +1350,32 @@ namespace litehtml
+             break;
+ 
+         case _background_repeat_:
++            {
++                auto layers = parse_comma_separated_list(value);
++                if(layers.empty())
++                {
++                    break;
++                }
++                int_vector repeats;
++                bool       valid = true;
++                for(const auto& layer : layers)
++                {
++                    size_t           index = 0;
++                    const auto repeat = parse_repeat_style(layer, index);
++                    if(!repeat || index != layer.size())
++                    {
++                        valid = false;
++                        break;
++                    }
++                    repeats.push_back(*repeat);
++                }
++                if(valid)
++                {
++                    add_parsed_property(_background_repeat_, property_value(repeats, important));
++                }
++            }
++            break;
++
+         case _background_attachment_:
+         case _background_origin_:
+         case _background_clip_:
+@@ -2582,6 +2609,49 @@ namespace litehtml
+         add_parsed_property(left, property_value(val[n / 2 + n / 4], important));
+     }
+ 
++    // <repeat-style> = repeat-x | repeat-y | [ repeat | space | round | no-repeat ]{1,2}
++    // The four background_repeat modes encode the repeat/no-repeat state of both axes.
++    // space and round are not representable, so they are rejected instead of being
++    // silently degraded to ordinary repeat.
++    static std::optional<int> parse_repeat_axis(const css_token& tok)
++    {
++        if(tok.ident() == "repeat") return 1;
++        if(tok.ident() == "no-repeat") return 0;
++        return std::nullopt;
++    }
++
++    static std::optional<int> parse_repeat_style(const css_token_vector& tokens, size_t& index)
++    {
++        if(index >= tokens.size())
++        {
++            return std::nullopt;
++        }
++        const auto& first = tokens[index];
++        if(first.ident() == "repeat-x" || first.ident() == "repeat-y")
++        {
++            index += 1;
++            return first.ident() == "repeat-x" ? background_repeat_repeat_x : background_repeat_repeat_y;
++        }
++        const auto x = parse_repeat_axis(first);
++        if(!x)
++        {
++            return std::nullopt;
++        }
++        int    y        = *x;
++        size_t consumed = 1;
++        if(index + 1 < tokens.size())
++        {
++            if(const auto second = parse_repeat_axis(tokens[index + 1]))
++            {
++                y        = *second;
++                consumed = 2;
++            }
++        }
++        index += consumed;
++        if(*x) return y ? background_repeat_repeat : background_repeat_repeat_x;
++        return y ? background_repeat_repeat_y : background_repeat_no_repeat;
++    }
++
+     void style::parse_background(const css_token_vector& tokens, const std::string& baseurl, bool important,
+                                  document_container* container)
+     {
+@@ -2666,10 +2736,16 @@ namespace litehtml
+             {
+                 position_found = true, i--;
+             }
+-            // Note: double keyword <repeat-style> values are not supported yet.
+-            else if(!repeat_found && parse_keyword(tokens[i], bg.m_repeat[0], background_repeat_strings))
++            else if(!repeat_found && is_one_of(tokens[i].ident(), "repeat-x", "repeat-y", "repeat", "no-repeat"))
+             {
+-                repeat_found = true;
++                size_t           index  = static_cast<size_t>(i);
++                const auto repeat = parse_repeat_style(tokens, index);
++                if(repeat)
++                {
++                    bg.m_repeat[0] = *repeat;
++                    i              = static_cast<int>(index) - 1;
++                    repeat_found   = true;
++                }
+             } else if(!attachment_found && parse_keyword(tokens[i], bg.m_attachment[0], background_attachment_strings))
+             {
+                 attachment_found = true;

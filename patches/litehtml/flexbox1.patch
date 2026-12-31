@@ -1,0 +1,78 @@
+diff --git a/src/flex_item.cpp b/src/flex_item.cpp
+index d67c8fd..831a655 100644
+--- a/src/flex_item.cpp
++++ b/src/flex_item.cpp
+@@ -282,7 +282,11 @@ void litehtml::flex_item_row_direction::direction_specific_init(const litehtml::
+         }
+     }
+ 
+-    if(flex_basis_predefined)
++    // The sizing function and flex_basis_max_content share a predef value.
++    if(el->css().get_flex_basis().fit_content_argument())
++    {
++        base_size = width_value(el->css().get_flex_basis()) + el->render_offset_width();
++    } else if(flex_basis_predefined)
+     {
+         if(predef == flex_basis_auto && width.is_auto_or_none())
+         {
+diff --git a/src/style.cpp b/src/style.cpp
+index 57b04e9..64674a9 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -378,20 +378,28 @@ namespace litehtml
+         }
+     }
+ 
++    static bool parse_sizing_value(const css_token& val, css_length& length, const css_values& keywords)
++    {
++        if(val.type != CV_FUNCTION || lowcase(val.name()) != "fit-content")
++        {
++            return length.from_token(val, f_length_percentage | f_positive, keywords);
++        }
++        css_length argument;
++        if(val.value.size() != 1 || !argument.from_token(val.value[0], f_length_percentage | f_positive))
++        {
++            return false;
++        }
++        length.set_fit_content(argument);
++        return true;
++    }
++
+     void style::add_sizing_property(string_id name, const css_token& val, const css_values& keywords, bool important)
+     {
+-        if(val.type == CV_FUNCTION && lowcase(val.name()) == "fit-content")
++        css_length length;
++        if(parse_sizing_value(val, length, keywords))
+         {
+-            css_length argument;
+-            if(val.value.size() == 1 && argument.from_token(val.value[0], f_length_percentage | f_positive))
+-            {
+-                css_length length;
+-                length.set_fit_content(argument);
+-                add_parsed_property(name, property_value(length, important));
+-            }
+-            return;
++            add_parsed_property(name, property_value(length, important));
+         }
+-        add_length_property(name, val, keywords, f_length_percentage | f_positive, important);
+     }
+ 
+     // `value` is a list of component values with all whitespace tokens removed, including those inside component values
+@@ -1248,7 +1256,7 @@ namespace litehtml
+             break;
+ 
+         case _flex_basis_:
+-            add_length_property(name, val, flex_basis_strings, f_length_percentage | f_positive, important);
++            add_sizing_property(name, val, flex_basis_strings, important);
+             break;
+ 
+         case _flex_flow_:
+@@ -3145,7 +3153,7 @@ namespace litehtml
+                 {
+                     return false;
+                 }
+-                return m_basis.from_token(tok, f_length_percentage | f_positive, flex_basis_strings);
++                return parse_sizing_value(tok, m_basis, flex_basis_strings);
+             }
+         };
+         flex flex;

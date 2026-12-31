@@ -1,5 +1,7 @@
 #include "browser.h"
 #include "file_actions.h"
+#include "load_profile.h"
+#include "paint_damage.h"
 #include <windowsx.h>
 #include <commdlg.h>
 #include <fstream>
@@ -62,6 +64,7 @@ int Browser::run(int show, const std::vector<Text>& args) {
     if (!CreateWindowExW(0, window_class, L"Sentinel Browser Lite", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         (desk.left+desk.right-w)/2, (desk.top+desk.bottom-h)/2, w, h, nullptr, nullptr, wc.hInstance, this)) return 1;
     dpi_ = GetDpiForWindow(window_);
+    wheel_.system_settings();
     apply_theme();
     create_controls();
     configure_fonts();
@@ -77,7 +80,14 @@ int Browser::run(int show, const std::vector<Text>& args) {
     if (current()->blank()) focus_address();
     else focus_page();
     MSG msg{};
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    for (;;) {
+        // An empty queue can resume a startup immediately. Keep input and
+        // painting ahead of the next turn, without a timer delay per turn.
+        if (startup_ready_ && !PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE)) {
+            sleep_idle();
+            continue;
+        }
+        if (GetMessageW(&msg, nullptr, 0, 0) <= 0) break;
         if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) && keyboard(msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -125,7 +135,7 @@ void Browser::select(int i) {
         visibility(*previous, false);
         InvalidateRect(previous->button, nullptr, FALSE);
     }
-    wheel_ = 0;
+    wheel_.reset();
     auto& t = *current();
     set_address(t.dirty ? t.draft : t.url);
     refresh(t, true);
@@ -178,6 +188,7 @@ void Browser::focus_page() {
     auto* t = current();
     if (!t) return;
     if (t->blank()) focus_address();
+    else if (t->live() && t->web->video && t->web->video->active()) t->web->video->focus();
     else SetFocus(page_);
 }
 
@@ -204,7 +215,7 @@ void Browser::focus_step(bool reverse) {
     } else SetFocus(target);
 }
 
-void Browser::submit() {
+void Browser::submit(bool new_tab) {
     auto text = contents(address_);
     auto url = destination(text);
     if (url.empty()) {
@@ -213,7 +224,7 @@ void Browser::submit() {
         focus_address();
         return;
     }
-    if (down(VK_MENU) && !add()) return;
+    if (new_tab && !add()) return;
     navigate(*current(), std::move(url));
 }
 
@@ -307,6 +318,32 @@ void Browser::follow(Tab& t) {
             return;
         }
         if (prevented || action.input) return;
+        if (action.video) {
+            if (t.loading || minimized_ || !t.visible) return;
+            auto& page=*t.web;
+            if (action.node && page.script) {
+                if (page.render_at && !render(t)) return;
+                if (!page.view->refresh_video(action)) return;
+            }
+            const auto url=resolve_link(page.data.base,wide(action.href));
+            if (url.empty() || !web_address(url) || !t.load->remaining) {
+                t.notice=L"Video unavailable. Check the link or reload the page.";
+                refresh(t,true);
+                return;
+            }
+            page.video.reset();
+            std::erase_if(page.pending,[](const Job& job) { return job.kind==Kind::Video; });
+            auto video=std::make_unique<Video>(page_,action.muted,action.loop);
+            if (!video->active()) {
+                t.notice=L"The video player could not open. Try again after closing other tabs.";
+                refresh(t,true);
+                return;
+            }
+            page.pending.push_front({t.load,Kind::Video,url,t.url,0,{},false,video->token()});
+            page.video=std::move(video);
+            send_jobs(t);
+            return;
+        }
         if (!action.method.empty() && t.web->script) {
             auto submit = t.web->script->event(action.node,"submit",{},action.submitter);
             if (apply(t,std::move(submit),true) || t.load!=token || current()!=&t) return;
@@ -320,11 +357,7 @@ void Browser::follow(Tab& t) {
         std::optional<std::string> post;
         if (!action.method.empty()) {
             if (action.method=="post") post=std::move(action.body);
-            else {
-                auto hash = url.find(L'#');
-                auto fragment = hash == Text::npos ? Text{} : url.substr(hash);
-                url = url.substr(0,url.find_first_of(L"?#")) + L"?" + wide(action.body) + fragment;
-            }
+            else url=form_query(url,action.body);
         }
         if (down(VK_CONTROL) || !_stricmp(action.target.c_str(),"_blank")) popup(t,std::move(url),std::move(post));
         else navigate(t,std::move(url),Navigation::Open,std::move(post));
@@ -338,7 +371,9 @@ void Browser::follow(Tab& t) {
     if (url.empty()) {
         t.notice = L"Reader opens web links only. Use Open HTML to choose another file.";
         refresh(t,true);
-    } else if (down(VK_CONTROL) || !t.web) {
+    } else if (t.web && down(VK_CONTROL)) {
+        popup(t,std::move(url));
+    } else if (!t.web) {
         if (auto* tab = add()) navigate(*tab, std::move(url));
     } else navigate(t, std::move(url));
 }
@@ -392,6 +427,11 @@ void Browser::command(int action) {
         }
         break;
     case Cancel:
+        if (t->live() && t->web->video && t->web->video->active()) {
+            t->web->video.reset();
+            focus_page();
+            break;
+        }
         if (fullscreen_) { set_fullscreen(false); break; }
         if (GetFocus() == address_ && (t->dirty || !t->blank())) {
             t->dirty = false; t->draft.clear(); t->notice.clear();
@@ -434,6 +474,23 @@ void Browser::command(int action) {
             else { t->notice=L"The site preference could not be saved."; refresh(*t,true); }
         }
         break;
+    case ClearSiteData: {
+        if (!loader_ || !t->web || t->loading) break;
+        const auto site = web_address(t->url);
+        if (!site) break;
+        const auto prompt = L"Clear cookies and stored data for " + site->origin +
+            L" in all tabs?\n\nYou may be signed out. Open pages can save new data.";
+        if (MessageBoxW(window_,prompt.c_str(),L"Clear site data",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2) != IDOK || !loader_) break;
+        const bool cleared = loader_->clear_site_data(site->origin);
+        // The dialog admits navigation and tab events. Report only on the confirmed origin.
+        auto* active = current();
+        if (active && same_web_origin(site->origin,active->url)) {
+            active->notice = cleared ? L"Site data cleared. Reload to see the changes."
+                                     : L"Could not clear site data. Close other windows using this profile and try again.";
+            refresh(*active,true);
+        }
+        break;
+    }
     case ConvertImage: convert_dialog(window_); break;
     case SavePage: if (t->display()) save_page(window_,std::string(t->content())); break;
     case PrintPage: {
@@ -491,12 +548,21 @@ bool Browser::keyboard(const MSG& msg) {
     if (!t) return false;
     const UINT key = static_cast<UINT>(msg.wParam);
     const auto target = msg.hwnd;
+    if (t->live() && t->web->video && t->web->video->active() &&
+        (target==page_ || t->web->video->owns(target))) {
+        if (auto action=shortcut(key)) { command(action); return true; }
+        return t->web->video->keyboard(msg);
+    }
     if (target != window_ && target != page_ && target != address_ && GetParent(target) != window_) return false;
     if (target != window_ && target != page_ && target != address_ && GetDlgCtrlID(target)<NewTab) return false;
     if (auto action = shortcut(key)) { command(action); return true; }
     if (key == VK_ESCAPE) { command(Cancel); return true; }
     if (target == address_) {
-        if (key == VK_RETURN) { submit(); return true; }
+        if (key == VK_RETURN) {
+            // Only the Alt+Enter gesture opens a tab. Go can arrive while Alt is held elsewhere.
+            submit(msg.message == WM_SYSKEYDOWN && (HIWORD(msg.lParam) & KF_ALTDOWN));
+            return true;
+        }
         if (down(VK_CONTROL) && key == 'A') { SendMessageW(address_,EM_SETSEL,0,-1); return true; }
     }
     if (target == page_ && t->display()) {
@@ -511,7 +577,11 @@ bool Browser::keyboard(const MSG& msg) {
         if (editing && key != VK_TAB) return false;
         const int page = std::max<int>(1,bounds_.bottom-bounds_.top-px(36));
         switch (key) {
-        case VK_TAB: if (!r.focus_next(down(VK_SHIFT))) focus_step(down(VK_SHIFT)); update_scrollbar(); break;
+        case VK_TAB:
+            if (!r.focus_next(down(VK_SHIFT))) focus_step(down(VK_SHIFT));
+            update_scrollbar();
+            follow(*t);
+            break;
         case VK_RETURN: r.activate(); follow(*t); break;
         case VK_DOWN: scroll(r.scroll()+px(42)); return true;
         case VK_UP: scroll(r.scroll()-px(42)); return true;
@@ -550,6 +620,7 @@ LRESULT Browser::dispatch(UINT msg, WPARAM w, LPARAM l) {
         mm->ptMinTrackSize = {px(455),px(300)};
         return 0;
     }
+    case WM_MOVE: case WM_DISPLAYCHANGE: queue_resize(); break;
     case WM_SIZE:
         minimized_ = w == SIZE_MINIMIZED;
         if (current()) {
@@ -557,7 +628,11 @@ LRESULT Browser::dispatch(UINT msg, WPARAM w, LPARAM l) {
             else layout();
         }
         return 0;
+    case WM_SETTINGCHANGE:
+        if (w == SPI_SETWHEELSCROLLLINES || w == SPI_SETWHEELSCROLLCHARS || !w) wheel_.system_settings();
+        break;
     case WM_DPICHANGED: {
+        wheel_.reset();
         dpi_ = HIWORD(w);
         if (address_) configure_fonts();
         auto& r = *reinterpret_cast<RECT*>(l);
@@ -605,13 +680,14 @@ LRESULT Browser::dispatch(UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_XBUTTONUP: command(GET_XBUTTON_WPARAM(w) == XBUTTON1 ? Back : Forward); return TRUE;
+    case WM_MOUSEHWHEEL:
     case WM_MOUSEWHEEL: if (current() && current()->display()) return SendMessageW(page_,msg,w,l); break;
     case WM_TIMER: if (w == SleepTimer) sleep_idle(); return 0;
     case CloseById: close(index(static_cast<unsigned>(w))); return 0;
     case ViewportChanged: {
         resize_posted_=false;
         auto* t=current();
-        if (!minimized_ && !closing_ && t && t->live() && t->web->script) {
+        if (!minimized_ && !closing_ && t && t->live() && !t->loading && t->web->script) {
             const auto viewport=script_viewport();
             if (viewport!=t->web->viewport) {
                 t->web->viewport=viewport;
@@ -642,7 +718,7 @@ LRESULT CALLBACK Browser::child_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
 
 void Browser::update_scrollbar() {
     auto* t = current();
-    if (!t || !t->display()) { ShowScrollBar(page_,SB_VERT,FALSE); return; }
+    if (!t || !t->display() || !t->display()->allows_user_scroll()) { ShowScrollBar(page_,SB_VERT,FALSE); return; }
     RECT r{}; GetClientRect(page_,&r);
     auto& reader = *t->display();
     SCROLLINFO si{sizeof(si), SIF_PAGE|SIF_RANGE|SIF_POS, 0, std::max(0,reader.height()-1),
@@ -652,16 +728,26 @@ void Browser::update_scrollbar() {
 
 void Browser::scroll(int y) {
     auto* t = current();
-    if (!t || !t->display()) return;
+    if (!t || !t->display() || !t->display()->allows_user_scroll()) return;
     auto& view = *t->display();
-    int old = view.scroll();
-    view.scroll_to(y);
-    int dy = old-view.scroll();
-    if (!dy) return;
+    const auto destination = view.scroll_destination(0, 0, y, true);
+    const auto update = view.scroll_viewport(static_cast<int>(std::round(destination.y)));
+    if (!update.dy) return;
+    if (t->live()) t->web->scrolling_until=GetTickCount64()+100;
     update_scrollbar();
-    if (std::abs(dy)<bounds_.bottom-bounds_.top)
-        ScrollWindowEx(page_,0,dy,nullptr,nullptr,nullptr,nullptr,SW_INVALIDATE);
-    else InvalidateRect(page_,nullptr,FALSE);
+    if (update.repaint_all || ScrollWindowEx(page_,0,update.dy,nullptr,nullptr,nullptr,nullptr,SW_INVALIDATE)==ERROR) {
+        InvalidateRect(page_,nullptr,FALSE);
+    } else {
+        for (const auto& box : update.overlays) InvalidateRect(page_,&box,FALSE);
+    }
+    load_profile::mark(update.repaint_all ? "scroll_full" : "scroll_copy");
+    if (t->live() && t->web->script) {
+        // A scroll listener can navigate. Run it after this message has returned.
+        t->web->script->viewport_scrolled();
+        const auto soon=GetTickCount64()+10;
+        if (!t->web->tick_at || t->web->tick_at>soon) t->web->tick_at=soon;
+        arm_sleep();
+    }
 }
 
 LRESULT Browser::page_event(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
@@ -670,14 +756,25 @@ LRESULT Browser::page_event(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     switch (msg) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
+        const load_profile::Span duration("window_paint");
+        PaintDamage damage;
+        // BeginPaint consumes the update region. Save its bands first, then
+        // let the paint DC clip the final blits to the exact invalid pixels.
+        if (r) {
+            if (HRGN region = CreateRectRgn(0,0,0,0)) {
+                if (GetUpdateRgn(hwnd,region,FALSE)==COMPLEXREGION) damage.read(region);
+                DeleteObject(region);
+            }
+        }
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd,&ps);
-        paint_page(dc,ps.rcPaint);
+        for (const RECT& box : damage.regions(ps.rcPaint)) paint_page(dc,box);
         EndPaint(hwnd,&ps);
-        if (t) queue_images(*t);
+        if (t) queue_layout_resources(*t);
         return 0;
     }
     case WM_SIZE:
+        if (t && t->live() && t->web->video) t->web->video->resize();
         if (r && !laying_out_) { r->resize(LOWORD(l),HIWORD(l)); update_scrollbar(); InvalidateRect(hwnd,nullptr,FALSE); queue_resize(); }
         return 0;
     case WM_CHAR:
@@ -686,13 +783,34 @@ LRESULT Browser::page_event(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             InvalidateRect(page_,nullptr,FALSE);
         }
         return 0;
+    case WM_MOUSEHWHEEL:
     case WM_MOUSEWHEEL:
         if (r) {
-            wheel_ += GET_WHEEL_DELTA_WPARAM(w);
-            const int ticks = wheel_/WHEEL_DELTA;
-            wheel_ %= WHEEL_DELTA;
-            if (ticks && (GET_KEYSTATE_WPARAM(w)&MK_CONTROL)) zoom(*t,10*ticks);
-            else if (ticks) scroll(r->scroll()-ticks*px(90));
+            const load_profile::Span duration("wheel");
+            const auto delta = GET_WHEEL_DELTA_WPARAM(w);
+            if (GET_KEYSTATE_WPARAM(w)&MK_CONTROL) {
+                if (const int ticks = wheel_.zoom(delta)) zoom(*t,10*ticks);
+            } else {
+                const bool horizontal = msg == WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(w) & MK_SHIFT);
+                RECT area{};
+                GetClientRect(hwnd,&area);
+                const int amount = wheel_.pixels(msg == WM_MOUSEHWHEEL ? delta : -delta, horizontal,
+                                                 horizontal ? area.right : area.bottom, dpi_);
+                if (!amount) return 0;
+                POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+                ScreenToClient(hwnd, &point);
+                unsigned node = 0;
+                RECT damage{};
+                if (r->wheel(point.x, point.y, amount, horizontal, node, &damage)) {
+                    if (!IsRectEmpty(&damage)) {
+                        if (t->live()) t->web->scrolling_until=GetTickCount64()+100;
+                        InvalidateRect(page_,&damage,FALSE);
+                        load_profile::mark("scroll_panel", (damage.right-damage.left)*(damage.bottom-damage.top));
+                    }
+                    if (node && t->live() && t->web->script)
+                        apply(*t,t->web->script->event(node,"scroll"),false);
+                } else if (!horizontal) scroll(r->scroll()+amount);
+            }
             return 0;
         }
         return 0;
@@ -720,7 +838,10 @@ LRESULT Browser::page_event(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
             }
             const bool repaint = r->mouse(msg,GET_X_LPARAM(l),GET_Y_LPARAM(l));
             if (msg == WM_LBUTTONUP) { if (GetCapture()==page_) ReleaseCapture(); follow(*t); }
-            if (repaint || msg!=WM_MOUSEMOVE || (w&MK_LBUTTON)) InvalidateRect(page_,nullptr,FALSE);
+            if (repaint || msg!=WM_MOUSEMOVE || (w&MK_LBUTTON)) {
+                load_profile::mark("pointer_invalidate");
+                InvalidateRect(page_,nullptr,FALSE);
+            }
         }
         return 0;
     }

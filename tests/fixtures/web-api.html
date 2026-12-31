@@ -1,0 +1,47 @@
+<!doctype html>
+<title>Checking HTTP</title><base href="/api/">
+<form id="form"><input name="item" value="one"><input name="item" value="two"></form>
+<script>
+const foreign = 'http://127.0.0.1:' + new URLSearchParams(location.search).get('port');
+function check(condition,label) { if (!condition) throw new Error(label); }
+function load(url, method = 'GET') {
+  return new Promise((resolve,reject) => {
+    const x = new XMLHttpRequest();
+    x.open(method,url);
+    x.responseType = 'json';
+    x.setRequestHeader('Accept','application/json');
+    x.setRequestHeader('X-Requested-With','XMLHttpRequest');
+    x.onload = () => resolve(x);
+    x.onerror = () => reject(new TypeError('XHR failure'));
+    x.send();
+  });
+}
+onload = async () => {
+  try {
+    const query = new URLSearchParams(new FormData(document.getElementById('form')));
+    const request = new Request('data?'+query,{headers:{Accept:'application/json', Cookie:'ignore=me'}});
+    const response = await fetch(request.clone());
+    check(response.status === 200 && response.statusText === 'OK' && response.headers.get('X-Label') === 'data' &&
+      !response.headers.has('Set-Cookie') && (await response.json()).ok,'fetch data');
+    const anon = await fetch('anon',{credentials:'omit'});
+    check(await anon.text() === 'empty' && !document.cookie.includes('ignored'),'credentials');
+    const x = await load('redirect');
+    check(x.status === 404 && x.statusText === 'Not Found' && x.responseURL.endsWith('/api/missing') &&
+      x.response.ok && x.getResponseHeader('X-Label') === 'xhr' && !/set-cookie/i.test(x.getAllResponseHeaders()),'XHR data');
+    const head = await load('head','HEAD');
+    check(head.status === 200 && head.response === null && head.getResponseHeader('Content-Length') === '4','HEAD');
+    const manual = await fetch('manual',{redirect:'manual'});
+    check(manual.type === 'opaqueredirect' && manual.status === 0 && !manual.headers.has('location') &&
+      manual.clone().body === null,'manual redirect');
+    const blocked = await Promise.allSettled([fetch('deny',{redirect:'error'}),load(foreign+'/outside'),
+      fetch(foreign+'/other'),fetch('/module-out'+location.search),fetch('write',{method:'POST',body:'ignored'})]);
+    check(blocked.every(r => r.status === 'rejected' && r.reason instanceof TypeError),'request policy');
+    const x2 = new XMLHttpRequest();
+    x2.open('GET','held');
+    x2.timeout = 1000;
+    x2.ontimeout = () => document.title = 'HTTP passed';
+    x2.onload = x2.onerror = () => document.title = 'FAILED: timeout';
+    x2.send();
+  } catch (e) { document.title = 'FAILED: ' + e.message; }
+};
+</script>

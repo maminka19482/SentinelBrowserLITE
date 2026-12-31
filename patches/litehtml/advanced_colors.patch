@@ -1,0 +1,455 @@
+diff --git a/src/web_color.cpp b/src/web_color.cpp
+index 726e4ba..0a7b572 100644
+--- a/src/web_color.cpp
++++ b/src/web_color.cpp
+@@ -86,6 +86,8 @@ namespace litehtml
+         {"GreenYellow",          "#ADFF2F"         },
+         {"HoneyDew",             "#F0FFF0"         },
+         {"HotPink",              "#FF69B4"         },
++        {"IndianRed",            "#CD5C5C"         },
++        {"Indigo",               "#4B0082"         },
+         {"Ivory",                "#FFFFF0"         },
+         {"Khaki",                "#F0E68C"         },
+         {"Lavender",             "#E6E6FA"         },
+@@ -959,7 +961,8 @@ namespace litehtml
+ 
+     enum class mix_space
+     {
+-        srgb, srgb_linear, display_p3, a98, prophoto, rec2020, xyz_d65, xyz_d50, lab, lch, oklab, oklch, hsl, hwb
++        srgb, srgb_linear, display_p3, a98, prophoto, rec2020, xyz_d65, xyz_d50, lab, lch, oklab, oklch, hsl, hwb,
++        rec2100_linear, rec2100_pq, rec2100_hlg, ictcp, jzazbz, jzczhz
+     };
+ 
+     bool parse_mix_space(const std::string& name, mix_space& space)
+@@ -979,6 +982,12 @@ namespace litehtml
+         else if(s == "oklch")       space = mix_space::oklch;
+         else if(s == "hsl")         space = mix_space::hsl;
+         else if(s == "hwb")         space = mix_space::hwb;
++        else if(s == "rec2100-linear") space = mix_space::rec2100_linear;
++        else if(s == "rec2100-pq")     space = mix_space::rec2100_pq;
++        else if(s == "rec2100-hlg")    space = mix_space::rec2100_hlg;
++        else if(s == "ictcp")          space = mix_space::ictcp;
++        else if(s == "jzazbz")         space = mix_space::jzazbz;
++        else if(s == "jzczhz")         space = mix_space::jzczhz;
+         else return false;
+         return true;
+     }
+@@ -1070,6 +1079,111 @@ namespace litehtml
+         return {lch[0], lch[1] * std::cos(h), lch[1] * std::sin(h)};
+     }
+ 
++    // CSS Color HDR 1 uses D65, with 203 cd/m² at SDR reference white.
++    // Keep linear values relative to that white until conversion to the GDI surface.
++    // https://drafts.csswg.org/css-color-hdr-1/#color-conversion-code
++    namespace hdr
++    {
++        constexpr double white = 203.0 / 10000.0;
++        constexpr double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
++        constexpr double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
++        constexpr float a = 0.17883277f, b = 0.28466892f, c = 0.55991073f, scale = 3.7743f;
++        constexpr float black = 1.62954995e-11f;
++        constexpr color_matrix xyz_to_ictcp_lms = {{
++            { 0.359283259f, 0.697605115f, -0.035891593f},
++            {-0.192080846f, 1.100476797f,  0.075374866f},
++            { 0.007079784f, 0.074839666f,  0.843326545f}
++        }};
++        constexpr color_matrix lms_to_ictcp = {{
++            {0.5f, 0.5f, 0.f},
++            {6610.f / 4096, -13613.f / 4096, 7003.f / 4096},
++            {17933.f / 4096, -17390.f / 4096, -543.f / 4096}
++        }};
++        constexpr color_matrix xyz_to_jz_lms = {{
++            { 0.41478972f, 0.579999f, 0.0146480f},
++            {-0.2015100f, 1.120649f, 0.0531008f},
++            {-0.0166008f, 0.264800f, 0.6684799f}
++        }};
++        constexpr color_matrix lms_to_izazbz = {{
++            {0.5f, 0.5f, 0.f},
++            {3.524f, -4.066708f, 0.542708f},
++            {0.199076f, 1.096799f, -1.295875f}
++        }};
++        constexpr auto ictcp_to_lms = inverse_rgb_matrix(lms_to_ictcp);
++        constexpr auto ictcp_lms_to_xyz = inverse_rgb_matrix(xyz_to_ictcp_lms);
++        constexpr auto izazbz_to_lms = inverse_rgb_matrix(lms_to_izazbz);
++        constexpr auto jz_lms_to_xyz = inverse_rgb_matrix(xyz_to_jz_lms);
++
++        float pq_encode(float linear, bool jz = false)
++        {
++            const double v = std::pow(std::max(0.0, white * linear), m1);
++            return static_cast<float>(std::pow((c1 + c2 * v) / (1 + c3 * v), jz ? 1.7 * m2 : m2));
++        }
++
++        float pq_decode(float encoded, bool jz = false)
++        {
++            const double v = std::pow(clamp(encoded, 0.f, 1.f), 1 / (jz ? 1.7 * m2 : m2));
++            return static_cast<float>(std::pow(std::max(0.0, v - c1) / (c2 - c3 * v), 1 / m1) / white);
++        }
++
++        mix_vec transform(const color_matrix& matrix, const mix_vec& v)
++        {
++            return mul_matrix(matrix, v[0], v[1], v[2]);
++        }
++
++        mix_vec from_xyz(mix_vec xyz, mix_space space)
++        {
++            if(is_one_of(space, mix_space::rec2100_linear, mix_space::rec2100_pq, mix_space::rec2100_hlg))
++            {
++                auto rgb = transform(xyz65_to_rec2020, xyz);
++                for(auto& v : rgb)
++                {
++                    if(space == mix_space::rec2100_pq) v = pq_encode(v);
++                    if(space == mix_space::rec2100_hlg)
++                    {
++                        v /= scale;
++                        v = v <= 1.f / 12 ? std::sqrt(std::max(0.f, 3 * v)) : a * std::log(12 * v - b) + c;
++                    }
++                }
++                return rgb;
++            }
++            const bool jz = space != mix_space::ictcp;
++            if(jz) xyz = {1.15f * xyz[0] - .15f * xyz[2], .66f * xyz[1] + .34f * xyz[0], xyz[2]};
++            auto lms = transform(jz ? xyz_to_jz_lms : xyz_to_ictcp_lms, xyz);
++            for(auto& v : lms) v = pq_encode(v, jz);
++            if(!jz) return transform(lms_to_ictcp, lms);
++            auto lab = transform(lms_to_izazbz, lms);
++            lab[0] = .44f * lab[0] / (1 - .56f * lab[0]) - black;
++            return space == mix_space::jzczhz ? lab_to_lch(lab) : lab;
++        }
++
++        mix_vec to_xyz(mix_vec value, mix_space space)
++        {
++            if(is_one_of(space, mix_space::rec2100_linear, mix_space::rec2100_pq, mix_space::rec2100_hlg))
++            {
++                for(auto& v : value)
++                {
++                    if(space == mix_space::rec2100_pq) v = pq_decode(v);
++                    if(space == mix_space::rec2100_hlg)
++                        v = scale * (v <= .5f ? v * v / 3 : (std::exp((v - c) / a) + b) / 12);
++                }
++                return transform(rec2020_to_xyz65_mix, value);
++            }
++            const bool jz = space != mix_space::ictcp;
++            if(space == mix_space::jzczhz) value = lch_to_lab(value);
++            if(jz) value[0] = (value[0] + black) / (.44f + .56f * (value[0] + black));
++            auto lms = transform(jz ? izazbz_to_lms : ictcp_to_lms, value);
++            for(auto& v : lms) v = pq_decode(v, jz);
++            auto xyz = transform(jz ? jz_lms_to_xyz : ictcp_lms_to_xyz, lms);
++            if(jz)
++            {
++                xyz[0] = (xyz[0] + .15f * xyz[2]) / 1.15f;
++                xyz[1] = (xyz[1] - .34f * xyz[0]) / .66f;
++            }
++            return xyz;
++        }
++    }
++
+     mix_color to_mix_space(const web_color& src, mix_space space)
+     {
+         mix_color out;
+@@ -1092,6 +1206,11 @@ namespace litehtml
+             return out;
+         }
+         const auto xyz65 = mul_matrix(srgb_to_xyz65_mix, lin[0], lin[1], lin[2]);
++        if(space >= mix_space::rec2100_linear)
++        {
++            out.c = hdr::from_xyz(xyz65, space);
++            return out;
++        }
+         const auto xyz50 = mul_matrix(xyz65_to_xyz50, xyz65[0], xyz65[1], xyz65[2]);
+         auto rgb_space = [&](const color_matrix& inv, float (*encode)(float), bool d50) {
+             const auto& xyz = d50 ? xyz50 : xyz65;
+@@ -1187,11 +1306,179 @@ namespace litehtml
+             out = from_encoded_srgb(rgb[0], rgb[1], rgb[2], alpha);
+             return true;
+         }
++        case mix_space::rec2100_linear: case mix_space::rec2100_pq: case mix_space::rec2100_hlg:
++        case mix_space::ictcp: case mix_space::jzazbz: case mix_space::jzczhz:
++            return set_linear_rgb(out, hdr::transform(xyz65_to_lin_srgb, hdr::to_xyz(v.c, space)), alpha);
+         }
+         return false;
+     }
+ 
+-    float mix_hue(float h1, float h2, float p2)
++    // Color channels are numbers in the chosen function's processing space.
++    // RGB uses byte values and HWB uses 0..100, whereas color(srgb ...) uses 0..1.
++    struct channel_format
++    {
++        std::array<const char*, 3> names = {"r", "g", "b"};
++        mix_vec percentages = {1, 1, 1};
++        mix_vec scales = {1, 1, 1};
++        int hue = -1;
++    };
++
++    channel_format channels_for(mix_space space, bool rgb)
++    {
++        if(rgb) return {{"r", "g", "b"}, {255, 255, 255}, {255, 255, 255}};
++        switch(space)
++        {
++        case mix_space::xyz_d65: case mix_space::xyz_d50: return {{"x", "y", "z"}};
++        case mix_space::hsl:    return {{"h", "s", "l"}, {0, 100, 100}, {1, 1, 1}, 0};
++        case mix_space::hwb:    return {{"h", "w", "b"}, {0, 100, 100}, {1, 100, 100}, 0};
++        case mix_space::lab:    return {{"l", "a", "b"}, {100, 125, 125}};
++        case mix_space::lch:    return {{"l", "c", "h"}, {100, 150, 0}, {1, 1, 1}, 2};
++        case mix_space::oklab:  return {{"l", "a", "b"}, {1, .4f, .4f}};
++        case mix_space::oklch:  return {{"l", "c", "h"}, {1, .4f, 0}, {1, 1, 1}, 2};
++        case mix_space::ictcp:  return {{"i", "ct", "cp"}, {1, .5f, .5f}};
++        case mix_space::jzazbz: return {{"j", "a", "b"}, {1, .21f, .21f}};
++        case mix_space::jzczhz: return {{"j", "c", "h"}, {1, .26f, 0}, {1, 1, 1}, 2};
++        default: return {};
++        }
++    }
++
++    struct relative_channels
++    {
++        channel_format format;
++        mix_color      origin;
++
++        bool numeric(const css_token& token, float& value) const
++        {
++            const auto name = token.ident();
++            if(name == "alpha") { value = origin.alpha; return true; }
++            for(int i = 0; i < 3; ++i)
++            {
++                if(name != format.names[i]) continue;
++                value = origin.c[i] * format.scales[i];
++                return true;
++            }
++            return false;
++        }
++
++        // Only the argument of a channel calculation is copied. Keep the parsed
++        // selector/declaration tokens immutable, including operator whitespace.
++        bool substitute(css_token& token, int depth = 0) const
++        {
++            if(depth > 128) return false;
++            if(token.type == IDENT)
++            {
++                float v;
++                if(numeric(token, v))
++                {
++                    token.type = NUMBER;
++                    token.n = {v, css_number_number};
++                }
++            }
++            for(auto& child : token.value)
++                if(!substitute(child, depth + 1)) return false;
++            return true;
++        }
++    };
++
++    bool parse_channel(const css_token& token, float& value, float pct = 1, const relative_channels* relative = nullptr)
++    {
++        if(token.type == IDENT)
++        {
++            if(token.ident() == "none") { value = 0; return true; }
++            return relative && relative->numeric(token, value);
++        }
++        if(token.type == DIMENSION && pct == 0) return parse_angle(token, value) && std::isfinite(value);
++        css_length number;
++        const int options = pct ? f_number | f_percentage : f_number;
++        if(relative && token.type == CV_FUNCTION)
++        {
++            auto expression = token;
++            if(!relative->substitute(expression) || !number.from_token(expression, options)) return false;
++        } else if(!number.from_token(token, options)) return false;
++        value = number.units() == css_units_percentage ? number.val() / 100 * pct : number.val();
++        return std::isfinite(value);
++    }
++
++    bool parse_color_channels(const css_token& tok, web_color& color, document_container* container, int depth)
++    {
++        const auto& tokens = tok.value;
++        const auto name = lowcase(tok.name());
++        const bool relative = at(tokens, 0).ident() == "from";
++        const bool rgb = name == "rgb" || name == "rgba";
++        size_t first = relative ? 2 : 0;
++        mix_space space = mix_space::srgb;
++        if(name == "color")
++        {
++            if(tokens.size() <= first || !parse_mix_space(tokens[first++].ident(), space)) return false;
++            if(space >= mix_space::lab && space <= mix_space::hwb) return false;
++        } else if(rgb) space = mix_space::srgb;
++        else if(name == "hsla") space = mix_space::hsl;
++        else if(!parse_mix_space(name, space) || space < mix_space::lab ||
++                (space >= mix_space::rec2100_linear && space <= mix_space::rec2100_hlg)) return false;
++        if(tokens.size() != first + 3 && tokens.size() != first + 5) return false;
++        relative_channels channels{channels_for(space, rgb), {}};
++        if(relative)
++        {
++            web_color source;
++            if(!parse_color_depth(tokens[1], source, container, depth + 1) || source.is_current_color) return false;
++            channels.origin = to_mix_space(source, space);
++        }
++        const auto* origin = relative ? &channels : nullptr;
++        mix_color result;
++        for(int i = 0; i < 3; ++i)
++        {
++            if(!parse_channel(tokens[first + i], result.c[i], channels.format.percentages[i], origin)) return false;
++            result.c[i] /= channels.format.scales[i];
++        }
++        result.alpha = channels.origin.alpha;
++        if(tokens.size() == first + 5 && (tokens[first + 3].ch != '/' ||
++            !parse_channel(tokens[first + 4], result.alpha, 1, origin))) return false;
++        if(!relative && channels.format.hue == 2) result.c[1] = std::max(result.c[1], 0.f);
++        return from_mix_space(result, space, color);
++    }
++
++    bool parse_device_cmyk(const css_token_vector& tokens, web_color& color)
++    {
++        const bool legacy = tokens.size() == 7;
++        if(!legacy && tokens.size() != 4 && tokens.size() != 6) return false;
++        float components[4], alpha = 1;
++        for(int i = 0; i < 4; ++i)
++        {
++            const auto& channel = tokens[legacy ? i * 2 : i];
++            if(legacy && (channel.type != NUMBER || (i && tokens[i * 2 - 1].type != COMMA))) return false;
++            if(!parse_channel(channel, components[i])) return false;
++            components[i] = clamp(components[i], 0.f, 1.f);
++        }
++        if(tokens.size() == 6 && (tokens[4].ch != '/' || !parse_channel(tokens[5], alpha))) return false;
++        // CSS Color 5's sRGB fallback when no CMYK output profile is available.
++        const float k = 1 - components[3];
++        color = from_encoded_srgb((1 - components[0]) * k, (1 - components[1]) * k, (1 - components[2]) * k, alpha);
++        return true;
++    }
++
++    bool parse_hdr_color(const css_token_vector& tokens, web_color& color, document_container* container, int depth)
++    {
++        if(tokens.size() < 3 || tokens.size() > 5) return false;
++        web_color endpoints[2];
++        float stops[2] = {0, 1};
++        size_t pos = 0;
++        for(int i = 0; i < 2; ++i)
++        {
++            if(i && (pos == tokens.size() || tokens[pos++].type != COMMA)) return false;
++            if(pos == tokens.size()) return false;
++            const bool leading = tokens[pos].type == NUMBER;
++            if(leading) stops[i] = tokens[pos++].n.number;
++            if(pos == tokens.size() || !parse_color_depth(tokens[pos++], endpoints[i], container, depth + 1)) return false;
++            if(!leading && pos < tokens.size() && tokens[pos].type == NUMBER) stops[i] = tokens[pos++].n.number;
++            if(stops[i] < 0 || !std::isfinite(stops[i])) return false;
++        }
++        if(pos != tokens.size() || stops[0] == stops[1]) return false;
++        // GDI exposes no HDR headroom. The interpolation weight of the lower endpoint is one.
++        color = endpoints[stops[0] < stops[1] ? 0 : 1];
++        return true;
++    }
++
++    float mix_hue(float h1, float h2, float p2, hue_interpolation_t method)
+     {
+         float diff = std::fmod(h2 - h1, 360.f);
+         if(diff > 180.f)
+@@ -1201,10 +1488,15 @@ namespace litehtml
+         {
+             diff += 360.f;
+         }
++        if(method == hue_interpolation_longer && std::abs(diff) < 180.f)
++            diff += diff > 0.f ? -360.f : 360.f;
++        if(method == hue_interpolation_increasing && diff < 0.f) diff += 360.f;
++        if(method == hue_interpolation_decreasing && diff > 0.f) diff -= 360.f;
+         return std::fmod(h1 + diff * p2 + 360.f, 360.f);
+     }
+ 
+-    bool mix_colors(mix_color a, mix_color b, float p1, float p2, mix_space space, mix_color& result)
++    bool mix_colors(mix_color a, mix_color b, float p1, float p2, mix_space space, mix_color& result,
++                    hue_interpolation_t method)
+     {
+         const float sum = p1 + p2;
+         if(sum <= 0.f)
+@@ -1221,16 +1513,14 @@ namespace litehtml
+             result.achromatic = true;
+             return true;
+         }
+-        int hue_idx = -1;
+-        if(space == mix_space::hsl || space == mix_space::hwb) hue_idx = 0;
+-        else if(space == mix_space::lch || space == mix_space::oklch) hue_idx = 2;
++        const int hue_idx = channels_for(space, false).hue;
+         for(int i = 0; i < 3; ++i)
+         {
+             if(i == hue_idx)
+             {
+                 if(a.achromatic) a.c[i] = b.c[i];
+                 if(b.achromatic) b.c[i] = a.c[i];
+-                result.c[i] = mix_hue(a.c[i], b.c[i], p2);
++                result.c[i] = mix_hue(a.c[i], b.c[i], p2, method);
+             } else
+             {
+                 result.c[i] = (a.c[i] * a.alpha * p1 + b.c[i] * b.alpha * p2) / result.alpha;
+@@ -1298,16 +1588,24 @@ namespace litehtml
+         }
+         const auto& tokens = tok.value;
+         const int   n      = static_cast<int>(tokens.size());
+-        if(n < 6 || n > 8 || tokens[0].type != IDENT || !equal_i(tokens[0].name(), "in") || tokens[1].type != IDENT ||
+-           tokens[2].type != ',')
++        if(n < 6 || n > 10) return false;
++        int i = 0;
++        const bool has_progress = tokens[1].ident() == "in";
++        float progress = 0;
++        if(has_progress)
+         {
+-            return false;
++            if(tokens[0].type == IDENT || !parse_channel(tokens[i++], progress)) return false;
++            progress = clamp(progress, 0.f, 1.f);
+         }
+-        if(!parse_mix_space(tokens[1].name(), space))
++        if(tokens[i++].ident() != "in" || !parse_mix_space(tokens[i++].ident(), space)) return false;
++        auto method = hue_interpolation_shorter;
++        if(tokens[i].type != COMMA)
+         {
+-            return false;
++            if(channels_for(space, false).hue < 0 || at(tokens, i + 1).ident() != "hue" ||
++               !parse_keyword(tokens[i], method, hue_interpolation_strings, 1)) return false;
++            i += 2;
+         }
+-        int       i = 3;
++        if(i >= n || tokens[i++].type != COMMA) return false;
+         mix_color c1, c2;
+         bool      has1 = false, has2 = false;
+         float     p1 = 0.f, p2 = 0.f;
+@@ -1328,9 +1626,17 @@ namespace litehtml
+         {
+             return false;
+         }
+-        if(!has1) p1 = has2 ? 1.f - p2 : 0.5f;
+-        if(!has2) p2 = 1.f - p1;
+-        return mix_colors(c1, c2, p1, p2, space, color);
++        if(has_progress)
++        {
++            if(has1 || has2) return false;
++            p1 = 1.f - progress;
++            p2 = progress;
++        } else
++        {
++            if(!has1) p1 = has2 ? 1.f - p2 : 0.5f;
++            if(!has2) p2 = 1.f - p1;
++        }
++        return mix_colors(c1, c2, p1, p2, space, color, method);
+     }
+ 
+     } // namespace
+@@ -1407,6 +1713,25 @@ namespace litehtml
+             mix_color result;
+             return parse_mix_color(tok, space, result, container, depth) && from_mix_space(result, space, color);
+         }
++        if(tok.type == CV_FUNCTION)
++        {
++            const auto name = lowcase(tok.name());
++            const auto& args = tok.value;
++            if(name == "light-dark")
++            {
++                // The reader uses a light canvas. Validate the unselected branch too.
++                web_color dark;
++                return args.size() == 3 && args[1].type == COMMA &&
++                       parse_color_depth(args[0], color, container, depth + 1) &&
++                       parse_color_depth(args[2], dark, container, depth + 1);
++            }
++            if(name == "device-cmyk") return parse_device_cmyk(args, color);
++            if(name == "hdr-color" || name == "color-hdr") return parse_hdr_color(args, color, container, depth);
++            if(at(args, 0).ident() == "from" || is_one_of(name, "ictcp", "jzazbz", "jzczhz") ||
++               (name == "color" && is_one_of(at(args, 0).ident(), "rec2100-pq", "rec2100-hlg", "rec2100-linear",
++                                                "ictcp", "jzazbz", "jzczhz")))
++                return parse_color_channels(tok, color, container, depth);
++        }
+         return parse_hash_color(tok, color) || parse_func_color(tok, color) ||
+                parse_name_color(tok, color, container, depth);
+     }

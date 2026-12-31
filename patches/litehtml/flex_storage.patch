@@ -1,0 +1,389 @@
+diff --git a/include/litehtml/flex_line.h b/include/litehtml/flex_line.h
+index ee5be88..81994c9 100644
+--- a/include/litehtml/flex_line.h
++++ b/include/litehtml/flex_line.h
+@@ -1,16 +1,16 @@
+ #ifndef LITEHTML_FLEX_LINE_H
+ #define LITEHTML_FLEX_LINE_H
+ 
+-#include "formatting_context.h"
++#include "flex_item.h"
++#include <memory>
++#include <vector>
+ 
+ namespace litehtml
+ {
+-    class flex_item;
+-
+     class flex_line
+     {
+       public:
+-        std::list<std::shared_ptr<flex_item>> items;
++        std::vector<std::unique_ptr<flex_item>> items;
+         pixel_t                               cross_start = 0; // for row direction: top. for column direction: left
+         pixel_t  main_size  = 0; // sum of all items main size, initially the sum of hypothetical main sizes
+         pixel_t  cross_size = 0; // sum of all items cross size
+diff --git a/include/litehtml/render_flex.h b/include/litehtml/render_flex.h
+index 7139b17..a09b30e 100644
+--- a/include/litehtml/render_flex.h
++++ b/include/litehtml/render_flex.h
+@@ -9,9 +9,25 @@ namespace litehtml
+ {
+     class render_item_flex : public render_item_block
+     {
+-        std::list<flex_line> m_lines;
+-
+-        std::list<flex_line> get_lines(const containing_block_context& self_size, formatting_context* fmt_ctx,
++        // Paint and baseline queries need final line geometry and the visual
++        // order of the children, including after a paint-only style change.
++        // Keep a flat list so rewrapping cannot retain one buffer per line.
++        struct placed_line
++        {
++            size_t  first;
++            size_t  count;
++            pixel_t cross_start;
++            pixel_t cross_size;
++        };
++        std::vector<placed_line> m_lines;
++        std::vector<std::shared_ptr<render_item>> m_ordered_items;
++        baseline m_first_baseline;
++        baseline m_last_baseline;
++        bool m_row_flow = true;
++        bool m_reverse_main = false;
++        bool m_reverse_cross = false;
++
++        std::vector<flex_line> get_lines(const containing_block_context& self_size, formatting_context* fmt_ctx,
+                                        bool is_row_direction, pixel_t container_main_size, pixel_t main_gap,
+                                        bool single_line, bool second_pass);
+ 
+diff --git a/src/render_flex.cpp b/src/render_flex.cpp
+index 07f3f16..b732b43 100644
+--- a/src/render_flex.cpp
++++ b/src/render_flex.cpp
+@@ -2,6 +2,7 @@
+ #include "document.h"
+ #include "render_flex.h"
+ #include "html_tag.h"
++#include <algorithm>
+ #include <optional>
+ 
+ namespace
+@@ -150,7 +151,7 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+     /////////////////////////////////////////////////////////////////
+     /// Split flex items to lines
+     /////////////////////////////////////////////////////////////////
+-    m_lines = get_lines(self_size, fmt_ctx, is_row_direction, max_main_size ? *max_main_size : container_main_size,
++    auto lines = get_lines(self_size, fmt_ctx, is_row_direction, max_main_size ? *max_main_size : container_main_size,
+                         main_gap, single_line, second_pass);
+ 
+     pixel_t    sum_cross_size    = 0_px;
+@@ -166,12 +167,12 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+     /// Resolving Flexible Lengths
+     /// REF: https://www.w3.org/TR/css-flexbox-1/#resolve-flexible-lengths
+     /////////////////////////////////////////////////////////////////
+-    for(auto& ln : m_lines)
++    for(auto& ln : lines)
+     {
+         const auto base_size = ln.base_size;
+         if(reverse)
+         {
+-            ln.items.reverse();
++            std::reverse(ln.items.begin(), ln.items.end());
+         }
+         if(max_main_size && ln.main_size + ln.gap_size() > *max_main_size)
+         {
+@@ -189,9 +190,9 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+         sum_cross_size += ln.cross_size;
+         sum_main_size   = std::max(sum_main_size, ln.main_size + ln.gap_size());
+     }
+-    if(m_lines.size() > 1)
++    if(lines.size() > 1)
+     {
+-        sum_cross_size += cross_gap * static_cast<int>(m_lines.size() - 1);
++        sum_cross_size += cross_gap * static_cast<int>(lines.size() - 1);
+     }
+ 
+     pixel_t    free_cross_size = 0_px;
+@@ -232,7 +233,7 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+     {
+         // If the leftover free-space is negative or there is only a single flex line in the flex
+         // container, this value is identical to flex-start.
+-        if(m_lines.size() <= 1 || free_cross_size < 0_px)
++        if(lines.size() <= 1 || free_cross_size < 0_px)
+         {
+             align_content = flex_align_content_flex_start;
+         }
+@@ -244,7 +245,7 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+         if(free_cross_size < 0_px)
+         {
+             align_content = flex_align_content_start;
+-        } else if(m_lines.size() <= 1)
++        } else if(lines.size() <= 1)
+         {
+             align_content = flex_align_content_center;
+         }
+@@ -253,23 +254,23 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+     /////////////////////////////////////////////////////////////////
+     /// Distribute free cross size for align-content: stretch
+     /////////////////////////////////////////////////////////////////
+-    if(!m_lines.empty() && css().get_flex_align_content() == flex_align_content_stretch && free_cross_size > 0_px)
++    if(!lines.empty() && css().get_flex_align_content() == flex_align_content_stretch && free_cross_size > 0_px)
+     {
+-        pixel_t add = free_cross_size / pixel_t(static_cast<int>(m_lines.size()));
++        pixel_t add = free_cross_size / pixel_t(static_cast<int>(lines.size()));
+         if(add > 0_px)
+         {
+-            for(auto& ln : m_lines)
++            for(auto& ln : lines)
+             {
+                 ln.cross_size   += add;
+                 free_cross_size -= add;
+             }
+         }
+-        if(!m_lines.empty())
++        if(!lines.empty())
+         {
+             while(free_cross_size > 0_px)
+             {
+                 pixel_t distributeStep = 1_px;
+-                for(auto& ln : m_lines)
++                for(auto& ln : lines)
+                 {
+                     ln.cross_size   += distributeStep;
+                     free_cross_size -= distributeStep;
+@@ -280,7 +281,7 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+ 
+     if(reverse_cross)
+     {
+-        m_lines.reverse();
++        std::reverse(lines.begin(), lines.end());
+     }
+ 
+     /////////////////////////////////////////////////////////////////
+@@ -313,15 +314,15 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+         line_pos = free_cross_size / 2_px;
+         break;
+     case flex_align_content_space_between:
+-        add_after_line = free_cross_size / pixel_t(static_cast<int>(m_lines.size() - 1));
++        add_after_line = free_cross_size / pixel_t(static_cast<int>(lines.size() - 1));
+         break;
+     case flex_align_content_space_around:
+-        add_before_line = add_after_line = free_cross_size / pixel_t(static_cast<int>(m_lines.size() * 2));
++        add_before_line = add_after_line = free_cross_size / pixel_t(static_cast<int>(lines.size() * 2));
+         break;
+     case flex_align_content_space_evenly:
+         if(free_cross_size > 0_px)
+         {
+-            add_before_line = free_cross_size / pixel_t(static_cast<int>(m_lines.size() + 1));
++            add_before_line = free_cross_size / pixel_t(static_cast<int>(lines.size() + 1));
+             add_after_line  = 0_px;
+         } else
+         {
+@@ -336,7 +337,7 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+         break;
+     }
+     bool first_line = true;
+-    for(auto& ln : m_lines)
++    for(auto& ln : lines)
+     {
+         if(!first_line)
+         {
+@@ -359,7 +360,7 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+     /////////////////////////////////////////////////////////////////
+     /// Align flex items in flex lines
+     /////////////////////////////////////////////////////////////////
+-    for(auto& ln : m_lines)
++    for(auto& ln : lines)
+     {
+         pixel_t height =
+             ln.calculate_items_position(container_main_size, justify_content, is_row_direction, self_size, fmt_ctx);
+@@ -405,6 +406,25 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+         }
+     }
+ 
++    // Resolving flexible lengths needs a measurement cache per item. Release
++    // that scratch state at the end of this pass, keeping only the placed boxes.
++    m_lines.clear();
++    m_ordered_items.clear();
++    m_row_flow = is_row_direction;
++    m_reverse_main = reverse;
++    m_reverse_cross = reverse_cross;
++    if(!lines.empty())
++    {
++        m_first_baseline = lines.front().first_baseline;
++        m_last_baseline = lines.front().last_baseline;
++        m_lines.reserve(lines.size());
++        for(auto& line : lines)
++        {
++            m_lines.push_back({m_ordered_items.size(), line.items.size(), line.cross_start, line.cross_size});
++            for(auto& item : line.items) m_ordered_items.push_back(std::move(item->el));
++        }
++    }
++
+     // calculate the final position
+     m_pos.move_to(x, y);
+     m_pos.x += content_offset_left();
+@@ -415,7 +435,7 @@ litehtml::pixel_t litehtml::render_item_flex::_render_content(pixel_t x, pixel_t
+     return ret_width;
+ }
+ 
+-std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
++std::vector<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+     const litehtml::containing_block_context& self_size, formatting_context* fmt_ctx, bool is_row_direction,
+     pixel_t container_main_size, pixel_t main_gap, bool single_line, bool second_pass)
+ {
+@@ -434,10 +454,14 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+     }
+     reverse_main = reverse_main != logical_main_reverse;
+ 
+-    std::list<flex_line> lines;
++    std::vector<flex_line> lines;
+     flex_line line(reverse_main, reverse_cross, logical_main_reverse, logical_cross_reverse, !is_row_direction,
+                    main_gap);
+-    std::list<std::shared_ptr<flex_item>> items;
++    const auto make_item = [is_row_direction](std::shared_ptr<render_item>& el) -> std::unique_ptr<flex_item> {
++        if(is_row_direction) return std::make_unique<flex_item_row_direction>(el);
++        return std::make_unique<flex_item_column_direction>(el);
++    };
++    std::vector<std::unique_ptr<flex_item>> items;
+     int                                   src_order     = 0;
+     bool                                  sort_required = false;
+     def_value<int>                        prev_order(0);
+@@ -452,14 +476,7 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+             }
+             continue;
+         }
+-        std::shared_ptr<flex_item> item = nullptr;
+-        if(is_row_direction)
+-        {
+-            item = std::make_shared<flex_item_row_direction>(el);
+-        } else
+-        {
+-            item = std::make_shared<flex_item_column_direction>(el);
+-        }
++        auto item = make_item(el);
+         el->trim_margins(0);
+         item->init(self_size, css().get_flex_align_items(), fmt_ctx);
+         item->src_order = src_order++;
+@@ -472,22 +489,13 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+             sort_required = true;
+         }
+ 
+-        items.emplace_back(item);
++        items.push_back(std::move(item));
+     }
+ 
+     if(sort_required)
+     {
+-        items.sort([](const std::shared_ptr<flex_item>& item1, const std::shared_ptr<flex_item>& item2) {
+-            if(item1->order < item2->order)
+-            {
+-                return true;
+-            }
+-            if(item1->order == item2->order)
+-            {
+-                return item1->src_order < item2->src_order;
+-            }
+-            return false;
+-        });
++        // Source order is the secondary key, so equal order values remain stable.
++        std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return *a < *b; });
+     }
+ 
+     const auto trim = css().margin_trim();
+@@ -507,7 +515,7 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+            line.main_size + line.gap_size() + main_gap + item->main_size -
+                outer_margin(line.items.front(), main_start) - outer_margin(item, main_end) > container_main_size)
+         {
+-            lines.emplace_back(line);
++            lines.push_back(std::move(line));
+             line = flex_line(reverse_main, reverse_cross, logical_main_reverse, logical_cross_reverse,
+                              !is_row_direction, main_gap);
+         }
+@@ -521,12 +529,12 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+         {
+             line.num_auto_margin_main_end++;
+         }
+-        line.items.push_back(item);
++        line.items.push_back(std::move(item));
+     }
+     // Add the last line to the lines list
+     if(!line.items.empty())
+     {
+-        lines.emplace_back(line);
++        lines.push_back(std::move(line));
+     }
+     if(trim)
+     {
+@@ -544,8 +552,7 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+                                                    (item == current.items.back() ? main_end : 0));
+                 if(!sides) continue;
+                 // Recompute the item's contributions and auto-margin participation before flexing.
+-                auto trimmed = is_row_direction ? std::shared_ptr<flex_item>(std::make_shared<flex_item_row_direction>(item->el)) :
+-                                                  std::shared_ptr<flex_item>(std::make_shared<flex_item_column_direction>(item->el));
++                auto trimmed = make_item(item->el);
+                 item->el->trim_margins(sides);
+                 trimmed->init(self_size, css().get_flex_align_items(), fmt_ctx);
+                 trimmed->src_order = item->src_order;
+@@ -643,25 +650,19 @@ litehtml::pixel_t litehtml::render_item_flex::get_first_baseline()
+         if(!m_lines.empty())
+         {
+             const auto& first_line = m_lines.front();
+-            if(first_line.first_baseline.type() != baseline::baseline_type_none)
++            if(m_first_baseline.type() != baseline::baseline_type_none)
+             {
+-                return first_line.cross_start + first_line.first_baseline.get_offset_from_top(first_line.cross_size) +
++                return first_line.cross_start + m_first_baseline.get_offset_from_top(first_line.cross_size) +
+                        content_offset_top();
+             }
+-            if(first_line.last_baseline.type() != baseline::baseline_type_none)
++            if(m_last_baseline.type() != baseline::baseline_type_none)
+             {
+-                return first_line.cross_start + first_line.last_baseline.get_offset_from_top(first_line.cross_size) +
++                return first_line.cross_start + m_last_baseline.get_offset_from_top(first_line.cross_size) +
+                        content_offset_top();
+             }
+         }
+     }
+-    if(!m_lines.empty())
+-    {
+-        if(!m_lines.front().items.empty())
+-        {
+-            return m_lines.front().items.front()->el->get_first_baseline() + content_offset_top();
+-        }
+-    }
++    if(!m_ordered_items.empty()) return m_ordered_items.front()->get_first_baseline() + content_offset_top();
+     return height();
+ }
+ 
+@@ -673,25 +674,19 @@ litehtml::pixel_t litehtml::render_item_flex::get_last_baseline()
+         if(!m_lines.empty())
+         {
+             const auto& first_line = m_lines.front();
+-            if(first_line.last_baseline.type() != baseline::baseline_type_none)
++            if(m_last_baseline.type() != baseline::baseline_type_none)
+             {
+-                return first_line.cross_start + first_line.last_baseline.get_offset_from_top(first_line.cross_size) +
++                return first_line.cross_start + m_last_baseline.get_offset_from_top(first_line.cross_size) +
+                        content_offset_top();
+             }
+-            if(first_line.first_baseline.type() != baseline::baseline_type_none)
++            if(m_first_baseline.type() != baseline::baseline_type_none)
+             {
+-                return first_line.cross_start + first_line.first_baseline.get_offset_from_top(first_line.cross_size) +
++                return first_line.cross_start + m_first_baseline.get_offset_from_top(first_line.cross_size) +
+                        content_offset_top();
+             }
+         }
+     }
+-    if(!m_lines.empty())
+-    {
+-        if(!m_lines.front().items.empty())
+-        {
+-            return m_lines.front().items.front()->el->get_last_baseline() + content_offset_top();
+-        }
+-    }
++    if(!m_ordered_items.empty()) return m_ordered_items.front()->get_last_baseline() + content_offset_top();
+     return height();
+ }
+ 

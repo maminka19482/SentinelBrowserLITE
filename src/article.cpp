@@ -1,10 +1,8 @@
 #include "article.h"
-
-#include <gumbo.h>
+#include "gumbo_tree.h"
 
 #include <cstddef>
 #include <cstring>
-#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -133,25 +131,6 @@ bool nesting_ok(std::string_view html) {
     }
     return true;
 }
-
-const GumboOptions& parser_options() noexcept {
-    static const GumboOptions options = [] {
-        GumboOptions value = kGumboDefaultOptions;
-        value.max_errors = 0;
-        value.stop_on_first_error = false;
-        value.fragment_context = GUMBO_TAG_LAST;
-        value.fragment_namespace = GUMBO_NAMESPACE_HTML;
-        return value;
-    }();
-    return options;
-}
-
-struct OutputDeleter {
-    void operator()(GumboOutput* output) const noexcept {
-        if (output) gumbo_destroy_output(&parser_options(), output);
-    }
-};
-using OutputPtr = std::unique_ptr<GumboOutput, OutputDeleter>;
 
 class Sink {
 public:
@@ -629,8 +608,8 @@ std::string article(std::string_view input) {
     if (input.empty() || input.size() > article_limit) return {};
     if (!nesting_ok(input)) return {};
 
-    const std::string buffer(input);
-    const OutputPtr output(gumbo_parse_with_options(&parser_options(), buffer.data(), buffer.size()));
+    GumboTree tree(input.size());
+    auto* output = tree.parse(input);
     if (!output || !output->root) return {};
 
     std::vector<const GumboNode*> articles;

@@ -1,0 +1,165 @@
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index 7fdeab3..59c9a05 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -502,8 +502,12 @@ namespace litehtml
+         word_break_mode word_break = normal;
+         overflow_wrap_mode overflow_wrap = normal_wrap;
+         line_break_mode line_break = auto_line;
+-        bool nowrap = false, tab_number = true, hanging = false, each_line = false;
+-        bool decoration_edges = false;
++        // Intern custom markers in the document's string table. Grouping the
++        // flags keeps the word layout data at 28 bytes even for ordinary text.
++        bool nowrap : 1, tab_number : 1, hanging : 1, each_line : 1, decoration_edges : 1, no_hyphens : 1;
++        int hyphen_character = -1;
++        text_layout() : nowrap(false), tab_number(true), hanging(false), each_line(false),
++                        decoration_edges(false), no_hyphens(false) {}
+     };
+ 
+     // ==========================================================
+diff --git a/include/litehtml/el_text.h b/include/litehtml/el_text.h
+index d51dc3d..531274a 100644
+--- a/include/litehtml/el_text.h
++++ b/include/litehtml/el_text.h
+@@ -16,7 +16,7 @@ namespace litehtml
+         enum class whitespace : unsigned char { original, space, tab, empty, ideographic, trimmed };
+         std::unique_ptr<std::string> m_transformed_text;
+         size                         m_size;
+-        bool                         m_draw_spaces;
++        bool                         m_has_soft_hyphen = false;
+         whitespace                   m_whitespace = whitespace::original;
+ 
+         const std::string& display_text() const;
+@@ -25,6 +25,7 @@ namespace litehtml
+         el_text(const char* text, const document::ptr& doc);
+ 
+         void get_text(std::string& text) const override;
++        bool has_soft_hyphen() const { return m_has_soft_hyphen; }
+         bool is_tab() const { return m_whitespace == whitespace::tab; }
+         void trim_space() { m_whitespace = whitespace::trimmed; m_size = {}; }
+ 
+diff --git a/include/litehtml/line_box.h b/include/litehtml/line_box.h
+index 58ffe7d..cb0f511 100644
+--- a/include/litehtml/line_box.h
++++ b/include/litehtml/line_box.h
+@@ -248,6 +248,7 @@ namespace litehtml
+ 
+         void    add_item(line_box_item item);
+         bool    can_hold(const line_box_item& item, white_space ws, pixel_t wrap_width) const;
++        pixel_t remaining_width(pixel_t wrap_width) const;
+         bool    is_empty() const;
+         pixel_t baseline() const;
+         pixel_t top_margin() const;
+diff --git a/include/litehtml/render_text.h b/include/litehtml/render_text.h
+index d50d18a..a86fcd6 100644
+--- a/include/litehtml/render_text.h
++++ b/include/litehtml/render_text.h
+@@ -50,6 +50,7 @@ namespace litehtml
+         unsigned start, end;
+         bool is_text_fragment() const override { return true; }
+         unsigned char pseudo_flags = 0;
++        bool hyphenated = false;
+         std::shared_ptr<const css_properties> formatting;
+         const css_properties& run_css() const override { return formatting ? *formatting : css(); }
+         render_text_part(const std::shared_ptr<element>& source, std::string part, unsigned first, unsigned last) :
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index fe45e3e..d22be1a 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -1178,6 +1178,8 @@ std::string litehtml::css_properties::layout_signature() const
+     add_int("word_break", m_text.word_break);
+     add_int("overflow_wrap", m_text.overflow_wrap);
+     add_int("line_break", m_text.line_break);
++    if(m_text.no_hyphens) add_int("hyphens_none", 1);
++    if(m_text.hyphen_character >= 0) add_int("hyphenate_character", m_text.hyphen_character);
+     add_int("indent_flags", int(m_text.hanging) | (m_text.each_line << 1));
+     add_float("tab_size", m_text.tab_number ? m_text.tab_size : -m_text.tab_size);
+     add_float("line_step", m_text.line_step);
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index 9ab37ea..0f79f1b 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -1,6 +1,7 @@
+ #include "html.h"
+ #include "el_text.h"
+ #include "css_mathml.h"
++#include "css_text.h"
+ #include "css_sharing.h"
+ #include "render_item.h"
+ #include "render_text.h"
+@@ -117,7 +118,7 @@ litehtml::el_text::el_text(const char* text, const document::ptr& doc) :
+     {
+         m_text = text;
+     }
+-    m_draw_spaces = true;
++    m_has_soft_hyphen = m_text.find("\u00ad") != std::string::npos;
+ }
+ 
+ const std::string& litehtml::el_text::display_text() const
+@@ -281,9 +282,11 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+             const auto& t = css().text();
+             const float unit = t.tab_number ? get_document()->container()->text_width(" ", font).value() : 1.f;
+             m_size.width = std::min(css_length::max_math_pixels, unit * t.tab_size);
++        } else if(m_has_soft_hyphen)
++        {
++            m_size.width = get_document()->container()->text_width(visible_word(display_text()).c_str(), font);
+         } else m_size.width = get_document()->container()->text_width(display_text().c_str(), font);
+     }
+-    m_draw_spaces = fm.draw_spaces;
+ }
+ 
+ namespace
+@@ -388,7 +391,11 @@ void litehtml::el_text::draw_run(uint_ptr hdc, pixel_t x, pixel_t y, const posit
+     if(!ri->children().empty()) return;
+     const auto* part = dynamic_cast<render_text_part*>(ri.get());
+     const auto* effect = static_cast<const render_text&>(*ri).overflow_paint.get();
+-    const auto& rendered = effect && effect->replace ? effect->replacement : part ? part->value : display_text();
++    const auto& run = part ? part->value : display_text();
++    std::string visible;
++    if(m_has_soft_hyphen && !(effect && effect->replace))
++        visible = visible_word(run, part && part->hyphenated ? &part->run_css() : nullptr);
++    const auto& rendered = effect && effect->replace ? effect->replacement : m_has_soft_hyphen ? visible : run;
+     if(rendered.empty()) return;
+     position pos  = ri->pos();
+     if(effect) pos.x += effect->shift;
+diff --git a/src/line_box.cpp b/src/line_box.cpp
+index a353d44..795d9e3 100644
+--- a/src/line_box.cpp
++++ b/src/line_box.cpp
+@@ -780,6 +780,12 @@ litehtml::pixel_t litehtml::line_box::clone_closing_width() const
+     return width;
+ }
+ 
++litehtml::pixel_t litehtml::line_box::remaining_width(pixel_t wrap_width) const
++{
++    const pixel_t limit = wrap_width > 0_px ? std::min(m_right, m_left + wrap_width) : m_right;
++    return limit - right() - clone_closing_width();
++}
++
+ bool litehtml::line_box::can_hold(const line_box_item& item, white_space ws, pixel_t wrap_width) const
+ {
+     if(!item.get_el()->src_el()->is_inline())
+@@ -822,8 +828,7 @@ bool litehtml::line_box::can_hold(const line_box_item& item, white_space ws, pix
+             return true;
+         }
+ 
+-        const pixel_t limit = wrap_width > 0_px ? std::min(m_right, m_left + wrap_width) : m_right;
+-        if(m_left + m_width + item.width() + clone_closing_width() > limit)
++        if(item.width() > remaining_width(wrap_width))
+         {
+             if(last_el && !allow_text_break(*last_el->src_el(), *item.get_el()->src_el())) return true;
+             return false;
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index 93d9be5..ef1e1f3 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -433,7 +433,8 @@ void litehtml::render_item_inline_context::place_inline(line_box_item item, cons
+             const auto& t = el->css().text();
+             const bool split = el->src_el()->is_text() && !el->src_el()->is_space() &&
+                 (t.overflow_wrap != text_layout::normal_wrap || t.word_break == text_layout::break_all ||
+-                 t.line_break == text_layout::anywhere_line || css().text().justify == text_layout::inter_character);
++                 t.line_break == text_layout::anywhere_line || css().text().justify == text_layout::inter_character ||
++                 (!t.nowrap && !t.no_hyphens && static_cast<const el_text&>(*el->src_el()).has_soft_hyphen()));
+             if(el->is_text_fragment())
+             {
+                 sz.width = el->pos().width;

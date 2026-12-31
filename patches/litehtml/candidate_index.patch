@@ -1,0 +1,55 @@
+diff --git a/src/document.cpp b/src/document.cpp
+index 1fff722..5bf56ca 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -287,6 +287,7 @@ namespace litehtml
+ 
+             // Apply user styles if any
+             m_root->apply_stylesheet(m_user_css);
++            pass.finish_index();
+ 
+             // Initialize element::m_css
+             sbl::load_profile::mark("cascade_ready");
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 6a5b8e3..3323ffd 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -329,26 +329,18 @@ namespace litehtml
+ 
+     void litehtml::html_tag::apply_stylesheet(const litehtml::css& stylesheet)
+     {
+-        style_sharing::cascade cascade(get_document()->sharing, m_style);
+-        for(const auto& sel : stylesheet.selectors())
+-        {
+-            // optimization
+-            {
+-                const auto& r = sel->m_right;
+-                if(r.m_tag != star_id && r.m_tag != m_tag)
+-                {
+-                    continue;
+-                }
+-
+-                if(!r.m_attrs.empty())
+-                {
+-                    const auto& attr = r.m_attrs[0];
+-                    if(attr.type == select_class && !(attr.name in classes()))
+-                    {
+-                        continue;
+-                    }
+-                }
+-            }
++        auto* pass = get_document()->sharing;
++        style_sharing::cascade cascade(pass, m_style);
++        const auto& rules = stylesheet.selectors();
++        const auto* positions = pass ? pass->candidates(stylesheet, *this) : nullptr;
++        const size_t count = positions ? positions->size() : rules.size();
++        for(size_t i = 0; i < count; ++i)
++        {
++            const auto& sel = rules[positions ? (*positions)[i] : i];
++            const auto& subject = sel->m_right;
++            if(subject.m_tag != star_id && subject.m_tag != m_tag) continue;
++            if(!subject.m_attrs.empty() && subject.m_attrs.front().type == select_class &&
++               !(subject.m_attrs.front().name in classes())) continue;
+ 
+             if(has_selection_pseudo_element(sel->m_right))
+             {

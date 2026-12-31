@@ -1,0 +1,40 @@
+diff --git a/src/document.cpp b/src/document.cpp
+index 1fcfe75..3b335c5 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -250,6 +250,7 @@ namespace litehtml
+             m_root->parse_attributes();
+ 
+             // parse style sheets linked in document
++            if(!m_css.empty()) pass.index_snapshot(*m_root);
+             auto skip = find_overridden_duplicates(m_css);
+             for(size_t i = 0; i < m_css.size(); i++)
+             {
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 9237ec0..3f61188 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -2,6 +2,7 @@
+ #include "stylesheet.h"
+ #include "css_parser.h"
+ #include "css_nesting.h"
++#include "css_sharing.h"
+ #include "css_queries.h"
+ #include "document.h"
+ #include "document_container.h"
+@@ -626,6 +627,15 @@ namespace litehtml
+             }
+         }
+ 
++        // Keep the full parent list for nesting specificity above. Removing an
++        // impossible selector here still counts as a valid rule for @import order.
++        if(doc->sharing && doc->sharing->indexed())
++        {
++            list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& selector) {
++                return !doc->sharing->may_match(*selector);
++            }), list.end());
++            if(list.empty()) return true;
++        }
+         auto declarations = std::make_shared<litehtml::style>();
+         declarations->add(rule->block.value, baseurl, doc->container());
+         if(declarations->empty()) return true;

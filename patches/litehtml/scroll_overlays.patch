@@ -1,0 +1,127 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index df65409..0558827 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -136,7 +136,7 @@ namespace litehtml
+         bool m_has_wheel_containers = false;
+         bool m_has_fixed_background = false;
+         bool m_complex_fixed = false;
+-        static bool overlay_bounds(const render_item& item, position& bounds);
++        static bool overlay_bounds(const render_item& item, position& bounds, bool scrolling);
+         // Bumped by every change that can affect the layout, the bounds or the drawing order.
+         uint64_t m_state_generation = 0;
+         // Inputs and result of the last successful render, used by render_if_needed().
+@@ -213,9 +213,17 @@ namespace litehtml
+         bool has_wheel_containers() const { return m_has_wheel_containers; }
+         // Conservative ink rectangle in viewport coordinates. An unknown
+         // rectangle requires repainting the entire visible surface.
+-        bool viewport_ink(const render_item& item, position& bounds) const;
++        bool viewport_ink(const render_item& item, position& bounds, bool scrolling = false) const;
+         // Return false when a simple pixel copy cannot preserve the viewport.
+-        bool scroll_overlays(position::vector& boxes) const;
++        struct scroll_overlay
++        {
++            position ink;
++            // Sticky coordinates are relative to the containing block. Only a
++            // change here needs repair beyond the parent's own damage.
++            pixel_t x, y;
++            bool fixed;
++        };
++        bool scroll_overlays(std::vector<scroll_overlay>& boxes) const;
+         // Marks the cached layout state stale after a style, DOM, media or font change, or after an
+         // image used by the layout finished loading.
+         void      invalidate_layout_cache();
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index c797a9d..9f9c32d 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -940,7 +940,11 @@ void litehtml::css_properties::compute_mask(const html_tag* el, const document::
+ 
+     for(auto& image : m_mask.m_image)
+     {
+-        compute_image(image, m_mask.m_baseurl, doc);
++        // Mask tiles resolve their image dimensions at paint time, as do
++        // backgrounds. Only an image() fallback can change the chosen source.
++        if(image.type == litehtml::image::type_url && !image.url.empty() && image.m_gradient.is_empty())
++            image.image_id = doc->container()->load_deferred_image(image.url, m_mask.m_baseurl, true);
++        else compute_image(image, m_mask.m_baseurl, doc);
+     }
+ }
+ 
+diff --git a/src/document.cpp b/src/document.cpp
+index 7d41b43..1fff722 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -2282,7 +2282,7 @@ namespace litehtml
+         m_sticky_boxes.clear();
+     }
+ 
+-    bool document::overlay_bounds(const render_item& item, position& bounds)
++    bool document::overlay_bounds(const render_item& item, position& bounds, bool scrolling)
+     {
+         // Layout bounds include ordinary descendants. For moving or clipped
+         // descendants and projections, include their current ink separately.
+@@ -2302,7 +2302,15 @@ namespace litehtml
+             {
+                 if(!budget) return false;
+                 if(!child->paints_subtree()) { --budget; continue; }
+-                if(child->is_viewport_fixed()) return false;
++                if(child->is_viewport_fixed())
++                {
++                    // Viewport-fixed descendants have their own entry in
++                    // m_fixed_boxes. Other ink queries (such as animating
++                    // group opacity) must still cover the whole subtree.
++                    if(!scrolling) return false;
++                    --budget;
++                    continue;
++                }
+                 if(child->m_paint_reach != render_item::unbounded_paint && !ri.clips_overflow_x() && !ri.clips_overflow_y())
+                 {
+                     --budget;
+@@ -2322,10 +2330,10 @@ namespace litehtml
+         return measure(measure, item, bounds, 0);
+     }
+ 
+-    bool document::viewport_ink(const render_item& item, position& bounds) const
++    bool document::viewport_ink(const render_item& item, position& bounds, bool scrolling) const
+     {
+         if(!item.paints_subtree()) { bounds = {}; return true; }
+-        if(!overlay_bounds(item, bounds)) return false;
++        if(!overlay_bounds(item, bounds, scrolling)) return false;
+         if(item.is_viewport_fixed()) return true;
+         for(auto parent = item.parent(); parent; parent = parent->parent())
+         {
+@@ -2340,18 +2348,20 @@ namespace litehtml
+         return true;
+     }
+ 
+-    bool document::scroll_overlays(position::vector& boxes) const
++    bool document::scroll_overlays(std::vector<scroll_overlay>& boxes) const
+     {
+         if(m_has_fixed_background || m_complex_fixed || m_fixed_boxes.size() + m_sticky_boxes.size() > 64)
+             return false;
+-        boxes = m_fixed_boxes;
++        boxes.clear();
++        boxes.reserve(m_fixed_boxes.size() + m_sticky_boxes.size());
++        for(const auto& bounds : m_fixed_boxes) boxes.push_back({bounds, 0_px, 0_px, true});
+         for(const auto& box : m_sticky_boxes)
+         {
+             auto item = box.item.lock();
+             if(!item || !item->paints_subtree()) continue;
+             position bounds;
+-            if(!viewport_ink(*item, bounds)) return false;
+-            boxes.push_back(bounds);
++            if(!viewport_ink(*item, bounds, true)) return false;
++            boxes.push_back({bounds, item->pos().x, item->pos().y, false});
+         }
+         return true;
+     }
+@@ -2451,7 +2461,7 @@ namespace litehtml
+     void document::add_fixed_box(const render_item& item)
+     {
+         position bounds;
+-        if(!overlay_bounds(item, bounds))
++        if(!overlay_bounds(item, bounds, true))
+         {
+             m_complex_fixed = true;
+             bounds = item.has_transform() ? project_item(item, 0_px, 0_px).bounds(item.m_bounds) : item.m_bounds;

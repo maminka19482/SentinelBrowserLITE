@@ -1,0 +1,259 @@
+diff --git a/include/litehtml/el_style.h b/include/litehtml/el_style.h
+index 68deb9d..8da004a 100644
+--- a/include/litehtml/el_style.h
++++ b/include/litehtml/el_style.h
+@@ -2,6 +2,7 @@
+ #define LITEHTML_EL_STYLE_H
+ 
+ #include "element.h"
++#include <string_view>
+ 
+ namespace litehtml
+ {
+@@ -15,6 +16,7 @@ namespace litehtml
+ 
+         void        set_attr(const char* name, const char* val) override;
+         void        set_data(const char* val) override;
++        void        append_text(std::string_view text) { if(m_css_type) m_text += text; }
+         void        parse_attributes() override;
+         bool        appendChild(const ptr& el) override;
+         void        compute_styles(bool recursive) override;
+diff --git a/src/document.cpp b/src/document.cpp
+index 3aa7060..17e67d7 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -397,7 +397,7 @@ namespace litehtml
+                 decode(str, charset, decoded);
+                 source = &decoded;
+             }
+-            return tree.parse(*source);
++            return tree.parse(*source, sbl::GumboTree::BorrowRawText);
+         };
+         auto* output = parse(initial);
+         if(!output || !output->root) return nullptr;
+@@ -518,16 +518,26 @@ namespace litehtml
+                             // CSS is raw text. Preserve whitespace and escapes without constructing
+                             // a layout element and a shared_ptr for every word and space.
+                             if(node->v.element.tag == GUMBO_TAG_STYLE &&
+-                               (part->type == GUMBO_NODE_TEXT || part->type == GUMBO_NODE_WHITESPACE) &&
+-                               dynamic_cast<el_style*>(ret.get()))
++                               (part->type == GUMBO_NODE_TEXT || part->type == GUMBO_NODE_WHITESPACE))
+                             {
+-                                ret->set_data(part->v.text.text);
+-                                continue;
++                                if(auto* sheet = dynamic_cast<el_style*>(ret.get()))
++                                {
++                                    sheet->append_text(sbl::gumbo_text(part->v.text));
++                                    continue;
++                                }
+                             }
+                             if(closed && !(part->type == GUMBO_NODE_ELEMENT &&
+                                (part->v.element.tag == GUMBO_TAG_STYLE || part->v.element.tag == GUMBO_TAG_LINK))) continue;
+                             child.clear();
+-                            create_node(part, child, parseTextNode, true, source);
++                            if((part->type == GUMBO_NODE_TEXT || part->type == GUMBO_NODE_WHITESPACE) &&
++                               !part->v.text.text)
++                            {
++                                // Custom style elements and scripts still expect a C string.
++                                const std::string owned(sbl::gumbo_text(part->v.text));
++                                auto copy = *part;
++                                copy.v.text.text = owned.c_str();
++                                create_node(&copy, child, parseTextNode, true, source);
++                            } else create_node(part, child, parseTextNode, true, source);
+                             std::for_each(child.begin(), child.end(),
+                                           [&ret](element::ptr& el) { ret->appendChild(el); });
+                         }
+diff --git a/src/gumbo/src/gumbo.h b/src/gumbo/src/gumbo.h
+index 3a24e11..2cda563 100644
+--- a/src/gumbo/src/gumbo.h
++++ b/src/gumbo/src/gumbo.h
+@@ -461,6 +461,8 @@ typedef struct {
+   /**
+    * The text of this node, after entities have been parsed and decoded.  For
+    * comment/cdata nodes, this does not include the comment delimiters.
++   * With borrow_raw_text enabled, NULL means original_text contains the
++   * exact decoded bytes and is not necessarily NUL-terminated.
+    */
+   const char* text;
+ 
+@@ -597,6 +599,10 @@ typedef struct GumboInternalOptions {
+    */
+   bool stop_on_first_error;
+ 
++  // Opt in only when consumers understand length-delimited script/style
++  // text. The input must stay alive and unchanged through tree traversal.
++  bool borrow_raw_text;
++
+   /**
+    * The maximum number of errors before the parser stops recording them.  This
+    * is provided so that if the page is totally borked, we don't completely fill
+diff --git a/src/gumbo/src/parser.c b/src/gumbo/src/parser.c
+index 3251788..04111c3 100644
+--- a/src/gumbo/src/parser.c
++++ b/src/gumbo/src/parser.c
+@@ -100,7 +100,7 @@ static void* malloc_wrapper(void* unused, size_t size) { return malloc(size); }
+ static void free_wrapper(void* unused, void* ptr) { free(ptr); }
+ 
+ const GumboOptions kGumboDefaultOptions = {&malloc_wrapper, &free_wrapper, NULL,
+-    8, false, -1, GUMBO_TAG_LAST, GUMBO_NAMESPACE_HTML};
++    8, false, false, -1, GUMBO_TAG_LAST, GUMBO_NAMESPACE_HTML};
+ 
+ static const GumboStringPiece kDoctypeHtml = GUMBO_STRING("html");
+ static const GumboStringPiece kPublicIdHtml4_0 =
+@@ -359,7 +359,10 @@ static const bool kEndTag = false;
+ //
+ // http://www.whatwg.org/specs/web-apps/current-work/complete/tokenization.html#insert-a-character
+ typedef struct _TextNodeBufferState {
+-  // The accumulated text to be inserted into the current text node.
++  // In text insertion mode an unchanged prefix can stay in the input until
++  // flush. The buffer holds only the decoded suffix, starting with the first
++  // changed or noncontiguous byte. Other insertion modes use the buffer alone.
++  size_t _prefix;
+   GumboStringBuffer _buffer;
+ 
+   // A pointer to the original text represented by this text node.  Note that
+@@ -525,6 +528,7 @@ static void parser_state_init(GumboParser* parser) {
+   parser_state->_ignore_next_linefeed = false;
+   parser_state->_foster_parent_insertions = false;
+   parser_state->_text_node._type = GUMBO_NODE_WHITESPACE;
++  parser_state->_text_node._prefix = 0;
+   gumbo_string_buffer_init(parser, &parser_state->_text_node._buffer);
+   gumbo_vector_init(parser, 10, &parser_state->_open_elements);
+   gumbo_vector_init(parser, 5, &parser_state->_active_formatting_elements);
+@@ -917,7 +921,7 @@ static void insert_node(
+ static void maybe_flush_text_node_buffer(GumboParser* parser) {
+   GumboParserState* state = parser->_parser_state;
+   TextNodeBufferState* buffer_state = &state->_text_node;
+-  if (buffer_state->_buffer.length == 0) {
++  if (!buffer_state->_prefix && !buffer_state->_buffer.length) {
+     return;
+   }
+ 
+@@ -926,18 +930,32 @@ static void maybe_flush_text_node_buffer(GumboParser* parser) {
+          buffer_state->_type == GUMBO_NODE_CDATA);
+   GumboNode* text_node = create_node(parser, buffer_state->_type);
+   GumboText* text_node_data = &text_node->v.text;
+-  text_node_data->text =
+-      gumbo_string_buffer_to_string(parser, &buffer_state->_buffer);
++  const size_t prefix = buffer_state->_prefix;
++  GumboStringBuffer* tail = &buffer_state->_buffer;
++  const size_t length = prefix + tail->length;
+   text_node_data->original_text.data = buffer_state->_start_original_text;
+   text_node_data->original_text.length =
+       state->_current_token->original_text.data -
+       buffer_state->_start_original_text;
+   text_node_data->start_pos = buffer_state->_start_position;
+ 
+-  gumbo_debug("Flushing text node buffer of %.*s.\n",
+-      (int) buffer_state->_buffer.length, buffer_state->_buffer.data);
+-
+   InsertionLocation location = get_appropriate_insertion_location(parser, NULL);
++  // Raw text is consumed once as the only child of these elements. Require
++  // a byte-for-byte match over the complete source range before borrowing.
++  if (parser->_options->borrow_raw_text && prefix >= 65536 && !tail->length &&
++      prefix == text_node_data->original_text.length &&
++      node_tag_in_set(location.target, (gumbo_tagset){TAG(STYLE), TAG(SCRIPT)})) {
++    text_node_data->text = NULL;
++  } else {
++    char* data = gumbo_parser_allocate(parser, length + 1);
++    if (prefix) memcpy(data, buffer_state->_start_original_text, prefix);
++    memcpy(data + prefix, tail->data, tail->length);
++    data[length] = '\0';
++    text_node_data->text = data;
++  }
++  gumbo_debug("Flushing text node buffer of %.*s.\n", (int) length,
++      text_node_data->text ? text_node_data->text : text_node_data->original_text.data);
++
+   GumboNode* prev = NULL;
+   if (location.target->type == GUMBO_NODE_ELEMENT ||
+       location.target->type == GUMBO_NODE_TEMPLATE) {
+@@ -953,12 +971,13 @@ static void maybe_flush_text_node_buffer(GumboParser* parser) {
+       (text_node->type == GUMBO_NODE_TEXT ||
+        text_node->type == GUMBO_NODE_WHITESPACE)) {
+     GumboText* prev_data = &prev->v.text;
+-    size_t prev_length = strlen(prev_data->text);
+-    size_t added_length = strlen(text_node_data->text);
+-    char* merged = gumbo_parser_allocate(parser, prev_length + added_length + 1);
+-    memcpy(merged, prev_data->text, prev_length);
+-    memcpy(merged + prev_length, text_node_data->text, added_length + 1);
+-    gumbo_parser_deallocate(parser, (void*) prev_data->text);
++    const size_t prev_length = prev_data->text ? strlen(prev_data->text) : prev_data->original_text.length;
++    char* merged = gumbo_parser_allocate(parser, prev_length + length + 1);
++    memcpy(merged, prev_data->text ? prev_data->text : prev_data->original_text.data, prev_length);
++    memcpy(merged + prev_length, text_node_data->text ? text_node_data->text :
++        text_node_data->original_text.data, length);
++    merged[prev_length + length] = '\0';
++    if (prev_data->text) gumbo_parser_deallocate(parser, (void*) prev_data->text);
+     prev_data->text = merged;
+     if (text_node->type == GUMBO_NODE_TEXT) {
+       prev->type = GUMBO_NODE_TEXT;
+@@ -972,7 +991,8 @@ static void maybe_flush_text_node_buffer(GumboParser* parser) {
+     insert_node(parser, text_node, location);
+   }
+ 
+-  gumbo_string_buffer_clear(parser, &buffer_state->_buffer);
++  buffer_state->_prefix = 0;
++  gumbo_string_buffer_clear(parser, tail);
+   buffer_state->_type = GUMBO_NODE_WHITESPACE;
+   assert(buffer_state->_buffer.length == 0);
+ }
+@@ -999,8 +1019,7 @@ static GumboNode* clone_node_recursively(GumboParser* parser, const GumboNode* s
+       GumboNode* t = create_node(parser, src->type);
+       const char* s = src->v.text.text;
+       t->v.text.text = s ? gumbo_copy_stringz(parser, s) : NULL;
+-      t->v.text.original_text.data = NULL;
+-      t->v.text.original_text.length = 0;
++      t->v.text.original_text = s ? kGumboEmptyString : src->v.text.original_text;
+       t->v.text.start_pos = src->v.text.start_pos;
+       return t;
+     }
+@@ -1346,7 +1365,7 @@ static void insert_text_token(GumboParser* parser, GumboToken* token) {
+          token->type == GUMBO_TOKEN_CHARACTER ||
+          token->type == GUMBO_TOKEN_NULL || token->type == GUMBO_TOKEN_CDATA);
+   TextNodeBufferState* buffer_state = &parser->_parser_state->_text_node;
+-  if (buffer_state->_buffer.length == 0) {
++  if (!buffer_state->_prefix && !buffer_state->_buffer.length) {
+     // Initialize position fields.
+     buffer_state->_start_original_text = token->original_text.data;
+     buffer_state->_start_position = token->position;
+@@ -2696,7 +2715,7 @@ static void destroy_node(GumboParser* parser, GumboNode* node) {
+     case GUMBO_NODE_COMMENT:
+     case GUMBO_NODE_WHITESPACE:
+     case GUMBO_NODE_PROCESSING_INSTRUCTION:
+-      gumbo_parser_deallocate(parser, (void*) node->v.text.text);
++      if (node->v.text.text) gumbo_parser_deallocate(parser, (void*) node->v.text.text);
+       break;
+   }
+   gumbo_parser_deallocate(parser, node);
+@@ -3405,13 +3424,27 @@ static bool handle_in_body(GumboParser* parser, GumboToken* token) {
+ static bool handle_text(GumboParser* parser, GumboToken* token) {
+   if (token->type == GUMBO_TOKEN_CHARACTER ||
+       token->type == GUMBO_TOKEN_WHITESPACE) {
+-    insert_text_token(parser, token);
+-    // The first non-space character already classified the text node. Batch
+-    // more characters without changing the treatment of all-whitespace nodes.
+     TextNodeBufferState* text = &parser->_parser_state->_text_node;
++    GumboStringBuffer* tail = &text->_buffer;
++    const bool contiguous = !tail->length;
++    insert_text_token(parser, token);
++    // Compare the actual decoded character. CRLF, entities, replacement
++    // characters and tokenizer lookahead can change the bytes or the span.
++    if (contiguous && token->original_text.length == tail->length &&
++        token->original_text.data == text->_start_original_text + text->_prefix &&
++        !memcmp(token->original_text.data, tail->data, tail->length)) {
++      text->_prefix += tail->length;
++      tail->length = 0;
++    }
++    // The first non-space character already classified the text node.
+     if (text->_type == GUMBO_NODE_TEXT) {
+       GumboStringPiece span = gumbo_lex_raw_run(parser);
+-      if (span.length) gumbo_string_buffer_append_string(parser, &span, &text->_buffer);
++      if (span.length) {
++        if (!tail->length && span.data == text->_start_original_text + text->_prefix)
++          text->_prefix += span.length;
++        else
++          gumbo_string_buffer_append_string(parser, &span, tail);
++      }
+     }
+   } else {
+     // We provide only bare-bones script handling that doesn't involve any of

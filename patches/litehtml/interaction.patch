@@ -1,0 +1,304 @@
+diff --git a/src/style.cpp b/src/style.cpp
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1,4 +1,5 @@
+ #include "css_values.h"
++#include "css_interaction.h"
+ #include "css_motion.h"
+ #include "gradient.h"
+ #include "html.h"
+@@ -70,7 +71,7 @@
+                     return direction == css_direction_rtl ? property.start : property.end;
+                 }
+             }
+-            return name;
++            return name > _text_shadow_ ? logical_interaction(name, direction == css_direction_rtl) : name;
+         }
+ 
+         string_id logical_property_alias(string_id name)
+@@ -1379,6 +1380,11 @@
+         if(value.empty() && _s(name).substr(0, 2) != "--")
+         {
+             return;
++        }
++
++        if(interaction_property_index(name) >= 0)
++        {
++            return parse_interaction(name, value, important, vars != var_check::none, container);
+         }
+ 
+         if(name > _text_shadow_)
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -132,6 +132,7 @@
+         void subst_vars(const html_tag* el);
+ 
+       private:
++        void parse_interaction(string_id, const css_token_vector&, bool, bool, document_container*);
+         void inherit_property(string_id name, bool important);
+ 
+         void parse_background(const css_token_vector& tokens, const std::string& baseurl, bool important,
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -93,6 +93,11 @@
+                   const std::shared_ptr<render_item>& ri) override;
+         void draw_background(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, const clipping* clip_chain,
+                              const std::shared_ptr<render_item>& ri) override;
++
++        const property_value* specified_property(string_id name) const
++        {
++            return m_style.find_property(name, m_css->get_direction());
++        }
+ 
+         template <class Type>
+         const Type& get_property(string_id name, bool inherited, const Type& default_value,
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -971,12 +971,7 @@
+             return uses_element_overflow() && !src_el()->is_replaced() &&
+                    (is_scrollable_overflow(css().get_overflow_x()) || is_scrollable_overflow(css().get_overflow_y()));
+         }
+-        position overflow_clip_box() const
+-        {
+-            auto box  = m_pos;
+-            box      += m_padding;
+-            return box;
+-        }
++        position overflow_clip_box() const;
+         bool inside_overflow_clip(const position& box, pixel_t x, pixel_t y) const
+         {
+             return (!clips_overflow_x() || (x >= box.left() && x < box.right())) &&
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -1,4 +1,5 @@
+ #include "render_item.h"
++#include "css_interaction.h"
+ #include "css_values.h"
+ #include "document.h"
+ #include "document_container.h"
+@@ -1894,6 +1895,15 @@
+     }
+ }
+ 
++litehtml::position litehtml::render_item::overflow_clip_box() const
++{
++    auto box = m_pos;
++    box += m_padding;
++    if(css().get_overflow_x() == overflow_clip || css().get_overflow_y() == overflow_clip)
++        expand_overflow_clip(src_el().get(), box, m_padding, m_borders);
++    return box;
++}
++
+ const litehtml::clipping* litehtml::render_item::make_children_clipping(pixel_t x, pixel_t y,
+                                                                         const clipping* cur_clipping,
+                                                                         clipping&       own_clipping) const
+@@ -1912,10 +1922,11 @@
+     border_radiuses bdr_radius{};
+     if(clip_x && clip_y)
+     {
+-        position border_box  = clip_box;
+-        border_box          += m_borders;
+-        bdr_radius           = css().get_borders().radius.calc_percents(border_box.width, border_box.height);
+-        bdr_radius          -= m_borders;
++        position border_box = m_pos;
++        border_box += m_padding;
++        border_box += m_borders;
++        bdr_radius = css().get_borders().radius.calc_percents(border_box.width, border_box.height);
++        bdr_radius -= m_borders;
+     }
+ 
+     own_clipping = clipping(clip_box, bdr_radius, cur_clipping, clip_x, clip_y);
+@@ -2146,7 +2157,7 @@
+                                                                    client_y, check);
+                                     if(!ret && el->is_point_inside(client_x, client_y))
+                                     {
+-                                        if(!check || check(el))
++                                        if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+                                         {
+                                             ret = el->src_el();
+                                         }
+@@ -2158,7 +2169,7 @@
+                                     if(!ret && el->is_point_inside(el_pos.x, el_pos.y) &&
+                                        el->is_point_visible(doc_x, doc_y, client_x, client_y))
+                                     {
+-                                        if(!check || check(el))
++                                        if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+                                         {
+                                             ret = el->src_el();
+                                         }
+@@ -2198,7 +2209,7 @@
+                         ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, check);
+                         if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                         {
+-                            if(!check || check(el))
++                            if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+                             {
+                                 ret = el->src_el();
+                             }
+@@ -2211,7 +2222,7 @@
+ 
+                         if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
+                         {
+-                            if(!check || check(el))
++                            if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+                             {
+                                 ret = el->src_el();
+                             }
+@@ -2226,7 +2237,8 @@
+                 {
+                     ret = el->get_element_by_point(el_pos.x, el_pos.y, client_x, client_y, doc_x, doc_y, check);
+ 
+-                    if(!ret && el->is_point_inside(el_pos.x, el_pos.y))
++                    if(!ret && el->is_point_inside(el_pos.x, el_pos.y) && accepts_pointer(el->src_el().get()) &&
++                       (!check || check(el)))
+                     {
+                         ret = el->src_el();
+                     }
+@@ -2322,7 +2334,7 @@
+                 if(!ret && el->is_point_inside(el_pos.x, el_pos.y) &&
+                    el->is_point_visible(doc_x, doc_y, client_x, client_y))
+                 {
+-                    if(!check || check(el))
++                    if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+                     {
+                         ret = el->src_el();
+                     }
+@@ -2331,7 +2343,7 @@
+ 
+             if(check_inline_self && !ret && el->is_point_inside(el_pos.x, el_pos.y))
+             {
+-                if(!check || check(el))
++                if(accepts_pointer(el->src_el().get()) && (!check || check(el)))
+                 {
+                     ret = el->src_el();
+                 }
+@@ -2432,7 +2444,7 @@
+     {
+         if(is_point_inside(client_x, client_y))
+         {
+-            if(!check || check(this->shared_from_this()))
++            if(accepts_pointer(src_el().get()) && (!check || check(this->shared_from_this())))
+             {
+                 ret = src_el();
+             }
+@@ -2441,7 +2453,7 @@
+     {
+         if(is_point_inside(x, y) && is_point_visible(doc_x, doc_y, client_x, client_y))
+         {
+-            if(!check || check(this->shared_from_this()))
++            if(accepts_pointer(src_el().get()) && (!check || check(this->shared_from_this())))
+             {
+                 ret = src_el();
+             }
+diff --git a/src/document.cpp b/src/document.cpp
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -1,4 +1,5 @@
+ #include "html.h"
++#include "css_interaction.h"
+ #include "document.h"
+ #include "document_container.h"
+ #include "el_anchor.h"
+@@ -1151,7 +1152,7 @@
+ 
+     bool document::is_selectable_word(const std::shared_ptr<element>& el)
+     {
+-        return el && el->is_text() && !el->is_space() && !el->is_break();
++        return el && el->is_text() && !el->is_space() && !el->is_break() && !selection_boundary(el.get(), "none");
+     }
+ 
+     void document::collect_text_elements(const std::shared_ptr<element>&        root,
+@@ -1162,7 +1163,7 @@
+             return;
+         }
+         walk_text_elements(root, [&texts](const std::shared_ptr<element>& el) {
+-            if(!el->is_break())
++            if(!el->is_break() && !selection_boundary(el.get(), "none"))
+             {
+                 texts.push_back(el);
+             }
+@@ -1378,6 +1379,17 @@
+         {
+             std::swap(first, last);
+         }
++        const auto* limit = selection_boundary(anchor.get(), "contain");
++        if(limit)
++        {
++            while(first < last && selection_boundary(texts[first].get(), "contain") != limit) ++first;
++            while(last > first && selection_boundary(texts[last].get(), "contain") != limit) --last;
++        }
++        // A selection touching either end of an atomic element covers its entire text.
++        if(const auto* group = selection_boundary(texts[first].get(), "all"))
++            while(first && selection_boundary(texts[first-1].get(), "all") == group) --first;
++        if(const auto* group = selection_boundary(texts[last].get(), "all"))
++            while(last + 1 < texts.size() && selection_boundary(texts[last+1].get(), "all") == group) ++last;
+         if(!set_selection_range(texts, first, last, redraw_box))
+         {
+             return false;
+diff --git a/src/el_input.cpp b/src/el_input.cpp
+--- a/src/el_input.cpp
++++ b/src/el_input.cpp
+@@ -1,4 +1,5 @@
+ #include "el_input.h"
++#include "css_interaction.h"
+ #include "control_text_layout.h"
+ #include "document.h"
+ #include "document_container.h"
+@@ -691,7 +692,8 @@
+         if(focused && data.caret_visible)
+         {
+             position caret(pos.x + caret_x - m_text_scroll, text_y, 1_px, line_h);
+-            fill_rect(hdc, caret, color, &text_clipping);
++            const auto ink = shape_caret(this, caret, color);
++            fill_rect(hdc, caret, ink, &text_clipping);
+         }
+     }
+ 
+@@ -720,7 +722,14 @@
+         }
+         auto*    container = get_document()->container();
+         clipping checkbox_clipping(pos, border_radiuses{}, clip_chain);
+-        container->draw_checkbox_marker(hdc, pos, web_color(255, 255, 255), &checkbox_clipping);
++        auto tick = web_color::white;
++        if(interaction_value(this, Interaction::accent_color))
++        {
++            const auto accent = interaction_color(this, Interaction::accent_color, css().get_color());
++            fill_rect(hdc, pos, accent, &checkbox_clipping);
++            if(accent.red * 299 + accent.green * 587 + accent.blue * 114 > 155000) tick = web_color::black;
++        }
++        container->draw_checkbox_marker(hdc, pos, tick, &checkbox_clipping);
+     }
+ 
+     void el_input::draw_radio(uint_ptr hdc, const position& pos, const clipping* clip_chain)
+@@ -741,7 +750,7 @@
+         layer.border_radius.top_right_x = layer.border_radius.top_right_y = radius;
+         layer.border_radius.bottom_right_x = layer.border_radius.bottom_right_y = radius;
+         layer.border_radius.bottom_left_x = layer.border_radius.bottom_left_y = radius;
+-        get_document()->container()->draw_solid_fill(hdc, layer, web_color(11, 94, 215), clip_chain);
++        get_document()->container()->draw_solid_fill(hdc, layer, interaction_color(this, Interaction::accent_color, web_color(11, 94, 215)), clip_chain);
+     }
+ 
+     void el_input::draw_image(uint_ptr hdc, const position& pos, const std::shared_ptr<render_item>& ri,
+diff --git a/src/el_textarea.cpp b/src/el_textarea.cpp
+--- a/src/el_textarea.cpp
++++ b/src/el_textarea.cpp
+@@ -1,4 +1,5 @@
+ #include "el_textarea.h"
++#include "css_interaction.h"
+ #include "control_text_layout.h"
+ #include "document.h"
+ #include "document_container.h"
+@@ -335,7 +336,8 @@
+             if(y < pos.bottom())
+             {
+                 position caret_pos(pos.x + caret.x, y, 1_px, line_h);
+-                fill_rect(hdc, caret_pos, color, &text_clipping);
++                const auto ink = shape_caret(this, caret_pos, color);
++                fill_rect(hdc, caret_pos, ink, &text_clipping);
+             }
+         }
+     }

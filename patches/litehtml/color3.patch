@@ -1,0 +1,16 @@
+diff --git a/src/web_color.cpp b/src/web_color.cpp
+index e1f047e..9dc9722 100644
+--- a/src/web_color.cpp
++++ b/src/web_color.cpp
+@@ -475,6 +475,11 @@ namespace litehtml
+         // no percent calculation needed for sat and lit because 0% ~ 0, 100% ~ 100
+         float sat = s.val();
+         float lit = l.val();
++        // A finite angle token can overflow to infinity during unit conversion.
++        if(!std::isfinite(hue) || !std::isfinite(sat) || !std::isfinite(lit))
++        {
++            return false;
++        }
+         // For historical reasons, if the saturation is less than 0% it is clamped to 0% at parsed-value time, before
+         // being converted to an sRGB color.
+         if(sat < 0)

@@ -1,0 +1,303 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -487,14 +487,12 @@
+        later set. Cleared when the var_ref is detached; the ref is released on
+        detach/free. */
+     uint8_t is_coro;
++    uint16_t var_ref_idx; /* slot in JSStackFrame.var_refs[] while open */
+     JSValue *pvalue; /* pointer to the value, either on the stack or
+                         to 'value' */
+     union {
+         JSValue value; /* used when is_detached = true */
+-        struct {
+-            uint16_t var_ref_idx; /* index in JSStackFrame.var_refs[] */
+-            JSStackFrame *stack_frame;
+-        }; /* used when is_detached = false */
++        JSStackFrame *stack_frame; /* used when is_detached = false */
+     };
+ } JSVarRef;
+ 
+@@ -1153,6 +1151,7 @@
+     uint8_t is_constructor : 1; /* true if object is a constructor function */
+     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable */
+     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
++    uint8_t inline_props : 1; /* ordinary properties stored in u.small */
+     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
+     uint16_t class_id; /* see JS_CLASS_x */
+     /* byte offsets: 16/24 */
+@@ -1162,6 +1161,7 @@
+     JSWeakRefRecord *first_weak_ref;
+     /* byte offsets: 28/48 */
+     union {
++        JSProperty small[3 * sizeof(void *) / sizeof(JSProperty)]; /* JS_CLASS_OBJECT */
+         void *opaque;
+         struct JSBoundFunction *bound_function; /* JS_CLASS_BOUND_FUNCTION */
+         struct JSCFunctionDataRecord *c_function_data_record; /* JS_CLASS_C_FUNCTION_DATA */
+@@ -5861,6 +5861,23 @@
+ }
+ 
+ /* make space to hold at least 'count' properties */
++/* Small ordinary objects have no class payload. Copy only populated slots
++   when a larger shape finally needs separate storage. */
++static JSProperty *resize_object_slots(JSContext *ctx, JSObject *p, uint32_t count)
++{
++    JSProperty *slots;
++    if (!p->inline_props)
++        return js_realloc(ctx, p->prop, sizeof(*slots) * count);
++    if (count <= countof(p->u.small))
++        return p->prop;
++    slots = js_malloc(ctx, sizeof(*slots) * count);
++    if (slots) {
++        memcpy(slots, p->prop, sizeof(*slots) * p->shape->prop_count);
++        p->inline_props = false;
++    }
++    return slots;
++}
++
+ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
+                                        JSObject *p, uint32_t count)
+ {
+@@ -5876,7 +5893,7 @@
+        in case of memory allocation failure */
+     if (p) {
+         JSProperty *new_prop;
+-        new_prop = js_realloc(ctx, p->prop, sizeof(new_prop[0]) * new_size);
++        new_prop = resize_object_slots(ctx, p, new_size);
+         if (unlikely(!new_prop))
+             return -1;
+         p->prop = new_prop;
+@@ -6004,7 +6021,7 @@
+     js_free(ctx, get_alloc_from_shape(old_sh));
+ 
+     /* reduce the size of the object properties */
+-    new_prop = js_realloc(ctx, p->prop, sizeof(new_prop[0]) * new_size);
++    new_prop = resize_object_slots(ctx, p, new_size);
+     if (new_prop)
+         p->prop = new_prop;
+     return 0;
+@@ -6152,14 +6169,18 @@
+ 
+ /* 'props[]' is used to initialized the object properties. The number
+    of elements depends on the shape. */
+-static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID class_id,
+-                                     JSProperty *props)
++static JSValue new_object_with_captures(JSContext *ctx, JSShape *sh, JSClassID class_id,
++                                        JSProperty *props, uint32_t captures)
+ {
+     JSObject *p;
+     int i;
+ 
+-    js_trigger_gc(ctx->rt, sizeof(JSObject) + sizeof(JSProperty) * sh->prop_size);
+-    p = js_malloc(ctx, sizeof(JSObject));
++    /* A closure's reference vector never grows. Both the compiler and
++       bytecode reader bound the number of captures. */
++    bool inlined = class_id == JS_CLASS_OBJECT && sh->prop_size <= countof(p->u.small);
++    size_t bytes = sizeof(*p) + sizeof(JSVarRef *) * (size_t)captures;
++    js_trigger_gc(ctx->rt, bytes + (inlined ? 0 : sizeof(JSProperty) * sh->prop_size));
++    p = js_malloc(ctx, bytes);
+     if (unlikely(!p))
+         goto fail;
+     p->class_id = class_id;
+@@ -6175,7 +6196,8 @@
+     p->first_weak_ref = NULL;
+     p->u.opaque = NULL;
+     p->shape = sh;
+-    p->prop = js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
++    p->inline_props = inlined;
++    p->prop = inlined ? p->u.small : js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
+     if (unlikely(!p->prop)) {
+         js_free(ctx, p);
+     fail:
+@@ -6271,9 +6293,14 @@
+     return JS_MKPTR(JS_TAG_OBJECT, p);
+ }
+ 
+-/* WARNING: proto must be an object or JS_NULL */
+-JSValue JS_NewObjectProtoClass(JSContext *ctx, JSValueConst proto_val,
+-                               JSClassID class_id)
++static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID class_id,
++                                     JSProperty *props)
++{
++    return new_object_with_captures(ctx, sh, class_id, props, 0);
++}
++
++static JSValue new_object_proto_class(JSContext *ctx, JSValueConst proto_val,
++                                      JSClassID class_id, uint32_t captures)
+ {
+     JSShape *sh;
+     JSObject *proto;
+@@ -6287,7 +6314,14 @@
+         if (!sh)
+             return JS_EXCEPTION;
+     }
+-    return JS_NewObjectFromShape(ctx, sh, class_id, NULL);
++    return new_object_with_captures(ctx, sh, class_id, NULL, captures);
++}
++
++/* WARNING: proto must be an object or JS_NULL */
++JSValue JS_NewObjectProtoClass(JSContext *ctx, JSValueConst proto_val,
++                               JSClassID class_id)
++{
++    return new_object_proto_class(ctx, proto_val, class_id, 0);
+ }
+ 
+ /* WARNING: the shape is not hashed. It is used for objects where
+@@ -7005,7 +7039,7 @@
+         if (var_refs) {
+             for(i = 0; i < b->closure_var_count; i++)
+                 free_var_ref(rt, var_refs[i]);
+-            js_free_rt(rt, var_refs);
++            /* The vector itself follows the function object. */
+         }
+         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+     }
+@@ -7100,7 +7134,8 @@
+         free_property(rt, &p->prop[i], pr->flags);
+         pr++;
+     }
+-    js_free_rt(rt, p->prop);
++    if (!p->inline_props)
++        js_free_rt(rt, p->prop);
+     /* as an optimization we destroy the shape immediately without
+        putting it in gc_zero_ref_count_list */
+     js_free_shape(rt, sh);
+@@ -7696,8 +7731,10 @@
+         sh = p->shape;
+         s->obj_count++;
+         if (p->prop) {
+-            s->memory_used_count++;
+-            s->prop_size += sh->prop_size * sizeof(*p->prop);
++            if (!p->inline_props) {
++                s->memory_used_count++;
++                s->prop_size += sh->prop_size * sizeof(*p->prop);
++            }
+             s->prop_count += sh->prop_count;
+             prs = get_shape_prop(sh);
+             for(i = 0; i < sh->prop_count; i++) {
+@@ -7754,19 +7791,21 @@
+         case JS_CLASS_C_FUNCTION:        /* u.cfunc */
+             s->c_func_count++;
+             break;
++        case JS_CLASS_GENERATOR_FUNCTION:
++        case JS_CLASS_ASYNC_FUNCTION:
++        case JS_CLASS_ASYNC_GENERATOR_FUNCTION:
+         case JS_CLASS_BYTECODE_FUNCTION: /* u.func */
+             {
+                 JSFunctionBytecode *b = p->u.func.function_bytecode;
+                 JSVarRef **var_refs = p->u.func.var_refs;
+                 /* home_object: object will be accounted for in list scan */
+                 if (var_refs) {
+-                    s->memory_used_count++;
+-                    s->js_func_size += b->closure_var_count * sizeof(*var_refs);
++                    hp->js_func_size += b->closure_var_count * sizeof(*var_refs);
+                     for (i = 0; i < b->closure_var_count; i++) {
+                         if (var_refs[i]) {
+                             double ref_count = JS_REF_COUNT(var_refs[i]);
+-                            s->memory_used_count += 1 / ref_count;
+-                            s->js_func_size += sizeof(*var_refs[i]) / ref_count;
++                            hp->memory_used_count += 1 / ref_count;
++                            hp->js_func_size += sizeof(*var_refs[i]) / ref_count;
+                             /* handle non object closed values */
+                             if (var_refs[i]->pvalue == &var_refs[i]->value) {
+                                 /* potential multiple count */
+@@ -7871,7 +7910,7 @@
+             /* TODO */
+         default:
+             /* XXX: class definition should have an opaque block size */
+-            if (p->u.opaque) {
++            if (p->class_id != JS_CLASS_OBJECT && p->u.opaque) {
+                 s->memory_used_count += 1;
+             }
+             break;
+@@ -10225,8 +10264,7 @@
+             /*  the property array may need to be resized */
+             if (new_sh->prop_size != sh->prop_size) {
+                 JSProperty *new_prop;
+-                new_prop = js_realloc(ctx, p->prop, sizeof(p->prop[0]) *
+-                                      new_sh->prop_size);
++                new_prop = resize_object_slots(ctx, p, new_sh->prop_size);
+                 if (!new_prop)
+                     return NULL;
+                 p->prop = new_prop;
+@@ -12204,7 +12242,7 @@
+     p = JS_VALUE_GET_OBJ(obj);
+     if (p->class_id != class_id)
+         return NULL;
+-    return p->u.opaque;
++    return p->class_id == JS_CLASS_OBJECT ? NULL : p->u.opaque;
+ }
+ 
+ void *JS_GetOpaque2(JSContext *ctx, JSValueConst obj, JSClassID class_id)
+@@ -12225,7 +12263,7 @@
+     }
+     p = JS_VALUE_GET_OBJ(obj);
+     *class_id = p->class_id;
+-    return p->u.opaque;
++    return p->class_id == JS_CLASS_OBJECT ? NULL : p->u.opaque;
+ }
+ 
+ static JSValue JS_ToPrimitiveFree(JSContext *ctx, JSValue val, int hint)
+@@ -17666,9 +17704,9 @@
+     p->u.func.home_object = NULL;
+     p->u.func.var_refs = NULL;
+     if (b->closure_var_count) {
+-        var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
+-        if (!var_refs)
+-            goto fail;
++        var_refs = (JSVarRef **)(p + 1);
++        /* Marking and partial finalization must see NULL for unbound slots. */
++        memset(var_refs, 0, sizeof(var_refs[0]) * b->closure_var_count);
+         p->u.func.var_refs = var_refs;
+         for(i = 0; i < b->closure_var_count; i++) {
+             JSClosureVar *cv = &b->closure_var[i];
+@@ -17737,7 +17775,9 @@
+     JSAtom name_atom;
+ 
+     b = JS_VALUE_GET_PTR(bfunc);
+-    func_obj = JS_NewObjectClass(ctx, func_kind_to_class_id[b->func_kind]);
++    JSClassID class_id = func_kind_to_class_id[b->func_kind];
++    func_obj = new_object_proto_class(ctx, ctx->class_proto[class_id], class_id,
++                                      b->closure_var_count);
+     if (JS_IsException(func_obj)) {
+         JS_FreeValue(ctx, bfunc);
+         return JS_EXCEPTION;
+@@ -17825,8 +17865,8 @@
+ 
+     b = JS_VALUE_GET_PTR(bfunc);
+     assert(b->func_kind == JS_FUNC_NORMAL);
+-    ctor = JS_NewObjectProtoClass(ctx, parent_class,
+-                                  JS_CLASS_BYTECODE_FUNCTION);
++    ctor = new_object_proto_class(ctx, parent_class, JS_CLASS_BYTECODE_FUNCTION,
++                                  b->closure_var_count);
+     if (JS_IsException(ctor))
+         goto fail;
+     ctor = js_closure2(ctx, ctor, b, cur_var_refs, sf);
+@@ -31584,12 +31624,11 @@
+     JSObject *p;
+ 
+     bfunc = m->func_obj;
+-    func_obj = JS_NewObjectProtoClass(ctx, ctx->function_proto,
+-                                      JS_CLASS_BYTECODE_FUNCTION);
+-
++    b = JS_VALUE_GET_PTR(bfunc);
++    func_obj = new_object_proto_class(ctx, ctx->function_proto,
++                                      JS_CLASS_BYTECODE_FUNCTION, b->closure_var_count);
+     if (JS_IsException(func_obj))
+         return -1;
+-    b = JS_VALUE_GET_PTR(bfunc);
+ 
+     p = JS_VALUE_GET_OBJ(func_obj);
+     p->u.func.function_bytecode = b;
+@@ -31597,9 +31636,9 @@
+     p->u.func.home_object = NULL;
+     p->u.func.var_refs = NULL;
+     if (b->closure_var_count) {
+-        var_refs = js_mallocz(ctx, sizeof(var_refs[0]) * b->closure_var_count);
+-        if (!var_refs)
+-            goto fail;
++        var_refs = (JSVarRef **)(p + 1);
++        /* Marking and partial finalization must see NULL for unbound slots. */
++        memset(var_refs, 0, sizeof(var_refs[0]) * b->closure_var_count);
+         p->u.func.var_refs = var_refs;
+ 
+         /* create the global variables. The other variables are

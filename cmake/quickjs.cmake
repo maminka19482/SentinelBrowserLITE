@@ -1,0 +1,35 @@
+# Build only the changed translation unit from a staged copy of the pinned
+# release. Keep the upstream directory pristine, including across reconfigures.
+find_package(Git REQUIRED)
+set(qjs_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/shared_source.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/compile_interrupts.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/line_tables.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/module_specifiers.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/compact_jumps.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/scan_module.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/declaration_index.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/pass_interrupts.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/lazy_catch_table.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/packed_locations.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/compiler_buffers.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/values_x64.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/property_slots.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/object_storage.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/shared_function_slots.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${qjs_patches})
+set(qjs_stage "${CMAKE_BINARY_DIR}/quickjs-src")
+file(MAKE_DIRECTORY "${qjs_stage}/patch")
+foreach(file quickjs.c quickjs-opcode.h quickjs.h)
+    configure_file("${qjs_dir}/${file}" "${qjs_stage}/patch/${file}" COPYONLY)
+endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${qjs_stage}"
+    "${GIT_EXECUTABLE}" -c core.autocrlf=false apply --whitespace=nowarn ${qjs_patches}
+    WORKING_DIRECTORY "${qjs_stage}/patch" COMMAND_ERROR_IS_FATAL ANY)
+foreach(file quickjs.c quickjs-opcode.h quickjs.h)
+    file(COPY_FILE "${qjs_stage}/patch/${file}" "${qjs_stage}/${file}" ONLY_IF_DIFFERENT)
+endforeach()
+set_source_files_properties("${qjs_dir}/quickjs.c" TARGET_DIRECTORY qjs PROPERTIES HEADER_FILE_ONLY ON)
+target_sources(qjs PRIVATE "${qjs_stage}/quickjs.c")
+
+# All consumers must see the same JSValue representation as quickjs.c.
+target_include_directories(qjs BEFORE PUBLIC "${qjs_stage}")

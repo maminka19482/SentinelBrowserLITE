@@ -1,0 +1,145 @@
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 2e2b770..862a7c9 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -138,7 +138,7 @@ namespace litehtml
+         // An unresolved value can depend on the target's own attributes,
+         // sibling index, or per-element random seed even with equal parents.
+         size_t property_count() const { return m_properties.size(); }
+-        bool element_dependent() const;
++        bool element_dependent(bool& inherited) const;
+         bool has_substitutions() const;
+         void subst_vars(const html_tag* el);
+ 
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 684f614..e5eeb8a 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -561,6 +561,7 @@ namespace litehtml
+         m_text_css.reset();
+         auto ancestor = parent();
+         auto* pass = doc->sharing;
++        style_sharing::scope dependencies(pass);
+         if(pass)
+         {
+             pass->share(m_used_styles);
+@@ -2238,8 +2239,9 @@ namespace litehtml
+         bool changed = false;
+         for(auto* rules : {&m_used_styles, &m_selection_used_styles})
+         {
+-            if(!rules->read().empty()) for(auto& rule : rules->write())
++            for(size_t i = 0; i < rules->read().size(); ++i)
+             {
++                const auto& rule = rules->read()[i];
+                 const auto& selector = *rule.m_selector;
+                 if(!selector.m_container_query) continue;
+                 const auto& attrs = selector.m_right.m_attrs;
+@@ -2248,8 +2250,11 @@ namespace litehtml
+                 });
+                 const bool matches = selector.is_media_valid() &&
+                     matches_container_query(*selector.m_container_query, *this, pseudo);
+-                changed |= rule.m_query_matches != matches;
+-                rule.m_query_matches = matches;
++                if(rule.m_query_matches != matches)
++                {
++                    rules->write()[i].m_query_matches = matches;
++                    changed = true;
++                }
+             }
+         }
+         return changed;
+@@ -2279,16 +2284,14 @@ namespace litehtml
+             }
+         };
+ 
+-        size_t used_index = 0;
+-        if(!m_used_styles.read().empty()) for(auto& usel : m_used_styles.write())
++        for(size_t i = 0; i < m_used_styles.read().size(); ++i)
+         {
+-            if(!hints_applied && used_index == m_extra->hints_position)
++            const auto& usel = m_used_styles.read()[i];
++            if(!hints_applied && i == m_extra->hints_position)
+             {
+                 apply_hints();
+             }
+-            ++used_index;
+-
+-            usel.m_used = false;
++            bool used = false;
+ 
+             if(usel.m_query_matches && usel.m_selector->is_media_valid())
+             {
+@@ -2301,7 +2304,7 @@ namespace litehtml
+                         if(!(apply & select_match_pseudo_class) || select(*usel.m_selector, true))
+                         {
+                             apply_placeholder_style(*usel.m_selector->m_style);
+-                            usel.m_used = true;
++                            used = true;
+                         }
+                     } else if(apply & select_match_pseudo_class)
+                     {
+@@ -2314,7 +2317,7 @@ namespace litehtml
+                                 {
+                                     el->add_style(*usel.m_selector->m_style);
+                                 }
+-                                usel.m_used = true;
++                                used = true;
+                             } else if(apply & select_match_with_before)
+                             {
+                                 element::ptr el = get_element_before(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
+@@ -2322,11 +2325,11 @@ namespace litehtml
+                                 {
+                                     el->add_style(*usel.m_selector->m_style);
+                                 }
+-                                usel.m_used = true;
++                                used = true;
+                             } else
+                             {
+                                 add_style(*usel.m_selector->m_style);
+-                                usel.m_used = true;
++                                used = true;
+                             }
+                         }
+                     } else if(apply & select_match_with_after)
+@@ -2336,7 +2339,7 @@ namespace litehtml
+                         {
+                             el->add_style(*usel.m_selector->m_style);
+                         }
+-                        usel.m_used = true;
++                        used = true;
+                     } else if(apply & select_match_with_before)
+                     {
+                         element::ptr el = get_element_before(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
+@@ -2344,25 +2347,24 @@ namespace litehtml
+                         {
+                             el->add_style(*usel.m_selector->m_style);
+                         }
+-                        usel.m_used = true;
++                        used = true;
+                     } else
+                     {
+                         add_style(*usel.m_selector->m_style);
+-                        usel.m_used = true;
++                        used = true;
+                     }
+                 }
+             }
++            if(used != usel.m_used) m_used_styles.write()[i].m_used = used;
+         }
+ 
+         apply_hints();
+ 
+-        if(!m_selection_used_styles.read().empty()) for(auto& usel : m_selection_used_styles.write())
++        for(size_t i = 0; i < m_selection_used_styles.read().size(); ++i)
+         {
+-            usel.m_used = false;
+-            if(usel.m_query_matches && usel.m_selector->is_media_valid() && apply_selection_rule(*usel.m_selector))
+-            {
+-                usel.m_used = true;
+-            }
++            const auto& usel = m_selection_used_styles.read()[i];
++            bool used = usel.m_query_matches && usel.m_selector->is_media_valid() && apply_selection_rule(*usel.m_selector);
++            if(used != usel.m_used) m_selection_used_styles.write()[i].m_used = used;
+         }
+     }
+ 

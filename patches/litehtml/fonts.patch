@@ -1,0 +1,118 @@
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index ae7603f..7848969 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -131,12 +131,13 @@ namespace litehtml
+     // ==========================================================
+     // CSS Property: font-style
+     // ==========================================================
+-    inline constexpr auto font_style_strings = split_css_values<2>("normal;italic");
++    inline constexpr auto font_style_strings = split_css_values<3>("normal;italic;oblique");
+ 
+     enum font_style
+     {
+         font_style_normal,
+-        font_style_italic
++        font_style_italic,
++        font_style_oblique
+     };
+ 
+     // ==========================================================
+diff --git a/include/litehtml/font_description.h b/include/litehtml/font_description.h
+index 475b2e8..24ade0c 100644
+--- a/include/litehtml/font_description.h
++++ b/include/litehtml/font_description.h
+@@ -3,10 +3,14 @@
+ 
+ #include "css_length.h"
+ #include "web_color.h"
++#include <memory>
+ #include <string>
+ 
+ namespace litehtml
+ {
++    struct FontOptions;
++    void append_font_hash(std::string&, const FontOptions&);
++
+     struct font_description
+     {
+         std::string family;                    // Font Family
+@@ -23,6 +27,7 @@ namespace litehtml
+         std::string emphasis_style;                                  // Text emphasis style
+         web_color   emphasis_color    = web_color::current_color;    // Text emphasis color
+         int         emphasis_position = text_emphasis_position_over; // Text emphasis position
++        std::shared_ptr<const FontOptions> options;
+ 
+         std::string hash() const
+         {
+@@ -38,6 +43,7 @@ namespace litehtml
+             out += ":ephs=" + emphasis_style;
+             out += ":ephc=" + emphasis_color.to_string();
+             out += ":ephp=" + std::to_string(emphasis_position);
++            if(options) append_font_hash(out, *options);
+ 
+             return out;
+         }
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 86576de..3d6ba84 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -138,6 +138,7 @@ namespace litehtml
+ 
+       private:
+         void parse_interaction(string_id, const css_token_vector&, bool, bool, document_container*);
++        void parse_font_option(string_id, const css_token_vector&, bool, bool);
+         void inherit_property(string_id name, bool important);
+ 
+         void parse_background(const css_token_vector& tokens, const std::string& baseurl, bool important,
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 800c18e..763a687 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "css_properties.h"
++#include "css_fonts.h"
+ #include <algorithm>
+ #include <cmath>
+ #include "document.h"
+@@ -781,6 +782,7 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+     descr.emphasis_style       = m_text_emphasis_style;
+     descr.emphasis_color       = m_text_emphasis_color;
+     descr.emphasis_position    = m_text_emphasis_position;
++    compute_font_options(*el, descr);
+ 
+     m_font_description = descr;
+     m_font             = doc->get_font(descr, &m_font_metrics);
+diff --git a/src/style.cpp b/src/style.cpp
+index bfff06b..e36f1b7 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1,5 +1,6 @@
+ #include "css_values.h"
+ #include "css_interaction.h"
++#include "css_fonts.h"
+ #include "css_motion.h"
+ #include "gradient.h"
+ #include "html.h"
+@@ -1386,6 +1387,10 @@ namespace litehtml
+         {
+             return parse_interaction(name, value, important, vars != var_check::none, container);
+         }
++        if(name == _font_variant_ || font_property_index(name) >= 0)
++        {
++            return parse_font_option(name, value, important, vars != var_check::none);
++        }
+ 
+         if(name > _text_shadow_)
+         {
+@@ -4029,7 +4034,8 @@ namespace litehtml
+             }
+         }
+         add_parsed_property(_font_style_, property_value(style, important));
+-        add_parsed_property(_font_variant_, property_value(variant, important));
++        parse_font_option(_font_variant_, {css_token(IDENT, variant == font_variant_small_caps ? "small-caps" : "normal")},
++                          important, false);
+         add_parsed_property(_font_weight_, property_value(weight, important));
+         add_parsed_property(_font_size_, property_value(size, important));
+         add_parsed_property(_line_height_, property_value(line_height, important));

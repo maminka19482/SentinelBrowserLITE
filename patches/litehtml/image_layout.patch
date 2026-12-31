@@ -1,0 +1,205 @@
+diff --git a/include/litehtml/background.h b/include/litehtml/background.h
+index 0fdd265..bcf7bcf 100644
+--- a/include/litehtml/background.h
++++ b/include/litehtml/background.h
+@@ -12,6 +12,14 @@ namespace litehtml
+ {
+     class clipping;
+ 
++    enum class image_sampling { automatic, smooth, quality, crisp, pixelated };
++    struct image_metadata
++    {
++        unsigned orientation = 0; // quarter-turns clockwise, bit 2 flips horizontally after rotation
++        float    resolution  = 0; // dppx or zero for absent metadata
++        bool     vector      = false;
++    };
++
+     class background_layer
+     {
+       public:
+@@ -27,6 +35,8 @@ namespace litehtml
+         background_repeat     repeat     = background_repeat_repeat;
+         // is_root is true for root element. Container can use this flag to apply background to the top window.
+         bool is_root = false;
++        image_sampling sampling = image_sampling::automatic;
++        unsigned orientation = 0;
+ 
+         background_layer() = default;
+ 
+diff --git a/include/litehtml/document_container.h b/include/litehtml/document_container.h
+index fddf1b2..0015aba 100644
+--- a/include/litehtml/document_container.h
++++ b/include/litehtml/document_container.h
+@@ -58,6 +58,7 @@ namespace litehtml
+         virtual litehtml::uint_ptr load_image(const std::string& src, const std::string& baseurl,
+                                               bool redraw_on_ready)                                              = 0;
+         virtual void               get_image_size(litehtml::uint_ptr image_id, litehtml::size& sz)               = 0;
++        virtual image_metadata get_image_metadata(litehtml::uint_ptr) { return {}; }
+         virtual void draw_image(litehtml::uint_ptr hdc, const background_layer& layer, litehtml::uint_ptr image_id,
+                                 const litehtml::clipping* clip)                                                  = 0;
+         virtual void draw_solid_fill(litehtml::uint_ptr hdc, const background_layer& layer, const web_color& color,
+@@ -216,6 +217,12 @@ namespace litehtml
+         {
+         }
+ 
++        virtual void svg_draw_layer(uint_ptr dc, uint_ptr id, const background_layer& layer, const web_color& color,
++                                    const svg_paint& fill, const clipping* clip)
++        {
++            svg_draw(dc, id, layer.origin_box, color, fill, clip);
++        }
++
+       protected:
+         virtual ~document_container() = default;
+     };
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index fc4715e..7f2e47b 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -43,12 +43,29 @@ namespace litehtml
+         bool hanging = false, each_line = false;
+     };
+ 
++    struct object_position_value
++    {
++        css_length x{50, css_units_percentage}, y{50, css_units_percentage};
++        bool right = false, bottom = false;
++    };
++    struct object_view_value
++    {
++        enum kind { none, inset, rect, xywh } shape = none;
++        length_vector edges;
++    };
++    struct image_density
++    {
++        float resolution = 1;
++        bool metadata = false, snap = false;
++    };
++
+     struct transform_functions;
+     struct property_value
+         : variant<invalid, inherit, int, int_vector, css_length, length_vector, float, web_color, color_vector,
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+                   grid_track_list, grid_track_size, grid_line, grid_template_areas, css_quotes, svg_paint,
+-                  text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>>
++                  text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>,
++                  object_position_value, object_view_value, image_density>
+     {
+         bool                     m_important = false;
+         bool                     m_has_var   = false; // css_token_vector, parsing is delayed because of var()
+@@ -148,6 +165,7 @@ namespace litehtml
+         void parse_interaction(string_id, const css_token_vector&, bool, bool, document_container*);
+         void parse_font_option(string_id, const css_token_vector&, bool, bool);
+         void parse_text_option(string_id, const css_token_vector&, bool, bool);
++        void parse_image_option(string_id, const css_token_vector&, bool, bool);
+         void inherit_property(string_id name, bool important);
+ 
+         void parse_background(const css_token_vector& tokens, const std::string& baseurl, bool important,
+diff --git a/src/background.cpp b/src/background.cpp
+index e05dd32..3ba05cb 100644
+--- a/src/background.cpp
++++ b/src/background.cpp
+@@ -1,6 +1,7 @@
+ #include <cmath>
+ 
+ #include "background.h"
++#include "css_images.h"
+ #include "document.h"
+ #include "document_container.h"
+ #include "render_item.h"
+@@ -114,7 +115,7 @@ namespace litehtml
+             auto image_layer = get_image_layer(idx);
+             if(image_layer)
+             {
+-                auto img_size = m_image[idx].intrinsic_size(el->get_document()->container());
++                auto img_size = background_image_size(*el, image_layer->image_id, layer, m_image[idx].resolution);
+                 if(img_size.width != 0_px && img_size.height != 0_px)
+                 {
+                     litehtml::size img_new_sz    = img_size;
+diff --git a/src/el_image.cpp b/src/el_image.cpp
+index 239ad2a..d640228 100644
+--- a/src/el_image.cpp
++++ b/src/el_image.cpp
+@@ -1,4 +1,5 @@
+ #include "el_image.h"
++#include "css_images.h"
+ #include "render_image.h"
+ #include "document_container.h"
+ 
+@@ -13,7 +14,7 @@ void litehtml::el_image::get_content_size(size& sz, pixel_t /*max_width*/)
+     sz = {};
+     if(m_image_id)
+     {
+-        get_document()->container()->get_image_size(*m_image_id, sz);
++        sz = image_object(*this, *m_image_id);
+     }
+ }
+ 
+@@ -65,7 +66,9 @@ void litehtml::el_image::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position
+             layer.repeat      = background_repeat_no_repeat;
+             layer.border_radius =
+                 css().get_borders().radius.calc_percents(layer.border_box.width, layer.border_box.height);
+-            get_document()->container()->draw_image(hdc, layer, *m_image_id, clip_chain);
++            image_object(*this, *m_image_id, &layer);
++            if(layer.origin_box.width > 0_px && layer.origin_box.height > 0_px)
++                get_document()->container()->draw_image(hdc, layer, *m_image_id, clip_chain);
+         }
+     }
+ }
+diff --git a/src/el_svg.cpp b/src/el_svg.cpp
+index d799ec0..317c711 100644
+--- a/src/el_svg.cpp
++++ b/src/el_svg.cpp
+@@ -1,4 +1,5 @@
+ #include "el_svg.h"
++#include "css_images.h"
+ #include "render_image.h"
+ #include "document_container.h"
+ #include "css_parser.h"
+@@ -28,7 +29,7 @@ void litehtml::el_svg::get_content_size(size& sz, pixel_t /*max_width*/)
+     sz = {};
+     if(m_svg_id)
+     {
+-        sz = get_document()->container()->svg_size(m_svg_id);
++        sz = image_object(*this, m_svg_id, nullptr, true);
+     }
+ }
+ 
+@@ -66,6 +67,7 @@ void litehtml::el_svg::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+                             const std::shared_ptr<render_item>& ri)
+ {
+     html_tag::draw(hdc, x, y, clip, clip_chain, ri);
++    if(css().skips_contents()) return;
+     position pos  = ri->pos();
+     pos.x        += x;
+     pos.y        += y;
+@@ -83,7 +85,15 @@ void litehtml::el_svg::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+             {
+                 fill = svg_paint(color);
+             }
+-            get_document()->container()->svg_draw(hdc, m_svg_id, pos, color, fill, clip_chain);
++            background_layer layer;
++            layer.clip_box = layer.origin_box = layer.border_box = pos;
++            layer.border_box += ri->get_paddings();
++            layer.border_box += ri->get_borders();
++            layer.repeat = background_repeat_no_repeat;
++            layer.border_radius = css().get_borders().radius.calc_percents(layer.border_box.width, layer.border_box.height);
++            image_object(*this, m_svg_id, &layer, true);
++            if(layer.origin_box.width > 0_px && layer.origin_box.height > 0_px)
++                get_document()->container()->svg_draw_layer(hdc, m_svg_id, layer, color, fill, clip_chain);
+         }
+     }
+ }
+diff --git a/src/style.cpp b/src/style.cpp
+index 11429f7..804b717 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1445,6 +1445,9 @@ namespace litehtml
+         if(name > _text_shadow_)
+         {
+             const auto& key = _s(name);
++            if(is_one_of(key, "object-fit", "object-position", "object-view-box", "image-orientation",
++                         "image-resolution", "image-rendering"))
++                return parse_image_option(name, value, important, vars != var_check::none);
+             if(is_one_of(key, "break-before", "break-after", "break-inside", "page", "page-break-before",
+                          "page-break-after", "page-break-inside", "orphans", "widows"))
+             {

@@ -1,0 +1,189 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 97abbe9..2b4606a 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -431,6 +431,44 @@ namespace litehtml
+         return positions;
+     }
+ 
++    static std::optional<int> justify_position_value(const std::string& keyword)
++    {
++        if(keyword == "left") return flex_align_items_start;
++        if(keyword == "right") return flex_align_items_end;
++        return css_values(flex_align_items_strings).value_index(keyword);
++    }
++
++    static std::optional<int> parse_justify_value(string_id name, const css_token_vector& tokens)
++    {
++        if(tokens.empty() || tokens.size() > 2 || tokens[0].type != IDENT ||
++           (tokens.size() == 2 && tokens[1].type != IDENT)) return std::nullopt;
++        const bool is_items = name == _justify_items_;
++        std::string a = tokens[0].ident();
++        if(tokens.size() == 1)
++        {
++            if(a == "auto") return is_items ? std::nullopt : std::optional<int>{flex_align_items_auto};
++            if(is_items && a == "legacy") return flex_align_items_normal;
++            return justify_position_value(a);
++        }
++        std::string b = tokens[1].ident();
++        if(b == "legacy") std::swap(a, b);
++        if(b == "baseline" && is_one_of(a, "first", "last"))
++        {
++            return flex_align_items_baseline | (a == "first" ? flex_align_items_first : flex_align_items_last);
++        }
++        if(is_items && a == "legacy" && is_one_of(b, "left", "right", "center"))
++        {
++            return justify_position_value(b);
++        }
++        if(is_one_of(a, "safe", "unsafe") &&
++           (is_one_of(b, "left", "right") || css_values(self_position_strings).value_index(b).has_value()))
++        {
++            // Overflow keywords are accepted syntactically; strip the flag because layout compares base enums.
++            return justify_position_value(b);
++        }
++        return std::nullopt;
++    }
++
+     void style::add(const std::string& txt, const std::string& baseurl, document_container* container)
+     {
+         auto tokens = normalize(txt, f_componentize);
+@@ -611,6 +649,65 @@ namespace litehtml
+             return;
+         }
+ 
++        if(name > _text_shadow_)
++        {
++            const auto& key = _s(name);
++            if(is_one_of(key, "place-items", "place-self", "place-content"))
++            {
++                const auto align = key == "place-items" ? _align_items_ : key == "place-self" ? _align_self_ : _align_content_;
++                const auto justify = key == "place-items" ? _justify_items_ : key == "place-self" ? _justify_self_ : _justify_content_;
++                if(has_var(value))
++                {
++                    property_value pending(value, important, true);
++                    pending.m_var_shorthand = name;
++                    add_parsed_property(align, pending);
++                    add_parsed_property(justify, pending);
++                    return;
++                }
++                if(value.size() > 4) return;
++                if(value.size() == 1 && is_one_of(value[0].ident(), "initial", "unset"))
++                {
++                    if(align == _align_content_)
++                    {
++                        add_parsed_property(align, property_value(int(flex_align_content_normal), important));
++                        add_parsed_property(justify, property_value(int(flex_justify_content_normal), important));
++                    } else
++                    {
++                        int initial = align == _align_self_ ? flex_align_items_auto : flex_align_items_normal;
++                        add_parsed_property(align, property_value(initial, important));
++                        add_parsed_property(justify, property_value(initial, important));
++                    }
++                    return;
++                }
++                for(const auto& token : value)
++                {
++                    if(token.type != IDENT || (value.size() > 1 && token.ident() == "inherit")) return;
++                }
++                // A position can include a modifier. Validate both axes before changing either one.
++                for(size_t split = 1; split <= 2 && split <= value.size(); ++split)
++                {
++                    if(value.size() - split > 2) continue;
++                    css_token_vector first(value.begin(), value.begin() + split);
++                    css_token_vector second(value.begin() + split, value.end());
++                    style parsed;
++                    parsed.add_property(align, first, baseurl, important, container);
++                    if(!parsed.m_properties.count(align)) continue;
++                    if(second.empty() && align == _align_content_ && first.back().ident() == "baseline")
++                    {
++                        parsed.add_parsed_property(justify, property_value(int(flex_justify_content_start), important));
++                    } else
++                    {
++                        parsed.add_property(justify, second.empty() ? first : second, baseurl, important, container);
++                    }
++                    if(!parsed.m_properties.count(justify)) continue;
++                    add_parsed_property(align, parsed.m_properties.at(align));
++                    add_parsed_property(justify, parsed.m_properties.at(justify));
++                    return;
++                }
++                return;
++            }
++        }
++
+         if(has_var(value))
+         {
+             if(is_one_of(name, _grid_, _grid_template_, _grid_area_, _grid_column_, _grid_row_, _gap_, _columns_,
+@@ -768,8 +865,6 @@ namespace litehtml
+ 
+         case _flex_direction_:
+         case _flex_wrap_:
+-        case _justify_content_:
+-        case _align_content_:
+ 
+         case _caption_side_:
+         case _container_type_:
+@@ -1401,6 +1496,25 @@ namespace litehtml
+             parse_flex_flow(value, important);
+             break;
+ 
++        case _justify_content_:
++        case _align_content_:
++            if(name == _align_content_ && (ident == "baseline" ||
++               (value.size() == 2 && is_one_of(value[0].ident(), "first", "last") && value[1].ident() == "baseline")))
++            {
++                add_parsed_property(name, property_value(int(flex_align_content_start), important));
++                break;
++            }
++            if(value.size() == 2 && is_one_of(value[0].ident(), "safe", "unsafe") &&
++               is_one_of(value[1].ident(), "start", "end", "flex-start", "flex-end", "center", "left", "right"))
++            {
++                ident = value[1].ident();
++            }
++            if(auto index = m_valid_values.at(name).value_index(ident); index.has_value())
++            {
++                add_parsed_property(name, property_value(*index, important));
++            }
++            break;
++
+         case _align_items_:
+         case _align_self_:
+             parse_align_self(name, value, important);
+@@ -1408,11 +1522,8 @@ namespace litehtml
+ 
+         case _justify_items_:
+         case _justify_self_:
+-            if(is_one_of(ident, "normal", "stretch", "start", "end", "self-start", "self-end", "flex-start", "flex-end",
+-                         "center") ||
+-               (name == _justify_self_ && ident == "auto"))
++            if(auto index = parse_justify_value(name, value))
+             {
+-                auto index = css_values(flex_align_items_strings).value_index(ident);
+                 add_parsed_property(name, property_value(*index, important));
+             }
+             break;
+@@ -3419,10 +3530,6 @@ namespace litehtml
+ 
+         std::string b = tokens[1].ident();
+ 
+-        if(a == "baseline")
+-        {
+-            std::swap(a, b);
+-        }
+         if(b == "baseline" && is_one_of(a, "first", "last"))
+         {
+             int idx = flex_align_items_baseline | (a == "first" ? flex_align_items_first : flex_align_items_last);
+@@ -3431,11 +3538,10 @@ namespace litehtml
+         }
+ 
+         // <overflow-position> <self-position>
+-        auto idx = css_values(self_position_strings).value_index(b);
+-        if(idx.has_value() && is_one_of(a, "safe", "unsafe"))
++        if(css_values(self_position_strings).value_index(b).has_value() && is_one_of(a, "safe", "unsafe"))
+         {
+-            int value = *idx | (a == "safe" ? flex_align_items_safe : flex_align_items_unsafe);
+-            add_parsed_property(name, property_value(value, important));
++            auto pos = css_values(flex_align_items_strings).value_index(b);
++            add_parsed_property(name, property_value(*pos, important));
+         }
+     }
+ 

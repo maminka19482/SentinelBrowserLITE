@@ -1,0 +1,147 @@
+diff --git a/src/css_length.cpp b/src/css_length.cpp
+index 6cc305d..b2ced7f 100644
+--- a/src/css_length.cpp
++++ b/src/css_length.cpp
+@@ -4,7 +4,9 @@
+ #include <cmath>
+ #include <limits>
+ #include <iomanip>
++#include <optional>
+ #include <sstream>
++#include <string_view>
+ 
+ namespace litehtml
+ {
+@@ -19,7 +21,8 @@ namespace litehtml
+             quotient,
+             minimum,
+             maximum,
+-            clamp
++            clamp,
++            absolute
+         };
+         operation                                               op               = literal;
+         double                                                  value            = 0;
+@@ -61,7 +64,8 @@ namespace litehtml
+                 text << std::setprecision(std::numeric_limits<double>::max_digits10) << value << suffix;
+                 return text.str();
+             }
+-            const char* name      = op == minimum ? "min(" : op == maximum ? "max(" : op == clamp ? "clamp(" : "calc(";
++            const char* name      = op == minimum ? "min(" : op == maximum ? "max(" : op == clamp ? "clamp("
++                                    : op == absolute ? "abs(" : "calc(";
+             const char* separator = op == sum          ? " + "
+                                     : op == difference ? " - "
+                                     : op == product    ? " * "
+@@ -100,6 +104,10 @@ namespace litehtml
+                 return unit == css_units_percentage ? (length_power ? basis * value / 100 : value / 100) : value;
+             }
+             double result = args[0] ? args[0]->evaluate(basis) : -std::numeric_limits<double>::infinity();
++            if(op == absolute)
++            {
++                return std::abs(result);
++            }
+             if(op == clamp)
+             {
+                 const double center = args[1]->evaluate(basis);
+@@ -141,6 +149,42 @@ namespace litehtml
+         using expression = std::shared_ptr<const css_math_expression>;
+         using math       = css_math_expression;
+ 
++        // Small/large/dynamic and logical viewport units share the single desktop
++        // viewport. Map them onto the existing viewport axes so document::to_pixels
++        // resolves their scale for the current media size without changing headers.
++        struct viewport_unit_alias
++        {
++            std::string_view name;
++            css_units        axis;
++        };
++        constexpr viewport_unit_alias viewport_unit_aliases[] = {
++            {"svw", css_units_vw},    {"svh", css_units_vh},    {"svi", css_units_vw},
++            {"svb", css_units_vh},    {"svmin", css_units_vmin}, {"svmax", css_units_vmax},
++            {"lvw", css_units_vw},    {"lvh", css_units_vh},    {"lvi", css_units_vw},
++            {"lvb", css_units_vh},    {"lvmin", css_units_vmin}, {"lvmax", css_units_vmax},
++            {"dvw", css_units_vw},    {"dvh", css_units_vh},    {"dvi", css_units_vw},
++            {"dvb", css_units_vh},    {"dvmin", css_units_vmin}, {"dvmax", css_units_vmax},
++            {"vi", css_units_vw},     {"vb", css_units_vh},
++        };
++
++        std::optional<css_units> length_unit(std::string_view name)
++        {
++            if(name == "px") return css_units_px;
++            const auto known = css_values(css_units_strings).value_index(name);
++            if(known && *known != css_units_none && *known != css_units_percentage)
++            {
++                return static_cast<css_units>(*known);
++            }
++            for(const auto& alias : viewport_unit_aliases)
++            {
++                if(alias.name == name)
++                {
++                    return alias.axis;
++                }
++            }
++            return std::nullopt;
++        }
++
+         class math_parser
+         {
+             const css_token_vector& tokens;
+@@ -211,12 +255,12 @@ namespace litehtml
+                         }
+                     } else if(token.type == DIMENSION)
+                     {
+-                        const auto unit = css_values(css_units_strings).value_index(lowcase(token.unit()));
+-                        if(!unit || *unit == css_units_none || *unit == css_units_percentage)
++                        const auto unit = length_unit(lowcase(token.unit()));
++                        if(!unit)
+                         {
+                             return nullptr;
+                         }
+-                        node->unit             = static_cast<css_units>(*unit);
++                        node->unit             = *unit;
+                         node->length_power     = 1;
+                         node->needs_conversion = node->unit != css_units_px;
+                     }
+@@ -326,12 +370,13 @@ namespace litehtml
+                 {
+                     return math_parser(token.value, options, depth).parse();
+                 }
+-                if(name != "min" && name != "max" && name != "clamp")
++                if(name != "min" && name != "max" && name != "clamp" && name != "abs")
+                 {
+                     return nullptr;
+                 }
+                 auto node    = std::make_shared<math>();
+-                node->op     = name == "min" ? math::minimum : name == "max" ? math::maximum : math::clamp;
++                node->op     = name == "min" ? math::minimum : name == "max" ? math::maximum
++                               : name == "abs" ? math::absolute : math::clamp;
+                 size_t begin = 0;
+                 for(size_t end = 0; end <= token.value.size(); end++)
+                 {
+@@ -367,7 +412,7 @@ namespace litehtml
+                     node->args.push_back(arg);
+                     begin = end + 1;
+                 }
+-                if(name == "clamp" && node->args.size() != 3)
++                if((name == "clamp" && node->args.size() != 3) || (name == "abs" && node->args.size() != 1))
+                 {
+                     return nullptr;
+                 }
+@@ -569,14 +614,12 @@ namespace litehtml
+                 return false;
+             }
+ 
+-            auto idx = css_values(css_units_strings).value_index(lowcase(token.unit()));
+-            // note: 1none and 1\% are invalid
+-            if(!idx.has_value() || idx.value() == css_units_none || idx.value() == css_units_percentage)
++            const auto unit = length_unit(lowcase(token.unit()));
++            if(!unit)
+             {
+                 return false;
+             }
+-
+-            set_value(token.n.number, static_cast<css_units>(idx.value()));
++            set_value(token.n.number, *unit);
+             return true;
+         }
+         if(token.type == PERCENTAGE)

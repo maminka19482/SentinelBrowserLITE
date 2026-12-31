@@ -1,0 +1,333 @@
+diff --git a/include/litehtml/formatting_context.h b/include/litehtml/formatting_context.h
+index d103cc3..ebd6b5f 100644
+--- a/include/litehtml/formatting_context.h
++++ b/include/litehtml/formatting_context.h
+@@ -55,6 +55,7 @@ namespace litehtml
+         void add_float(const std::shared_ptr<render_item>& el, int context, pixel_t width);
+         new_position place_inline_line(const el_position& el_pos, pixel_t line_height) const;
+         void clear_floats(int context);
++        bool has_shapes() const { return m_has_shapes; }
+         bool has_floats() const
+         {
+             return !m_floats_left.empty() || !m_floats_right.empty();
+diff --git a/include/litehtml/render_inline.h b/include/litehtml/render_inline.h
+index dff8f0f..21b6209 100644
+--- a/include/litehtml/render_inline.h
++++ b/include/litehtml/render_inline.h
+@@ -2,6 +2,7 @@
+ #define LITEHTML_RENDER_INLINE_H
+ 
+ #include "render_item.h"
++#include "css_shapes.h"
+ #include "types.h"
+ 
+ namespace litehtml
+@@ -88,7 +89,7 @@ namespace litehtml
+         {
+             for(auto& box : m_boxes)
+             {
+-                if(box.is_point_inside(x, y))
++                if(box.is_point_inside(x, y) && (!css().has_clip_path() || shapes::inside_clip(*this, x, y)))
+                 {
+                     return true;
+                 }
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index b251d6d..4d28abb 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -803,10 +803,15 @@ namespace litehtml
+                    m_margins.bottom >= 0_px && !is_flex_item() && !is_grid_item() && !is_root();
+         }
+ 
++        // visibility:hidden hides the element's own paint but descendants can
++        // restore visibility. Skipped or suppressed boxes hide their subtree.
++        bool paints_subtree() const
++        {
++            return !skip() && !m_anchor_hidden && css().get_display() != display_none;
++        }
+         bool is_visible() const
+         {
+-            return !skip() && !m_anchor_hidden && src_el()->css().get_display() != display_none &&
+-                   src_el()->css().get_visibility() == visibility_visible;
++            return paints_subtree() && css().get_visibility() == visibility_visible;
+         }
+ 
+         bool is_flex_item() const
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index b4894cf..094d690 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -1140,6 +1140,7 @@ std::string litehtml::css_properties::layout_signature() const
+     if(m_intrinsic_fallback.height != 0_px) add_float("intrinsic_height", m_intrinsic_fallback.height.value());
+     add("z_index", m_z_index.to_string());
+     if(m_transform) add("transform", transform_signature(*m_transform));
++    if(m_has_clip_path) add_int("clip_path", 1);
+     add_int("white_space", static_cast<int>(m_white_space));
+     add_int("text_align", static_cast<int>(m_text_align));
+     add_int("whitespace", m_text.whitespace);
+diff --git a/src/document.cpp b/src/document.cpp
+index 0888503..e516af6 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -954,7 +954,7 @@ namespace litehtml
+             root_mask.get_layers(pos, m_root.get(), m_root_render, layers);
+             m_container->push_mask(hdc, layers);
+         }
+-        m_root->draw(hdc, x, y, clip, nullptr, m_root_render);
++        if(m_root_render->is_visible()) m_root->draw(hdc, x, y, clip, nullptr, m_root_render);
+         m_root_render->draw_stacking_context(hdc, x, y, clip, true, nullptr, nullptr);
+         if(masked)
+         {
+diff --git a/src/element.cpp b/src/element.cpp
+index ba096d3..bbc1e04 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "element.h"
++#include "css_shapes.h"
+ #include "document.h"
+ #include "render_item.h"
+ #include "render_flex.h"
+@@ -898,7 +899,8 @@ namespace litehtml
+             std::string  old_layout;
+             if(!update.layout_changed)
+             {
+-                old_layout = css().layout_signature();
++                if(css().get_float() != float_none && shapes::has_contour(*this)) update.layout_changed = true;
++                else old_layout = css().layout_signature();
+             }
+ 
+             std::vector<std::tuple<element::ptr, style_display, bool>> old_displays;
+@@ -929,7 +931,8 @@ namespace litehtml
+                 // ::before/::after elements can be added or removed by refresh_styles (content: none).
+                 update.render_tree_changed = true;
+             }
+-            if(!update.layout_changed && css().layout_signature() != old_layout)
++            if(!update.layout_changed && ((css().get_float() != float_none && shapes::has_contour(*this)) ||
++                                          css().layout_signature() != old_layout))
+             {
+                 update.layout_changed = true;
+             }
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index fbd0afa..df14849 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -279,12 +279,15 @@ void litehtml::render_item_inline_context::fix_line_width(element_float flt, con
+ 
+             pixel_t line_left  = 0_px;
+             pixel_t line_right = self_size.render_width;
+-            formatting_context::el_position probe;
+-            probe.container_width = self_size.render_width;
+-            probe.el_pos = {0_px, line_top, 0_px, css().line_height().computed_value};
+-            const auto line = fmt_ctx->place_inline_line(probe, css().line_height().computed_value);
+-            line_left = line.left;
+-            line_right = line.left + line.width;
++            if(fmt_ctx->has_shapes())
++            {
++                formatting_context::el_position probe;
++                probe.container_width = self_size.render_width;
++                probe.el_pos = {0_px, line_top, 0_px, css().line_height().computed_value};
++                const auto line = fmt_ctx->place_inline_line(probe, css().line_height().computed_value);
++                line_left = line.left;
++                line_right = line.left + line.width;
++            } else fmt_ctx->get_line_left_right(line_top, self_size.render_width, line_left, line_right);
+ 
+             if(m_line_count == 1)
+             {
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 456f8ca..a66b8e2 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -85,7 +85,7 @@ namespace
+             mask.get_layers(pos, el->src_el().get(), el, layers);
+             container->push_mask(hdc, layers);
+         }
+-        el->src_el()->draw(hdc, x, y, clip, draw_clipping, el);
++        if(el->is_visible()) el->src_el()->draw(hdc, x, y, clip, draw_clipping, el);
+         el->draw_stacking_context(hdc, x, y, clip, el->creates_stacking_context(), cur_clipping, abs_clipping,
+                                   fixed_clipping);
+         if(masked)
+@@ -904,7 +904,7 @@ void litehtml::render_item::render_positioned(render_type rt)
+ 
+ bool litehtml::render_item::has_transform() const
+ {
+-    return css().get_transform() && transforms_geometry(*css().get_transform()) &&
++    return css().get_transform() && transforms_geometry(*css().get_transform(), this) &&
+            !is_one_of(css().get_display(), display_inline, display_inline_text, display_none, display_contents) &&
+            supports_atomic_painting(css());
+ }
+@@ -1668,7 +1668,7 @@ bool litehtml::render_item::creates_stacking_context() const
+ 
+ void litehtml::render_item::calc_bounds()
+ {
+-    if(is_visible())
++    if(paints_subtree())
+     {
+         const margins shadow_extents = (src_el()->is_text() && src_el()->parent())
+                                            ? src_el()->parent()->css().text_shadow_extents()
+@@ -1775,9 +1775,9 @@ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t
+ 
+     if(!inline_processed)
+     {
+-        if(is_visible() || scroll_container)
++        if(paints_subtree() || scroll_container)
+         {
+-            if(is_visible() && !is_viewport_fixed())
++            if(paints_subtree() && !is_viewport_fixed())
+             {
+                 // Negative margins cannot exclude the border box from an element's scrollable overflow.
+                 const pixel_t overflow_left  = std::min(left(), content_left());
+@@ -1885,7 +1885,7 @@ void litehtml::render_item::draw_stacking_context(uint_ptr hdc, pixel_t x, pixel
+                                                   bool with_positioned, const clipping* cur_clipping,
+                                                   const clipping* abs_clipping, const clipping* fixed_clipping)
+ {
+-    if(!is_visible())
++    if(!paints_subtree())
+     {
+         return;
+     }
+@@ -2033,7 +2033,7 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+         {
+             continue;
+         }
+-        if(el->is_visible())
++        if(el->paints_subtree())
+         {
+             const auto      child_position = el->src_el()->css().get_position();
+             const bool      child_fixed    = el->is_viewport_fixed();
+@@ -2090,7 +2090,7 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+                         process = false;
+                     } else
+                     {
+-                        el->src_el()->draw(hdc, pos.x, pos.y, clip, draw_clipping, el);
++                        if(el->is_visible()) el->src_el()->draw(hdc, pos.x, pos.y, clip, draw_clipping, el);
+                     }
+                 }
+                 break;
+@@ -2116,9 +2116,9 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+                         process = false;
+                     } else
+                     {
+-                        el->src_el()->draw(hdc, pos.x, pos.y, clip, draw_clipping, el);
++                        if(el->is_visible()) el->src_el()->draw(hdc, pos.x, pos.y, clip, draw_clipping, el);
+                     }
+-                    if((el->src_el()->is_inline_box() || el->src_el()->is_replaced()) &&
++                    if(el->is_visible() && (el->src_el()->is_inline_box() || el->src_el()->is_replaced()) &&
+                        decorate_atomic_box(css(), el->css()))
+                     {
+                         const auto& descr = css().get_font_description();
+@@ -2157,7 +2157,7 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+             }
+         }
+     }
+-    if(flag == draw_inlines && css().limit() && css().limit()->marker)
++    if(flag == draw_inlines && is_visible() && css().limit() && css().limit()->marker)
+         draw_block_ellipsis(hdc, pos, child_cur_clipping);
+ }
+ 
+@@ -2198,11 +2198,12 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
+         if(el->is_visible() && el->src_el()->css().get_display() == display_inline_text)
+         {
+             auto text_parent = el->src_el()->parent();
+-            if(flag == draw_inlines && !check && text_parent && el->pos().is_point_inside(el_pos.x, el_pos.y))
++            if(flag == draw_inlines && !check && text_parent && accepts_pointer(text_parent.get()) &&
++               el->pos().is_point_inside(el_pos.x, el_pos.y))
+             {
+                 ret = text_parent;
+             }
+-        } else if(el->is_visible())
++        } else if(el->paints_subtree() && el->css().get_display() != display_inline_text)
+         {
+             bool process           = true;
+             bool recurse           = false;
+@@ -2426,7 +2427,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(
+     pixel_t x, pixel_t y, pixel_t client_x, pixel_t client_y, pixel_t doc_x, pixel_t doc_y,
+     const std::function<bool(const std::shared_ptr<render_item>&)>& check)
+ {
+-    if(!is_visible())
++    if(!paints_subtree())
+     {
+         return nullptr;
+     }
+diff --git a/src/render_table.cpp b/src/render_table.cpp
+index ed899ed..833c3a2 100644
+--- a/src/render_table.cpp
++++ b/src/render_table.cpp
+@@ -1,4 +1,5 @@
+ #include "render_table.h"
++#include "css_interaction.h"
+ #include "perf.h"
+ #include "clipping.h"
+ #include "document.h"
+@@ -992,15 +993,15 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+     clipping        own_clipping;
+     const clipping* child_clipping       = make_children_clipping(x, y, parent_clipping, own_clipping);
+     const clipping* child_abs_clipping   = children_abs_clipping(child_clipping, abs_clipping);
+-    const clipping* child_fixed_clipping = has_transform() ? child_clipping : fixed_clipping;
++    const clipping* child_fixed_clipping = establishes_positioning_context(true) ? child_clipping : fixed_clipping;
+ 
+     for(auto& caption : m_grid->captions())
+     {
+-        if(!caption->is_visible())
++        if(!caption->paints_subtree())
+         {
+             continue;
+         }
+-        if(flag == draw_block)
++        if(flag == draw_block && caption->is_visible())
+         {
+             caption->src_el()->draw(hdc, pos.x, pos.y, clip, parent_clipping, caption);
+         }
+@@ -1039,13 +1040,14 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+ 
+     for(int row = 0; row < m_grid->rows_count(); row++)
+     {
+-        const bool row_visible = m_grid->row(row).el_row->is_visible();
++        const auto& row_el = m_grid->row(row).el_row;
++        const bool row_visible = row_el->paints_subtree() && row_el->css().get_visibility() != visibility_collapse;
+         for(int col = 0; col < m_grid->cols_count(); col++)
+         {
+             table_cell* cell = m_grid->cell(col, row);
+-            if(cell->el && row_visible && cell->el->is_visible())
++            if(cell->el && row_visible && cell->el->paints_subtree())
+             {
+-                if(flag == draw_block && !cell_is_transparent(*cell))
++                if(flag == draw_block && cell->el->is_visible() && !cell_is_transparent(*cell))
+                 {
+                     cell->el->src_el()->draw(hdc, pos.x, pos.y, clip, child_clipping, cell->el);
+                 }
+@@ -1173,7 +1175,8 @@ std::shared_ptr<litehtml::element> litehtml::render_item_table::get_child_by_poi
+                 });
+             }
+         }
+-        if(!ret && flag == draw_block && child->is_point_inside(child_x, child_y))
++        if(!ret && flag == draw_block && accepts_pointer(child->src_el().get()) &&
++           child->is_point_inside(child_x, child_y))
+         {
+             if(!check || check(child))
+             {
+@@ -1188,11 +1191,12 @@ std::shared_ptr<litehtml::element> litehtml::render_item_table::get_child_by_poi
+     {
+         for(int row = m_grid->rows_count() - 1; row >= 0 && !ret; row--)
+         {
+-            const bool row_visible = m_grid->row(row).el_row->is_visible();
++            const auto& row_el = m_grid->row(row).el_row;
++            const bool row_visible = row_el->paints_subtree() && row_el->css().get_visibility() != visibility_collapse;
+             for(int col = m_grid->cols_count() - 1; col >= 0 && !ret; col--)
+             {
+                 table_cell* cell = m_grid->cell(col, row);
+-                if(cell->el && row_visible && cell->el->is_visible())
++                if(cell->el && row_visible && cell->el->paints_subtree())
+                 {
+                     try_child(cell->el, local_x + get_scroll_left(), local_y + get_scroll_top());
+                 }
+@@ -1202,7 +1206,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item_table::get_child_by_poi
+ 
+     for(auto caption = m_grid->captions().rbegin(); caption != m_grid->captions().rend() && !ret; ++caption)
+     {
+-        if((*caption)->is_visible())
++        if((*caption)->paints_subtree())
+         {
+             try_child(*caption, local_x, local_y);
+         }

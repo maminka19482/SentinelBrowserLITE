@@ -1,0 +1,260 @@
+diff --git a/include/litehtml/css_length.h b/include/litehtml/css_length.h
+index 7a76bec..62f050c 100644
+--- a/include/litehtml/css_length.h
++++ b/include/litehtml/css_length.h
+@@ -34,11 +34,15 @@ namespace litehtml
+             float m_value = 0;
+             int   m_predef;
+         };
+-        css_units                                  m_units         = css_units_none;
+-        bool                                       m_is_predefined = false;
+-        std::shared_ptr<const css_math_expression> m_expression;
+-        std::shared_ptr<const css_length>          m_sizing_argument;
+-        bool                                       m_non_negative = false;
++        css_units m_units = css_units_none;
++        bool      m_is_predefined = false;
++        bool      m_non_negative = false;
++
++        // Ordinary lengths need just their numeric value, unit and flags. A
++        // calculated size can have both an expression and a functional basis.
++        struct details;
++        std::shared_ptr<const details> m_details;
++        void set_expression(std::shared_ptr<const css_math_expression> expression);
+ 
+       public:
+         static constexpr float max_math_pixels = 16777215.0f;
+@@ -64,15 +68,12 @@ namespace litehtml
+                                        m_predef == sizing_stretch_function);
+         }
+         bool              is_keyword_size() const { return m_is_predefined && !is_auto_or_none(); }
+-        bool              is_calculated_size() const { return m_is_predefined && m_expression != nullptr; }
++        bool              is_calculated_size() const { return m_is_predefined && is_expression(); }
+         bool              from_sizing_token(const css_token& token, const css_values& keywords, int depth = 0);
+         pixel_t           calculate_size(pixel_t size, pixel_t percentage_base) const;
+         void              set_sizing_argument(const css_length& argument);
+         const css_length* sizing_argument() const;
+-        bool              is_expression() const
+-        {
+-            return m_expression != nullptr;
+-        }
++        bool              is_expression() const;
+         bool has_percentage() const;
+         // Conservatively includes percentages that may cancel within an expression.
+         bool has_nonzero_percentage() const;
+@@ -92,8 +93,7 @@ namespace litehtml
+         m_value         = val;
+         m_units         = css_units_px;
+         m_is_predefined = false;
+-        m_expression.reset();
+-        m_sizing_argument.reset();
++        m_details.reset();
+         m_non_negative = false;
+         return *this;
+     }
+@@ -107,8 +107,7 @@ namespace litehtml
+     {
+         m_predef        = val;
+         m_is_predefined = true;
+-        m_expression.reset();
+-        m_sizing_argument.reset();
++        m_details.reset();
+         m_non_negative = false;
+     }
+ 
+@@ -126,8 +125,7 @@ namespace litehtml
+         m_value         = val;
+         m_is_predefined = false;
+         m_units         = units;
+-        m_expression.reset();
+-        m_sizing_argument.reset();
++        m_details.reset();
+         m_non_negative = false;
+     }
+ 
+@@ -139,17 +137,7 @@ namespace litehtml
+ 
+     inline bool css_length::is_auto_or_none() const
+     {
+-        return m_is_predefined && m_predef == sizing_auto && !m_expression;
+-    }
+-
+-    inline void css_length::set_sizing_argument(const css_length& argument)
+-    {
+-        m_sizing_argument = std::make_shared<const css_length>(argument);
+-    }
+-
+-    inline const css_length* css_length::sizing_argument() const
+-    {
+-        return m_sizing_argument.get();
++        return m_is_predefined && m_predef == sizing_auto && !is_expression();
+     }
+ 
+     inline css_units css_length::units() const
+diff --git a/src/css_length.cpp b/src/css_length.cpp
+index fdde382..dda4862 100644
+--- a/src/css_length.cpp
++++ b/src/css_length.cpp
+@@ -727,16 +727,46 @@ namespace litehtml
+         }
+     } // namespace
+ 
++    struct css_length::details
++    {
++        std::shared_ptr<const css_math_expression> expression;
++        std::optional<css_length>                  argument;
++
++        details(std::shared_ptr<const css_math_expression> value, std::optional<css_length> basis) :
++            expression(std::move(value)), argument(std::move(basis)) {}
++    };
++
++    bool css_length::is_expression() const
++    {
++        return m_details && m_details->expression;
++    }
++
++    const css_length* css_length::sizing_argument() const
++    {
++        return m_details && m_details->argument ? &*m_details->argument : nullptr;
++    }
++
++    void css_length::set_sizing_argument(const css_length& argument)
++    {
++        m_details = std::make_shared<details>(m_details ? m_details->expression : nullptr, argument);
++    }
++
++    void css_length::set_expression(std::shared_ptr<const css_math_expression> expression)
++    {
++        m_details = std::make_shared<details>(std::move(expression), m_details ? m_details->argument : std::nullopt);
++    }
++
+     bool css_length::has_percentage() const
+     {
+-        return (m_sizing_argument && m_sizing_argument->has_percentage()) ||
+-               (m_expression && m_expression->percentage) || (!m_is_predefined && m_units == css_units_percentage);
++        const auto* argument = sizing_argument();
++        return (argument && argument->has_percentage()) ||
++               (is_expression() && m_details->expression->percentage) || (!m_is_predefined && m_units == css_units_percentage);
+     }
+ 
+     bool css_length::has_nonzero_percentage() const
+     {
+-        if(m_sizing_argument && m_sizing_argument->has_nonzero_percentage()) return true;
+-        if(m_expression) return m_expression->has_nonzero_percentage();
++        if(const auto* argument = sizing_argument(); argument && argument->has_nonzero_percentage()) return true;
++        if(is_expression()) return m_details->expression->has_nonzero_percentage();
+         return !m_is_predefined && m_units == css_units_percentage && std::fpclassify(m_value) != FP_ZERO;
+     }
+ 
+@@ -746,7 +776,7 @@ namespace litehtml
+         {
+             return 0;
+         }
+-        return m_expression ? calculation_value(m_expression->evaluate(0), m_non_negative, m_units) : m_value;
++        return is_expression() ? calculation_value(m_details->expression->evaluate(0), m_non_negative, m_units) : m_value;
+     }
+ 
+     pixel_t css_length::calc_percent(pixel_t width) const
+@@ -755,9 +785,9 @@ namespace litehtml
+         {
+             return 0_px;
+         }
+-        if(m_expression)
++        if(is_expression())
+         {
+-            double value = m_expression->evaluate(width.value());
++            double value = m_details->expression->evaluate(width.value());
+             if(m_units == css_units_percentage)
+             {
+                 value *= width.value();
+@@ -769,13 +799,13 @@ namespace litehtml
+ 
+     void css_length::resolve_units(const std::function<float(float, css_units, string_id)>& convert)
+     {
+-        if(!m_expression)
++        if(!is_expression())
+         {
+             return;
+         }
+-        if(m_expression->needs_conversion)
++        if(m_details->expression->needs_conversion)
+         {
+-            m_expression = convert_expression(m_expression, convert);
++            set_expression(convert_expression(m_details->expression, convert));
+         }
+         if(!m_is_predefined && !has_percentage())
+         {
+@@ -820,8 +850,9 @@ namespace litehtml
+                 if(first.ident() == "none" || !basis.from_sizing_token(first, keywords, depth + 1)) return false;
+             } else
+             {
+-                basis.m_expression = math_parser(args, f_length_percentage, depth).size_argument(0, n);
+-                if(!basis.m_expression) return false;
++                auto value = math_parser(args, f_length_percentage, depth).size_argument(0, n);
++                if(!value) return false;
++                basis.set_expression(std::move(value));
+             }
+         }
+         auto calculation = math_parser(args, f_length_percentage | (any ? 0 : allow_size_keyword), depth)
+@@ -830,7 +861,7 @@ namespace litehtml
+         auto result = std::make_shared<math>();
+         result->op = math::size_calculation;
+         result->type = length_type;
+-        result->args = {std::move(basis.m_expression), std::move(calculation)};
++        result->args = {basis.m_details ? basis.m_details->expression : nullptr, std::move(calculation)};
+         for(const auto& part : result->args)
+         {
+             if(!part) continue;
+@@ -840,7 +871,7 @@ namespace litehtml
+         }
+         if(result->tree_depth > 128) return false;
+         *this = std::move(basis);
+-        m_expression = std::move(result);
++        set_expression(std::move(result));
+         m_units = css_units_px;
+         m_non_negative = true;
+         return true;
+@@ -849,7 +880,7 @@ namespace litehtml
+     pixel_t css_length::calculate_size(pixel_t size, pixel_t percentage_base) const
+     {
+         if(!is_calculated_size()) return size;
+-        return pixel_t(calculation_value(m_expression->evaluate(percentage_base.value(), size.value()), true, css_units_px));
++        return pixel_t(calculation_value(m_details->expression->evaluate(percentage_base.value(), size.value()), true, css_units_px));
+     }
+ 
+     bool parse_calculated_angle(const css_token& token, float& degrees, bool percents_allowed)
+@@ -908,8 +939,7 @@ namespace litehtml
+                 set_value(calculation_value(scale * expr->evaluate(0), (options & f_positive) != 0, unit), unit);
+                 return true;
+             }
+-            m_expression = std::move(expr);
+-            m_sizing_argument.reset();
++            m_details = std::make_shared<details>(std::move(expr), std::nullopt);
+             m_is_predefined = false;
+             m_units         = unit;
+             m_value         = 0;
+@@ -985,19 +1015,19 @@ namespace litehtml
+         if(m_is_predefined)
+         {
+             std::string text = "def(" + std::to_string(m_predef) + ")";
+-            if(m_sizing_argument)
++            if(const auto* argument = sizing_argument())
+             {
+                 text = (m_predef == sizing_stretch_function ? "stretch(" : "fit-content(") +
+-                       m_sizing_argument->to_string() + ")";
+-            } else if(m_expression)
++                       argument->to_string() + ")";
++            } else if(is_expression())
+             {
+                 text = css_values(flex_basis_strings).value_by_index(m_predef);
+             }
+-            return m_expression ? m_expression->to_string(text) : text;
++            return is_expression() ? m_details->expression->to_string(text) : text;
+         }
+-        if(m_expression)
++        if(is_expression())
+         {
+-            return m_expression->to_string();
++            return m_details->expression->to_string();
+         }
+         std::string res  = std::to_string(m_value) + "{";
+         res             += css_values(css_units_strings).value_by_index(m_units);

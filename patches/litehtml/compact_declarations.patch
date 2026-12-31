@@ -1,0 +1,120 @@
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 9abddd4..4c415f3 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -14,7 +14,8 @@
+ #include <cstdint>
+ #include <functional>
+ #include <optional>
+-#include <unordered_map>
++#include <map>
++#include <type_traits>
+ 
+ namespace litehtml
+ {
+@@ -75,8 +76,40 @@ namespace litehtml
+     struct shape_value;
+     struct scheme_pair;
+     using scheme_pair_ptr = std::shared_ptr<const scheme_pair>;
++    // The common property is a number, length, string or vector. Keep those
++    // inline and share the rarer, larger immutable grid and image values.
++    // Unresolved token vectors remain private and mutable during substitution.
++    template<class T>
++    using stored_value = std::conditional_t<(sizeof(T) > sizeof(std::string)), std::shared_ptr<const T>, T>;
++
++    template<class... Types>
++    struct property_storage : variant<stored_value<Types>...>
++    {
++        using storage = variant<stored_value<Types>...>;
++        using base = property_storage;
++        property_storage() = default;
++
++        template<class T> static decltype(auto) store(const T& value)
++        {
++            if constexpr(std::is_same_v<stored_value<T>, T> || std::is_array_v<T>) return (value);
++            else return std::make_shared<const T>(value);
++        }
++        template<class T> explicit property_storage(const T& value) : storage(store(value)) {}
++        template<class T> bool is() const { return storage::template is<stored_value<T>>(); }
++        template<class T> const T& get() const
++        {
++            if constexpr(std::is_same_v<stored_value<T>, T>) return storage::template get<T>();
++            else return *storage::template get<stored_value<T>>();
++        }
++        template<class T> decltype(auto) get()
++        {
++            if constexpr(std::is_same_v<stored_value<T>, T>) return storage::template get<T>();
++            else return *storage::template get<stored_value<T>>();
++        }
++    };
++
+     struct property_value
+-        : variant<invalid, inherit, css_wide, std::shared_ptr<const border_pattern>, std::shared_ptr<const nine_slice>, std::shared_ptr<const shape_value>, int, int_vector, css_length, length_vector, float, web_color, color_vector,
++        : property_storage<invalid, inherit, css_wide, std::shared_ptr<const border_pattern>, std::shared_ptr<const nine_slice>, std::shared_ptr<const shape_value>, int, int_vector, css_length, length_vector, float, web_color, color_vector,
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+                   grid_track_list, grid_track_size, grid_line, grid_template_areas, css_quotes, svg_paint,
+                   text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>,
+@@ -120,7 +153,9 @@ namespace litehtml
+     }
+ 
+     class html_tag;
+-    using props_map = std::unordered_map<string_id, property_value>;
++    // A typical declaration block has very few entries. A node-based tree
++    // keeps references stable without allocating a bucket array per block.
++    using props_map = std::map<string_id, property_value>;
+ 
+     // Parsed value of one <mask-layer> in the mask shorthand.
+     struct mask_layer_value
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 3323ffd..a74dde8 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -451,6 +451,14 @@ namespace litehtml
+             }
+         }
+         cascade.apply();
++        // Intern before descending so a large page never has to retain all
++        // sibling lists until the later computed-style pass. write() detaches
++        // the shared list if a subsequent sheet adds more matches.
++        if(pass)
++        {
++            pass->share(m_used_styles);
++            if(m_extra) pass->share(m_extra->selection_rules);
++        }
+ 
+         for(auto& el : m_children)
+         {
+diff --git a/src/style.cpp b/src/style.cpp
+index 6cc5050..c308fdf 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -4967,14 +4967,21 @@ namespace litehtml
+         const std::uint32_t rank  = m_cascade_rank;
+         m_cascade_scope           = src.m_cascade_scope;
+         m_cascade_rank            = src.m_cascade_rank;
+-        // Copy in declaration order so shorthands and longhands keep their cascade order.
+-        for(const auto& name : src.ordered_property_names())
+-        {
+-            if(keep && !keep(name))
+-            {
+-                continue;
+-            }
+-            add_parsed_property(name, src.m_properties.at(name));
++        // Keep the declared order without allocating and sorting two
++        // temporary arrays for every short declaration block.
++        if(src.m_properties.size() <= 16 && this != &src)
++        {
++            const props_map::value_type* ordered[16];
++            size_t count = 0;
++            for(const auto& p : src.m_properties)
++                if(!keep || keep(p.first)) ordered[count++] = &p;
++            std::sort(ordered, ordered + count, [](const auto* a, const auto* b) {
++                return a->second.m_order < b->second.m_order;
++            });
++            for(size_t i = 0; i < count; ++i) add_parsed_property(ordered[i]->first, ordered[i]->second);
++        } else for(const auto& name : src.ordered_property_names())
++        {
++            if(!keep || keep(name)) add_parsed_property(name, src.m_properties.at(name));
+         }
+         m_cascade_scope = scope;
+         m_cascade_rank  = rank;

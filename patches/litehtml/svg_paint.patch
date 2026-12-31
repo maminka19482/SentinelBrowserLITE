@@ -1,0 +1,153 @@
+diff --git a/include/litehtml/document_container.h b/include/litehtml/document_container.h
+index 5f3a30b..4ec4378 100644
+--- a/include/litehtml/document_container.h
++++ b/include/litehtml/document_container.h
+@@ -212,6 +212,8 @@ namespace litehtml
+         {
+             return 0;
+         }
++        // A host may resolve page CSS paint against its sanitized inline image.
++        virtual uint_ptr svg_prepare(uint_ptr id, const html_tag&) { return id; }
+         virtual litehtml::size svg_size(uint_ptr /*svg_id*/)
+         {
+             return {};
+diff --git a/include/litehtml/el_svg.h b/include/litehtml/el_svg.h
+index 1cb6c1b..f76ac32 100644
+--- a/include/litehtml/el_svg.h
++++ b/include/litehtml/el_svg.h
+@@ -11,6 +11,7 @@ namespace litehtml
+     {
+         std::string m_source;
+         uint_ptr    m_svg_id = 0;
++        uint_ptr    m_painted_id = 0;
+ 
+         void ensure_loaded();
+ 
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index dfd84f3..4894c73 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -59,6 +59,7 @@ namespace litehtml
+         bool metadata = false, snap = false;
+     };
+ 
++    struct svg_layers;
+     struct transform_functions;
+     enum class css_wide { initial, unset, revert, revert_layer };
+ 
+@@ -70,7 +71,8 @@ namespace litehtml
+                   grid_track_list, grid_track_size, grid_line, grid_template_areas, css_quotes, svg_paint,
+                   text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>,
+                   object_position_value, object_view_value, image_density,
+-                  std::shared_ptr<const anchor_function>, std::shared_ptr<const anchor_options>>
++                  std::shared_ptr<const anchor_function>, std::shared_ptr<const anchor_options>,
++                  std::shared_ptr<const svg_layers>>
+     {
+         bool                     m_important = false;
+         bool                     m_has_var   = false; // css_token_vector, parsing is delayed because of var()
+@@ -177,6 +179,7 @@ namespace litehtml
+ 
+       private:
+         void parse_transform(string_id, const css_token_vector&, bool, bool);
++        void parse_svg_paint(string_id, const css_token_vector&, const std::string&, bool, bool, document_container*);
+         void parse_interaction(string_id, const css_token_vector&, bool, bool, document_container*);
+         void parse_font_option(string_id, const css_token_vector&, bool, bool);
+         void parse_text_option(string_id, const css_token_vector&, bool, bool);
+diff --git a/src/el_svg.cpp b/src/el_svg.cpp
+index 317c711..78a8e9a 100644
+--- a/src/el_svg.cpp
++++ b/src/el_svg.cpp
+@@ -54,12 +54,13 @@ void litehtml::el_svg::parse_attributes()
+         map_to_dimension_property(_height_, str);
+     }
+ 
+-    // The fill presentation attribute is a presentational hint: stylesheet rules override it.
+-    // https://www.w3.org/TR/SVG2/painting.html#FillProperty
+-    str = get_attr("fill");
+-    if(str)
++    // Presentation hints have lower cascade priority than page rules.
++    for(const char* name : {"color", "fill", "stroke", "fill-rule", "stroke-width", "fill-opacity", "stroke-opacity",
++                            "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray",
++                            "stroke-dashoffset", "paint-order", "shape-rendering"})
+     {
+-        add_attr_property(_fill_, normalize(str, f_componentize | f_remove_whitespace));
++        if(const char* value = get_attr(name))
++            add_attr_property(_id(name), normalize(value, f_componentize | f_remove_whitespace));
+     }
+ }
+ 
+@@ -93,7 +94,7 @@ void litehtml::el_svg::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+             layer.border_radius = css().get_borders().radius.calc_percents(layer.border_box.width, layer.border_box.height);
+             image_object(*this, m_svg_id, &layer, true);
+             if(layer.origin_box.width > 0_px && layer.origin_box.height > 0_px)
+-                get_document()->container()->svg_draw_layer(hdc, m_svg_id, layer, color, fill, clip_chain);
++                get_document()->container()->svg_draw_layer(hdc, m_painted_id ? m_painted_id : m_svg_id, layer, color, fill, clip_chain);
+         }
+     }
+ }
+@@ -102,6 +103,7 @@ void litehtml::el_svg::compute_styles(bool recursive)
+ {
+     html_tag::compute_styles(recursive);
+     ensure_loaded();
++    if(m_svg_id) m_painted_id = get_document()->container()->svg_prepare(m_svg_id, *this);
+ }
+ 
+ std::string litehtml::el_svg::dump_get_name()
+diff --git a/src/style.cpp b/src/style.cpp
+index 89fec70..0c4e785 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1,6 +1,7 @@
+ #include "css_values.h"
+ #include "css_queries.h"
+ #include "css_interaction.h"
++#include "css_svg.h"
+ #include "css_transform.h"
+ #include "css_fonts.h"
+ #include "css_text.h"
+@@ -1418,7 +1419,7 @@ namespace litehtml
+         {
+             const auto keyword = value[0].ident();
+             const bool rollback = keyword == "revert" || keyword == "revert-layer";
+-            const bool specialized = transform_property_index(name) >= 0 || interaction_property_index(name) >= 0 ||
++            const bool specialized = name == _fill_ || transform_property_index(name) >= 0 || interaction_property_index(name) >= 0 ||
+                 font_property_index(name) >= 0 ||
+                 (name > _text_shadow_ && is_one_of(_s(name), "place-items", "place-self", "place-content",
+                     "size", "min-size", "max-size", "container", "contain-intrinsic-size",
+@@ -1448,6 +1449,10 @@ namespace litehtml
+         {
+             return parse_transform(name, value, important, vars != var_check::none);
+         }
++        if(is_svg_paint_property(name))
++        {
++            return parse_svg_paint(name, value, baseurl, important, vars != var_check::none, container);
++        }
+         if(interaction_property_index(name) >= 0)
+         {
+             return parse_interaction(name, value, important, vars != var_check::none, container);
+@@ -2103,25 +2108,6 @@ namespace litehtml
+             }
+             break;
+ 
+-        // fill = <paint> = <color> | <url> [none | <color>]? | none
+-        // https://www.w3.org/TR/SVG2/painting.html#SpecifyingPaint
+-        // Only the url without a fallback color is supported.
+-        case _fill_:
+-            if(value.size() == 1)
+-            {
+-                if(ident == "none")
+-                {
+-                    add_parsed_property(name, property_value(svg_paint::none(), important));
+-                } else if(parse_color(val, clr[0], container))
+-                {
+-                    add_parsed_property(name, property_value(svg_paint(clr[0]), important));
+-                } else if(parse_url(val, str))
+-                {
+-                    add_parsed_property(name, property_value(svg_paint::from_url(str), important));
+-                }
+-            }
+-            break;
+-
+             //  =============================  BACKGROUND  =============================
+ 
+         case _background_:

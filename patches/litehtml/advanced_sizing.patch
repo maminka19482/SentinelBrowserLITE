@@ -1,0 +1,1374 @@
+diff --git a/include/litehtml/css_length.h b/include/litehtml/css_length.h
+index fe8d25e..7857a70 100644
+--- a/include/litehtml/css_length.h
++++ b/include/litehtml/css_length.h
+@@ -36,7 +36,7 @@ namespace litehtml
+         css_units                                  m_units         = css_units_none;
+         bool                                       m_is_predefined = false;
+         std::shared_ptr<const css_math_expression> m_expression;
+-        std::shared_ptr<const css_length>          m_fit_content_argument;
++        std::shared_ptr<const css_length>          m_sizing_argument;
+         bool                                       m_non_negative = false;
+ 
+       public:
+@@ -57,8 +57,17 @@ namespace litehtml
+         std::string       to_string() const;
+         bool              is_intrinsic_sizing() const;
+         bool              is_auto_or_none() const;
+-        void              set_fit_content(const css_length& argument);
+-        const css_length* fit_content_argument() const;
++        bool              is_stretch_sizing() const
++        {
++            return m_is_predefined && (m_predef == sizing_stretch || m_predef == sizing_contain ||
++                                       m_predef == sizing_stretch_function);
++        }
++        bool              is_keyword_size() const { return m_is_predefined && !is_auto_or_none(); }
++        bool              is_calculated_size() const { return m_is_predefined && m_expression != nullptr; }
++        bool              from_sizing_token(const css_token& token, const css_values& keywords, int depth = 0);
++        pixel_t           calculate_size(pixel_t size, pixel_t percentage_base) const;
++        void              set_sizing_argument(const css_length& argument);
++        const css_length* sizing_argument() const;
+         bool              is_expression() const
+         {
+             return m_expression != nullptr;
+@@ -83,7 +92,7 @@ namespace litehtml
+         m_units         = css_units_px;
+         m_is_predefined = false;
+         m_expression.reset();
+-        m_fit_content_argument.reset();
++        m_sizing_argument.reset();
+         m_non_negative = false;
+         return *this;
+     }
+@@ -98,7 +107,7 @@ namespace litehtml
+         m_predef        = val;
+         m_is_predefined = true;
+         m_expression.reset();
+-        m_fit_content_argument.reset();
++        m_sizing_argument.reset();
+         m_non_negative = false;
+     }
+ 
+@@ -117,29 +126,29 @@ namespace litehtml
+         m_is_predefined = false;
+         m_units         = units;
+         m_expression.reset();
+-        m_fit_content_argument.reset();
++        m_sizing_argument.reset();
+         m_non_negative = false;
+     }
+ 
+     inline bool css_length::is_intrinsic_sizing() const
+     {
+-        return m_is_predefined && m_predef >= sizing_min_content && m_predef <= sizing_fit_content_function;
++        return m_is_predefined && ((m_predef >= sizing_min_content && m_predef <= sizing_fit_content) ||
++                                   m_predef == sizing_fit_content_function);
+     }
+ 
+     inline bool css_length::is_auto_or_none() const
+     {
+-        return m_is_predefined && m_predef == sizing_auto;
++        return m_is_predefined && m_predef == sizing_auto && !m_expression;
+     }
+ 
+-    inline void css_length::set_fit_content(const css_length& argument)
++    inline void css_length::set_sizing_argument(const css_length& argument)
+     {
+-        predef(sizing_fit_content_function);
+-        m_fit_content_argument = std::make_shared<const css_length>(argument);
++        m_sizing_argument = std::make_shared<const css_length>(argument);
+     }
+ 
+-    inline const css_length* css_length::fit_content_argument() const
++    inline const css_length* css_length::sizing_argument() const
+     {
+-        return m_fit_content_argument.get();
++        return m_sizing_argument.get();
+     }
+ 
+     inline css_units css_length::units() const
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index d8521a2..ad64c3c 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -49,6 +49,7 @@ namespace litehtml
+         box_sizing       m_box_sizing  = box_sizing_content_box;
+         css_length       m_z_index     = 0;
+         float            m_opacity     = 1.0f;
++        float            m_aspect_ratio = 0;
+         // Alternating x/y translations; an empty list is transform:none.
+         length_vector           m_transform;
+         text_shadow_vector      m_text_shadows;
+@@ -253,6 +254,12 @@ namespace litehtml
+         // The distance the outline paints outside the border box, or zero when it is not visible.
+         pixel_t outline_extent() const;
+ 
++        float get_aspect_ratio(float natural = 0) const
++        {
++            if(m_aspect_ratio > 0) return m_aspect_ratio;
++            return natural > 0 ? natural : -m_aspect_ratio;
++        }
++        bool uses_natural_ratio() const { return m_aspect_ratio <= 0; }
+         const css_length& get_width() const;
+         void              set_width(const css_length& mCssWidth);
+ 
+@@ -986,7 +993,7 @@ namespace litehtml
+ 
+     inline bool css_properties::is_multicol_container() const
+     {
+-        if(m_column_count <= 0 && m_column_width.is_predefined())
++        if(m_column_count <= 0 && m_column_width.is_auto_or_none())
+         {
+             return false;
+         }
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index ae7603f..961ecb5 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -770,8 +770,8 @@ namespace litehtml
+         flex_align_content_space_evenly
+     };
+ 
+-    inline constexpr auto sizing_auto_strings = split_css_values<4>("auto;min-content;max-content;fit-content");
+-    inline constexpr auto sizing_none_strings = split_css_values<4>("none;min-content;max-content;fit-content");
++    inline constexpr auto sizing_auto_strings = split_css_values<6>("auto;min-content;max-content;fit-content;stretch;contain");
++    inline constexpr auto sizing_none_strings = split_css_values<6>("none;min-content;max-content;fit-content;stretch;contain");
+ 
+     enum sizing_value
+     {
+@@ -779,21 +779,27 @@ namespace litehtml
+         sizing_min_content,
+         sizing_max_content,
+         sizing_fit_content,
+-        sizing_fit_content_function
++        sizing_stretch,
++        sizing_contain,
++        sizing_flex_content,
++        sizing_fit_content_function,
++        sizing_stretch_function
+     };
+ 
+     // ==========================================================
+     // CSS Property: flex-basis
+     // ==========================================================
+-    inline constexpr auto flex_basis_strings = split_css_values<5>("auto;content;fit-content;min-content;max-content");
++    // Common keywords use the same indices in every sizing context.
++    inline constexpr auto flex_basis_strings =
++        split_css_values<7>("auto;min-content;max-content;fit-content;stretch;contain;content");
+ 
+     enum flex_basis
+     {
+-        flex_basis_auto,
+-        flex_basis_content,
+-        flex_basis_fit_content,
+-        flex_basis_min_content,
+-        flex_basis_max_content,
++        flex_basis_auto        = sizing_auto,
++        flex_basis_content     = sizing_flex_content,
++        flex_basis_fit_content = sizing_fit_content,
++        flex_basis_min_content = sizing_min_content,
++        flex_basis_max_content = sizing_max_content,
+     };
+ 
+     // ==========================================================
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index ee029ca..809451e 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -271,6 +271,9 @@ namespace litehtml
+         // with; the intrinsic size of a table cell depends on the collapsed borders of its slot.
+         void    invalidate_intrinsic_sizes() const;
+         pixel_t resolve_intrinsic_width(const css_length& value, pixel_t available_width) const;
++        std::optional<pixel_t> stretch_size(const css_length& value, bool horizontal, pixel_t available_width,
++                                            const containing_block_context::typed_pixel& available_height,
++                                            float natural_ratio = 0) const;
+ 
+         pixel_t h_scroll(pixel_t dx)
+         {
+diff --git a/src/css_length.cpp b/src/css_length.cpp
+index d1b9b49..678fd1c 100644
+--- a/src/css_length.cpp
++++ b/src/css_length.cpp
+@@ -22,7 +22,7 @@ namespace litehtml
+     {
+         enum operation
+         {
+-            literal,
++            literal, size_keyword, size_calculation,
+             sum,
+             difference,
+             product,
+@@ -74,8 +74,12 @@ namespace litehtml
+                                [](const auto& arg) { return arg && arg->has_nonzero_percentage(); });
+         }
+ 
+-        std::string to_string() const
++        std::string to_string(std::string_view basis = "any") const
+         {
++            if(op == size_keyword) return "size";
++            if(op == size_calculation)
++                return "calc-size(" + (args[0] ? args[0]->to_string(basis) : std::string(basis)) + ", " +
++                       args[1]->to_string() + ")";
+             if(op == literal)
+             {
+                 const std::string_view suffix = unit != css_units_none ? css_values(css_units_strings).value_by_index(unit)
+@@ -145,14 +149,21 @@ namespace litehtml
+             return smallest ? std::min(left, right) : std::max(left, right);
+         }
+ 
+-        double evaluate(double basis) const
++        double evaluate(double basis, double size = 0) const
+         {
++            if(op == size_keyword) return size;
++            if(op == size_calculation)
++            {
++                // Resolve an inner basis once, even if the outer calculation uses size many times.
++                const double used = args[0] ? args[0]->evaluate(basis, size) : size;
++                return args[1]->evaluate(basis, used);
++            }
+             if(op == literal)
+             {
+                 return unit == css_units_percentage ? (type == length_type ? basis * value / 100 : value / 100) : value;
+             }
+-            double result = args[0] ? args[0]->evaluate(basis) : -std::numeric_limits<double>::infinity();
+-            const auto second = [&] { return args[1]->evaluate(basis); };
++            double result = args[0] ? args[0]->evaluate(basis, size) : -std::numeric_limits<double>::infinity();
++            const auto second = [&] { return args[1]->evaluate(basis, size); };
+             switch(op)
+             {
+             case absolute: return std::abs(result);
+@@ -206,7 +217,7 @@ namespace litehtml
+             case random_value:
+             {
+                 const double high = second();
+-                const double step = args.size() < 3 ? 0.0 : args[2]->evaluate(basis);
++                const double step = args.size() < 3 ? 0.0 : args[2]->evaluate(basis, size);
+                 if(std::isnan(high) || std::isnan(step)) return std::numeric_limits<double>::quiet_NaN();
+                 if(!std::isfinite(result) || high <= result) return result;
+                 const double span = high - result;
+@@ -222,7 +233,7 @@ namespace litehtml
+             }
+             case calc_mix: case mix:
+             {
+-                const double a = second(), b = args[2]->evaluate(basis);
++                const double a = second(), b = args[2]->evaluate(basis, size);
+                 if(result <= 0) return a;
+                 if(result >= 1) return b;
+                 return (1 - result) * a + result * b;
+@@ -231,14 +242,14 @@ namespace litehtml
+             }
+             if(op == clamp)
+             {
+-                const double center = args[1]->evaluate(basis);
+-                const double upper  = args[2] ? args[2]->evaluate(basis) : std::numeric_limits<double>::infinity();
++                const double center = args[1]->evaluate(basis, size);
++                const double upper  = args[2] ? args[2]->evaluate(basis, size) : std::numeric_limits<double>::infinity();
+                 return compare(result, compare(center, upper, true), false);
+             }
+             if(op == progress)
+             {
+-                const double start = args[1]->evaluate(basis);
+-                const double end   = args[2]->evaluate(basis);
++                const double start = args[1]->evaluate(basis, size);
++                const double end   = args[2]->evaluate(basis, size);
+                 const double span  = end - start;
+                 if(span == 0)
+                 {
+@@ -249,7 +260,7 @@ namespace litehtml
+             if(op == hypotenuse) result = std::abs(result);
+             for(size_t i = 1; i < args.size(); i++)
+             {
+-                const double right = args[i]->evaluate(basis);
++                const double right = args[i]->evaluate(basis, size);
+                 switch(op)
+                 {
+                 case sum:
+@@ -325,6 +336,8 @@ namespace litehtml
+             return std::nullopt;
+         }
+ 
++        constexpr int allow_size_keyword = 32;
++
+         class math_parser
+         {
+             const css_token_vector& tokens;
+@@ -360,7 +373,11 @@ namespace litehtml
+                 if(token.type == IDENT)
+                 {
+                     const auto name = lowcase(token.name());
+-                    if(name == "infinity")
++                    if(name == "size" && (options & allow_size_keyword))
++                    {
++                        node->op = math::size_keyword;
++                        node->type = length_type;
++                    } else if(name == "infinity")
+                     {
+                         node->value = std::numeric_limits<double>::infinity();
+                     } else if(name == "-infinity")
+@@ -513,6 +530,14 @@ namespace litehtml
+                 return index == tokens.size() ? result : nullptr;
+             }
+ 
++            // Parse a calc-sum directly from the original component values.
++            expression size_argument(size_t start, size_t end)
++            {
++                index = start;
++                auto result = sum();
++                return index == end && result && result->type == length_type ? result : nullptr;
++            }
++
+             static expression function(const css_token& token, int options, int depth = 0)
+             {
+                 if(depth > 128)
+@@ -608,7 +633,7 @@ namespace litehtml
+                         // Numeric mixing factors treat a percentage as a fraction,
+                         // independent of the length's percentage basis.
+                         const bool factor = mix && node->args.empty();
+-                        parser.options = factor ? f_percentage : options;
++                        parser.options = factor ? f_percentage | (options & allow_size_keyword) : options;
+                         arg = parser.sum();
+                         if(!arg) return nullptr;
+                         if(factor && arg->type != number_type && arg->type != percent_type) return nullptr;
+@@ -694,28 +719,15 @@ namespace litehtml
+ 
+     bool css_length::has_percentage() const
+     {
+-        if(m_fit_content_argument)
+-        {
+-            return m_fit_content_argument->has_percentage();
+-        }
+-        return !m_is_predefined && (m_units == css_units_percentage || (m_expression && m_expression->percentage));
++        return (m_sizing_argument && m_sizing_argument->has_percentage()) ||
++               (m_expression && m_expression->percentage) || (!m_is_predefined && m_units == css_units_percentage);
+     }
+ 
+     bool css_length::has_nonzero_percentage() const
+     {
+-        if(m_fit_content_argument)
+-        {
+-            return m_fit_content_argument->has_nonzero_percentage();
+-        }
+-        if(m_is_predefined)
+-        {
+-            return false;
+-        }
+-        if(m_expression)
+-        {
+-            return m_expression->has_nonzero_percentage();
+-        }
+-        return m_units == css_units_percentage && std::fpclassify(m_value) != FP_ZERO;
++        if(m_sizing_argument && m_sizing_argument->has_nonzero_percentage()) return true;
++        if(m_expression) return m_expression->has_nonzero_percentage();
++        return !m_is_predefined && m_units == css_units_percentage && std::fpclassify(m_value) != FP_ZERO;
+     }
+ 
+     float css_length::val() const
+@@ -755,7 +767,7 @@ namespace litehtml
+         {
+             m_expression = convert_expression(m_expression, convert);
+         }
+-        if(!has_percentage())
++        if(!m_is_predefined && !has_percentage())
+         {
+             const auto unit = m_units;
+             // Keep number-valued calculations deferred until their consuming context
+@@ -767,6 +779,69 @@ namespace litehtml
+         }
+     }
+ 
++    // CSS Sizing 4. Keep the keyword as the nominal size through layout and
++    // apply the typed calculation only once that keyword has a used value.
++    bool css_length::from_sizing_token(const css_token& token, const css_values& keywords, int depth)
++    {
++        if(depth > 32) return false;
++        const auto name = token.type == CV_FUNCTION ? lowcase(token.name()) : std::string{};
++        const auto& args = token.value;
++        if(name == "stretch" || name == "fit-content")
++        {
++            css_length argument;
++            if(args.size() != 1 || !argument.from_token(args.front(), f_length_percentage | f_positive)) return false;
++            predef(name == "stretch" ? sizing_stretch_function : sizing_fit_content_function);
++            set_sizing_argument(argument);
++            return true;
++        }
++        if(name != "calc-size") return from_token(token, f_length_percentage | f_positive, keywords);
++
++        const auto split = std::find_if(args.begin(), args.end(), [](const auto& t) { return t.type == COMMA; });
++        const auto n = static_cast<size_t>(split - args.begin());
++        if(n == 0 || n + 1 >= args.size()) return false;
++        const auto& first = args.front();
++        const bool any = n == 1 && first.ident() == "any";
++        css_length basis;
++        if(!any)
++        {
++            if(n == 1 && (first.type == IDENT || (first.type == CV_FUNCTION &&
++                            is_one_of(lowcase(first.name()), "calc-size", "stretch", "fit-content"))))
++            {
++                if(first.ident() == "none" || !basis.from_sizing_token(first, keywords, depth + 1)) return false;
++            } else
++            {
++                basis.m_expression = math_parser(args, f_length_percentage, depth).size_argument(0, n);
++                if(!basis.m_expression) return false;
++            }
++        }
++        auto calculation = math_parser(args, f_length_percentage | (any ? 0 : allow_size_keyword), depth)
++                               .size_argument(n + 1, args.size());
++        if(!calculation) return false;
++        auto result = std::make_shared<math>();
++        result->op = math::size_calculation;
++        result->type = length_type;
++        result->args = {std::move(basis.m_expression), std::move(calculation)};
++        for(const auto& part : result->args)
++        {
++            if(!part) continue;
++            result->percentage |= part->percentage;
++            result->needs_conversion |= part->needs_conversion;
++            result->tree_depth = std::max(result->tree_depth, part->tree_depth + 1);
++        }
++        if(result->tree_depth > 128) return false;
++        *this = std::move(basis);
++        m_expression = std::move(result);
++        m_units = css_units_px;
++        m_non_negative = true;
++        return true;
++    }
++
++    pixel_t css_length::calculate_size(pixel_t size, pixel_t percentage_base) const
++    {
++        if(!is_calculated_size()) return size;
++        return pixel_t(calculation_value(m_expression->evaluate(percentage_base.value(), size.value()), true, css_units_px));
++    }
++
+     bool parse_calculated_angle(const css_token& token, float& degrees, bool percents_allowed)
+     {
+         const auto expr = math_parser::function(token, percents_allowed ? f_percentage : 0);
+@@ -824,7 +899,7 @@ namespace litehtml
+                 return true;
+             }
+             m_expression = std::move(expr);
+-            m_fit_content_argument.reset();
++            m_sizing_argument.reset();
+             m_is_predefined = false;
+             m_units         = unit;
+             m_value         = 0;
+@@ -897,13 +972,18 @@ namespace litehtml
+ 
+     std::string css_length::to_string() const
+     {
+-        if(m_fit_content_argument)
+-        {
+-            return "fit-content(" + m_fit_content_argument->to_string() + ")";
+-        }
+         if(m_is_predefined)
+         {
+-            return "def(" + std::to_string(m_predef) + ")";
++            std::string text = "def(" + std::to_string(m_predef) + ")";
++            if(m_sizing_argument)
++            {
++                text = (m_predef == sizing_stretch_function ? "stretch(" : "fit-content(") +
++                       m_sizing_argument->to_string() + ")";
++            } else if(m_expression)
++            {
++                text = css_values(flex_basis_strings).value_by_index(m_predef);
++            }
++            return m_expression ? m_expression->to_string(text) : text;
+         }
+         if(m_expression)
+         {
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 800c18e..2ce572a 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -225,6 +225,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+             ? 0_px
+             : doc->to_pixels(m_vertical_align_length, m_font_metrics, m_line_height.computed_value);
+ 
++    m_aspect_ratio = el->get_property<float>(_aspect_ratio_, false, 0.0f, offset(m_aspect_ratio));
+     m_css_width  = el->get_property<css_length>(_width_, false, _auto, offset(m_css_width));
+     m_css_height = el->get_property<css_length>(_height_, false, _auto, offset(m_css_height));
+ 
+@@ -438,7 +439,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     m_column_width = el->get_property<css_length>(_column_width_, false, _auto, offset(m_column_width));
+     doc->cvt_units(m_column_width, m_font_metrics, 0_px);
+     // The used column width is clamped to a minimum of 1px.
+-    if(!m_column_width.is_predefined() && m_column_width.val() < 1)
++    if(!m_column_width.is_predefined() && !m_column_width.has_percentage() && m_column_width.val() < 1)
+     {
+         m_column_width.set_value(1, css_units_px);
+     }
+@@ -1128,6 +1129,7 @@ std::string litehtml::css_properties::layout_signature() const
+     add_border("border_top", m_css_borders.top);
+     add_border("border_bottom", m_css_borders.bottom);
+ 
++    if(m_aspect_ratio != 0) add_float("aspect_ratio", m_aspect_ratio);
+     add_length("width", m_css_width);
+     add_length("height", m_css_height);
+     add_length("min_width", m_css_min_width);
+diff --git a/src/document.cpp b/src/document.cpp
+index 3d71672..c25114b 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -1035,16 +1035,11 @@ namespace litehtml
+ 
+     void document::cvt_units(css_length& val, const font_metrics& metrics, pixel_t size) const
+     {
+-        if(const auto* argument = val.fit_content_argument())
++        if(const auto* argument = val.sizing_argument())
+         {
+             auto resolved = *argument;
+             cvt_units(resolved, metrics, size);
+-            val.set_fit_content(resolved);
+-            return;
+-        }
+-        if(val.is_predefined())
+-        {
+-            return;
++            val.set_sizing_argument(resolved);
+         }
+         if(val.is_expression())
+         {
+@@ -1052,7 +1047,7 @@ namespace litehtml
+                 [&](float value, css_units unit) { return to_pixels(css_length(value, unit), metrics, size).value(); });
+             return;
+         }
+-        if(val.units() != css_units_percentage)
++        if(!val.is_predefined() && val.units() != css_units_percentage)
+         {
+             val.set_value(static_cast<float>(to_pixels(val, metrics, size)), css_units_px);
+         }
+diff --git a/src/flex_item.cpp b/src/flex_item.cpp
+index 831a655..a3c4b40 100644
+--- a/src/flex_item.cpp
++++ b/src/flex_item.cpp
+@@ -230,7 +230,9 @@ void litehtml::flex_item_row_direction::direction_specific_init(const litehtml::
+     }
+     const auto& width       = el->css().get_width();
+     const auto  width_value = [&](const css_length& value) {
+-        return value.is_intrinsic_sizing() ? el->resolve_intrinsic_width(value, self_size.render_width)
++        if(value.is_stretch_sizing())
++            return el->stretch_size(value, true, self_size.render_width, self_size.height).value_or(0_px);
++        return value.is_keyword_size() ? el->resolve_intrinsic_width(value, self_size.render_width)
+                                            : value.calc_percent(self_size.render_width);
+     };
+     if(!el->css().get_max_width().is_auto_or_none())
+@@ -282,10 +284,10 @@ void litehtml::flex_item_row_direction::direction_specific_init(const litehtml::
+         }
+     }
+ 
+-    // The sizing function and flex_basis_max_content share a predef value.
+-    if(el->css().get_flex_basis().fit_content_argument())
++    const auto& basis = el->css().get_flex_basis();
++    if(basis.is_stretch_sizing() || basis.sizing_argument())
+     {
+-        base_size = width_value(el->css().get_flex_basis()) + el->render_offset_width();
++        base_size = width_value(basis) + el->render_offset_width();
+     } else if(flex_basis_predefined)
+     {
+         if(predef == flex_basis_auto && width.is_auto_or_none())
+@@ -297,9 +299,7 @@ void litehtml::flex_item_row_direction::direction_specific_init(const litehtml::
+         switch(predef)
+         {
+         case flex_basis_auto:
+-            base_size = (width.is_intrinsic_sizing() ? el->resolve_intrinsic_width(width, self_size.render_width)
+-                                                     : width.calc_percent(self_size.render_width)) +
+-                        el->render_offset_width();
++            base_size = width_value(width) + el->render_offset_width();
+             break;
+         case flex_basis_fit_content:
+         case flex_basis_content:
+@@ -315,6 +315,11 @@ void litehtml::flex_item_row_direction::direction_specific_init(const litehtml::
+             base_size = min_size;
+             break;
+         }
++        if(basis.is_calculated_size())
++        {
++            const auto outside = el->render_offset_width();
++            base_size = std::max(el->box_sizing_width(), basis.calculate_size(base_size - outside, self_size.render_width)) + outside;
++        }
+     } else
+     {
+         // Row layout already has a resolved inner width, including for auto/percentage CSS widths.
+@@ -461,7 +466,10 @@ void litehtml::flex_item_column_direction::direction_specific_init(const litehtm
+     pixel_t render_width;
+     // intrinsic size doesn't include width property processing, so we need to check it here
+     // Percentages resolve against the container's content box, not its border-box width.
+-    if(el->css().get_width().is_intrinsic_sizing())
++    if(el->css().get_width().is_stretch_sizing())
++    {
++        render_width = el->stretch_size(el->css().get_width(), true, self_size.render_width, self_size.height).value_or(0_px);
++    } else if(el->css().get_width().is_keyword_size())
+     {
+         render_width = el->resolve_intrinsic_width(el->css().get_width(), self_size.render_width);
+     } else if(!el->css().get_width().is_predefined())
+@@ -517,17 +525,31 @@ void litehtml::flex_item_column_direction::direction_specific_init(const litehtm
+         return value + el->render_offset_height();
+     };
+ 
+-    if(intrinsic_max_height)
++    const auto size_base = percentage_base.type == containing_block_context::cbc_value_type_auto ? 0_px : percentage_base.value;
++    const auto stretch_height = [&](const css_length& value) {
++        return el->stretch_size(value, false, self_size.render_width, percentage_base);
++    };
++    const auto calculate_height = [&](const css_length& value, pixel_t outer) {
++        const auto outside = el->render_offset_height();
++        return std::max(el->box_sizing_height(), value.calculate_size(outer - outside, size_base)) + outside;
++    };
++    if(el->css().get_max_height().is_stretch_sizing())
++    {
++        if(auto used = stretch_height(el->css().get_max_height())) max_size = *used + el->render_offset_height();
++    } else if(intrinsic_max_height)
+     {
+-        max_size = intrinsic_height;
++        max_size = calculate_height(el->css().get_max_height(), intrinsic_height);
+     } else if(!el->css().get_max_height().is_predefined())
+     {
+         max_size = el->css().get_max_height().calc_percent(self_size.height) + el->render_offset_height();
+     }
+ 
+-    if(intrinsic_min_height)
++    if(el->css().get_min_height().is_stretch_sizing())
++    {
++        if(auto used = stretch_height(el->css().get_min_height())) min_size = *used + el->render_offset_height();
++    } else if(intrinsic_min_height)
+     {
+-        min_size = intrinsic_height;
++        min_size = calculate_height(el->css().get_min_height(), intrinsic_height);
+     } else if(!is_table && el->css().get_min_height().is_auto_or_none() &&
+               is_scrollable_overflow(el->css().get_overflow_y()))
+     {
+@@ -560,7 +582,12 @@ void litehtml::flex_item_column_direction::direction_specific_init(const litehtm
+         max_size = min_size;
+     }
+ 
+-    if(flex_basis_predefined)
++    const auto& flex_base = el->css().get_flex_basis();
++    if(flex_base.is_stretch_sizing())
++    {
++        const auto used = stretch_height(flex_base);
++        base_size = used ? *used + el->render_offset_height() : calculate_height(flex_base, el->height());
++    } else if(flex_basis_predefined)
+     {
+         if(predef == flex_basis_auto && height_is_auto)
+         {
+@@ -584,6 +611,8 @@ void litehtml::flex_item_column_direction::direction_specific_init(const litehtm
+             }
+             break;
+         case flex_basis_max_content:
++        case flex_basis_content:
++        case sizing_fit_content_function:
+         case flex_basis_fit_content:
+             base_size = content_height + el->content_offset_height();
+             break;
+@@ -593,6 +622,7 @@ void litehtml::flex_item_column_direction::direction_specific_init(const litehtm
+         default:
+             base_size = is_table ? min_size + captions_height : min_size;
+         }
++        if(flex_base.is_calculated_size()) base_size = calculate_height(flex_base, base_size);
+     } else
+     {
+         if(el->css().get_flex_basis().has_percentage())
+diff --git a/src/flex_line.cpp b/src/flex_line.cpp
+index c2231b8..9056508 100644
+--- a/src/flex_line.cpp
++++ b/src/flex_line.cpp
+@@ -472,7 +472,11 @@ void litehtml::flex_line::init(pixel_t container_main_size, bool fit_container,
+         {
+             pixel_t render_width;
+             // intrinsic size doesn't include width property processing, so we need to check it here
+-            if(item->el->css().get_width().is_intrinsic_sizing())
++            if(item->el->css().get_width().is_stretch_sizing())
++            {
++                render_width = item->el->stretch_size(item->el->css().get_width(), true, self_size.render_width,
++                                                       self_size.height).value_or(0_px);
++            } else if(item->el->css().get_width().is_keyword_size())
+             {
+                 render_width = item->el->resolve_intrinsic_width(item->el->css().get_width(), self_size.render_width);
+             } else if(!item->el->css().get_width().is_predefined())
+diff --git a/src/render_block.cpp b/src/render_block.cpp
+index 1bab377..e64a042 100644
+--- a/src/render_block.cpp
++++ b/src/render_block.cpp
+@@ -202,6 +202,13 @@ litehtml::pixel_t litehtml::render_item_block::_render(pixel_t x, pixel_t y,
+     // A width clamped by min/max-width still reports the width its content takes without the clamp
+     const bool clamped = self_size.width.type != containing_block_context::cbc_value_type_absolute && !second_pass &&
+                          !is_root() && self_size.unclamped_render_width != self_size.render_width.value;
++    const auto& height_base = containing_block_size.height_for_percentages(src_el()->get_document()->mode());
++    const auto percentage_height = height_base.type == containing_block_context::cbc_value_type_auto
++                                       ? 0_px : height_base.value;
++    const auto natural_size = [&](const css_length& value, pixel_t content) {
++        const auto border = box_sizing_height();
++        return std::max(0_px, value.calculate_size(content + border, percentage_height) - border);
++    };
+     const bool intrinsic_min_height = css().get_min_height().is_intrinsic_sizing();
+     const bool intrinsic_max_height = css().get_max_height().is_intrinsic_sizing();
+     bool       content_measured     = false;
+@@ -243,11 +250,11 @@ litehtml::pixel_t litehtml::render_item_block::_render(pixel_t x, pixel_t y,
+ 
+         if(intrinsic_min_height)
+         {
+-            self_size.min_height = {natural_height, containing_block_context::cbc_value_type_absolute};
++            self_size.min_height = {natural_size(css().get_min_height(), natural_height), containing_block_context::cbc_value_type_absolute};
+         }
+         if(intrinsic_max_height)
+         {
+-            self_size.max_height = {natural_height, containing_block_context::cbc_value_type_absolute};
++            self_size.max_height = {natural_size(css().get_max_height(), natural_height), containing_block_context::cbc_value_type_absolute};
+         }
+     }
+ 
+@@ -303,6 +310,12 @@ litehtml::pixel_t litehtml::render_item_block::_render(pixel_t x, pixel_t y,
+         }
+     }
+ 
++    if(css().get_height().is_calculated_size() && self_size.height.type == containing_block_context::cbc_value_type_auto &&
++       !(containing_block_size.size_mode & containing_block_context::size_mode_ignore_css_height))
++    {
++        m_pos.height = natural_size(css().get_height(), m_pos.height);
++    }
++
+     const auto apply_min_height = [&]() {
+         if(self_size.min_height.type != containing_block_context::cbc_value_type_none)
+         {
+@@ -318,7 +331,8 @@ litehtml::pixel_t litehtml::render_item_block::_render(pixel_t x, pixel_t y,
+             m_pos.height = std::min<pixel_t>(m_pos.height, self_size.max_height);
+         }
+     };
+-    if(css().get_height().is_intrinsic_sizing() || intrinsic_min_height || intrinsic_max_height)
++    if(css().get_height().is_keyword_size() || css().get_min_height().is_keyword_size() ||
++       css().get_max_height().is_keyword_size())
+     {
+         apply_max_height();
+         apply_min_height();
+diff --git a/src/render_image.cpp b/src/render_image.cpp
+index 9cd36d4..c9c1fe5 100644
+--- a/src/render_image.cpp
++++ b/src/render_image.cpp
+@@ -31,40 +31,54 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
+     const auto& max_width              = css().get_max_width();
+     const auto& min_height             = css().get_min_height();
+     const auto& max_height             = css().get_max_height();
+-    const bool  intrinsic_width_limit  = min_width.is_intrinsic_sizing() || max_width.is_intrinsic_sizing();
+-    const bool  intrinsic_height_limit = min_height.is_intrinsic_sizing() || max_height.is_intrinsic_sizing();
+-    if(width.is_intrinsic_sizing() || height.is_intrinsic_sizing() || intrinsic_width_limit || intrinsic_height_limit)
++    const bool  intrinsic_width_limit  = min_width.is_keyword_size() || max_width.is_keyword_size();
++    const bool  intrinsic_height_limit = min_height.is_keyword_size() || max_height.is_keyword_size();
++    if(width.is_keyword_size() || height.is_keyword_size() || intrinsic_width_limit || intrinsic_height_limit ||
++       css().get_aspect_ratio() > 0)
+     {
+         const bool exact_width =
+             (containing_block_size.size_mode & containing_block_context::size_mode_exact_width) != 0;
+         const bool exact_height =
+             (containing_block_size.size_mode & containing_block_context::size_mode_exact_height) != 0;
+-        const bool definite_width = exact_width || !width.is_predefined();
+-        const bool definite_height =
+-            exact_height ||
+-            (!height.is_predefined() && self_size.height.type != containing_block_context::cbc_value_type_auto);
+-        const pixel_t preferred_width =
+-            std::max(0_px, (exact_width ? containing_block_size.width.value : width.calc_percent(parent_width)) -
+-                               box_sizing_width());
+-        const pixel_t preferred_height = std::max(0_px, self_size.height.value - box_sizing_height());
+-        const auto&   height_base      = containing_block_size.height_for_percentages(doc->mode());
+-        const bool    height_base_definite =
+-            height_base.type != containing_block_context::cbc_value_type_auto ||
+-            is_one_of(css().get_position(), element_position_absolute, element_position_fixed);
+-        const auto numeric_bound = [&](const css_length& value, pixel_t base, pixel_t box,
+-                                       bool definite) -> std::optional<pixel_t> {
+-            if(value.is_predefined() || (value.has_percentage() && !definite))
++        const auto& height_base = containing_block_size.height_for_percentages(doc->mode());
++        const bool height_base_definite = height_base.type != containing_block_context::cbc_value_type_auto ||
++                                         is_one_of(css().get_position(), element_position_absolute, element_position_fixed);
++        const auto percentage_height = height_base_definite ? height_base.value : 0_px;
++        const float natural = sz.height > 0_px ? sz.width.value() / sz.height.value() : 0;
++        const float ratio = css().get_aspect_ratio(natural);
++        const bool use_box = !css().uses_natural_ratio() || natural <= 0;
++        const auto inset_x = use_box ? box_sizing_width() : 0_px;
++        const auto inset_y = use_box ? box_sizing_height() : 0_px;
++        const auto resolve = [&](const css_length& value, bool horizontal) -> std::optional<pixel_t> {
++            const auto base = horizontal ? parent_width : percentage_height;
++            const auto box = horizontal ? box_sizing_width() : box_sizing_height();
++            if(value.is_stretch_sizing())
+             {
++                if(auto used = stretch_size(value, horizontal, parent_width, height_base, natural))
++                    return std::max(0_px, *used - box);
+                 return std::nullopt;
+             }
++            if(value.is_calculated_size())
++            {
++                const auto intrinsic = horizontal ? sz.width : sz.height;
++                return std::max(0_px, value.calculate_size(intrinsic + box, base) - box);
++            }
++            if(value.is_predefined() || (!horizontal && value.has_percentage() && !height_base_definite))
++                return std::nullopt;
+             return std::max(0_px, doc->to_pixels(value, css().get_font_metrics(), base) - box);
+         };
+-        const auto numeric_min_width = numeric_bound(min_width, parent_width, box_sizing_width(), true);
+-        const auto numeric_max_width = numeric_bound(max_width, parent_width, box_sizing_width(), true);
+-        const auto numeric_min_height =
+-            numeric_bound(min_height, height_base.value, box_sizing_height(), height_base_definite);
+-        const auto numeric_max_height =
+-            numeric_bound(max_height, height_base.value, box_sizing_height(), height_base_definite);
++        const auto used_width = resolve(width, true);
++        const auto used_height = resolve(height, false);
++        const bool definite_width = exact_width || used_width.has_value();
++        const bool definite_height = exact_height || used_height.has_value();
++        const auto preferred_width = exact_width ? std::max(0_px, parent_width - box_sizing_width())
++                                                 : used_width.value_or(sz.width);
++        const auto preferred_height = exact_height ? std::max(0_px, self_size.height.value - box_sizing_height())
++                                                   : used_height.value_or(sz.height);
++        const auto numeric_min_width = resolve(min_width, true);
++        const auto numeric_max_width = resolve(max_width, true);
++        const auto numeric_min_height = resolve(min_height, false);
++        const auto numeric_max_height = resolve(max_height, false);
+         const auto clamp = [](pixel_t value, const std::optional<pixel_t>& minimum,
+                               const std::optional<pixel_t>& maximum) {
+             if(maximum)
+@@ -78,31 +92,34 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
+             return value;
+         };
+         const auto width_from_height = [&](pixel_t value) {
+-            return sz.height != 0_px ? value * sz.width / sz.height : sz.width;
++            return ratio > 0 ? std::clamp((value + inset_y) * ratio - inset_x, 0_px, pixel_t(css_length::max_math_pixels)) : sz.width;
+         };
+         const auto height_from_width = [&](pixel_t value) {
+-            return sz.width != 0_px ? value * sz.height / sz.width : sz.height;
++            return ratio > 0 ? std::clamp((value + inset_x) / ratio - inset_y, 0_px, pixel_t(css_length::max_math_pixels)) : sz.height;
+         };
+ 
++        const auto intrinsic = [](const css_length& length) {
++            return length.is_intrinsic_sizing() && !length.is_calculated_size();
++        };
+         const pixel_t reference_width =
+             clamp(definite_width ? preferred_width : sz.width,
+-                  min_width.is_intrinsic_sizing() ? std::optional<pixel_t>(sz.width) : numeric_min_width,
+-                  max_width.is_intrinsic_sizing() ? std::optional<pixel_t>(sz.width) : numeric_max_width);
++                  intrinsic(min_width) ? std::optional<pixel_t>(sz.width) : numeric_min_width,
++                  intrinsic(max_width) ? std::optional<pixel_t>(sz.width) : numeric_max_width);
+         const pixel_t reference_height =
+             clamp(definite_height ? preferred_height : sz.height,
+-                  min_height.is_intrinsic_sizing() ? std::optional<pixel_t>(sz.height) : numeric_min_height,
+-                  max_height.is_intrinsic_sizing() ? std::optional<pixel_t>(sz.height) : numeric_max_height);
++                  intrinsic(min_height) ? std::optional<pixel_t>(sz.height) : numeric_min_height,
++                  intrinsic(max_height) ? std::optional<pixel_t>(sz.height) : numeric_max_height);
+         const auto intrinsic_width  = width_from_height(reference_height);
+         const auto intrinsic_height = height_from_width(reference_width);
+         m_intrinsic_content_height  = intrinsic_height;
+         const std::optional<pixel_t> used_min_width =
+-            min_width.is_intrinsic_sizing() ? std::optional<pixel_t>(intrinsic_width) : numeric_min_width;
++            intrinsic(min_width) ? std::optional<pixel_t>(intrinsic_width) : numeric_min_width;
+         const std::optional<pixel_t> used_max_width =
+-            max_width.is_intrinsic_sizing() ? std::optional<pixel_t>(intrinsic_width) : numeric_max_width;
++            intrinsic(max_width) ? std::optional<pixel_t>(intrinsic_width) : numeric_max_width;
+         const std::optional<pixel_t> used_min_height =
+-            min_height.is_intrinsic_sizing() ? std::optional<pixel_t>(intrinsic_height) : numeric_min_height;
++            intrinsic(min_height) ? std::optional<pixel_t>(intrinsic_height) : numeric_min_height;
+         const std::optional<pixel_t> used_max_height =
+-            max_height.is_intrinsic_sizing() ? std::optional<pixel_t>(intrinsic_height) : numeric_max_height;
++            intrinsic(max_height) ? std::optional<pixel_t>(intrinsic_height) : numeric_max_height;
+ 
+         if(definite_width && definite_height)
+         {
+@@ -120,7 +137,7 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
+         {
+             m_pos.width  = clamp(sz.width, used_min_width, used_max_width);
+             m_pos.height = height_from_width(m_pos.width);
+-            if(m_pos.width == sz.width)
++            if(m_pos.width == sz.width && !use_box)
+             {
+                 m_pos.height = clamp(sz.height, used_min_height, used_max_height);
+                 m_pos.width  = width_from_height(m_pos.height);
+@@ -282,7 +299,9 @@ void litehtml::render_item_image::calc_intrinsic_size()
+         {
+             intrinsic_height = std::max(intrinsic_height, *minimum);
+         }
+-        intrinsic_width = intrinsic_height * sz.width / sz.height;
++        if(css().uses_natural_ratio()) intrinsic_width = intrinsic_height * sz.width / sz.height;
++        else intrinsic_width = std::clamp((intrinsic_height + box_sizing_height()) * css().get_aspect_ratio() -
++                                           box_sizing_width(), 0_px, pixel_t(css_length::max_math_pixels));
+     }
+ 
+     // The intrinsic size is a content size, while the min/max sizes are box sizes: for a border-box
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index 790ff3f..ccf942a 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -623,6 +623,12 @@ void litehtml::render_item_inline_context::calc_intrinsic_size()
+ void litehtml::render_item_inline_context::fragment_atoms(pixel_t /*x*/, pixel_t y,
+                                                           std::vector<fragment_atom>& atoms) const
+ {
++    // A fixed-height block can occupy a column even without a line of text.
++    if(m_line_boxes.empty() && m_pos.height + m_padding.height() + m_borders.height() > 0_px)
++    {
++        push_self_fragment_atom(y, atoms);
++        return;
++    }
+     for(size_t i = 0; i < m_line_boxes.size(); i++)
+     {
+         fragment_atom atom;
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 7444b73..4aea427 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -168,10 +168,10 @@ void litehtml::render_item::update_height_dependency(uint64_t generation)
+     const bool  flex  = is_one_of(style.get_display(), display_flex, display_inline_flex);
+     // A multi-column container's layout depends on whether its height is definite: it changes the
+     // used column height and how much content flows into each column.
+-    m_height_dependent = style.is_multicol_container() || style.get_height().has_percentage() ||
++    m_height_dependent = style.is_multicol_container() || style.get_aspect_ratio() > 0 || style.get_height().has_percentage() ||
+                          style.get_min_height().has_percentage() || style.get_max_height().has_percentage() ||
+-                         style.get_height().is_intrinsic_sizing() || style.get_min_height().is_intrinsic_sizing() ||
+-                         style.get_max_height().is_intrinsic_sizing() || style.get_row_gap().has_percentage() ||
++                         style.get_height().is_keyword_size() || style.get_min_height().is_keyword_size() ||
++                         style.get_max_height().is_keyword_size() || style.get_row_gap().has_percentage() ||
+                          style.get_offsets().top.has_percentage() || style.get_offsets().bottom.has_percentage() ||
+                          is_one_of(style.get_display(), display_grid, display_inline_grid) ||
+                          (flex && style.get_flex_wrap() != flex_wrap_nowrap);
+@@ -391,25 +391,48 @@ litehtml::pixel_t litehtml::render_item::resolve_intrinsic_width(const css_lengt
+ {
+     const auto minimum = m_intrinsic_content_min_width + box_sizing_width();
+     const auto maximum = std::max(minimum, m_intrinsic_content_max_width + box_sizing_width());
+-    switch(value.predef())
+-    {
+-    case sizing_min_content:
+-        return minimum;
+-    case sizing_max_content:
+-        return maximum;
+-    case sizing_fit_content_function:
+-        if(const auto* argument = value.fit_content_argument())
+-        {
+-            const auto limit =
+-                src_el()->get_document()->to_pixels(*argument, css().get_font_metrics(), available_width);
+-            return std::min(maximum, std::max(minimum, limit));
+-        }
+-        [[fallthrough]];
+-    // Fall through to sizing_fit_content if no argument is provided
+-    case sizing_fit_content:
+-    default:
+-        return std::min(maximum, std::max(minimum, available_width - render_offset_width()));
+-    }
++    const auto limit = (value.sizing_argument() ? value.sizing_argument()->calc_percent(available_width)
++                                               : available_width) - render_offset_width();
++    pixel_t used = std::min(maximum, std::max(minimum, limit));
++    if(value.predef() == sizing_min_content) used = minimum;
++    if(value.predef() == sizing_max_content) used = maximum;
++    return std::max(box_sizing_width(), value.calculate_size(used, available_width));
++}
++
++std::optional<litehtml::pixel_t> litehtml::render_item::stretch_size(
++    const css_length& value, bool horizontal, pixel_t available_width,
++    const containing_block_context::typed_pixel& available_height, float natural_ratio) const
++{
++    // Stretch fits the margin box. Subtract only the part outside the box
++    // selected by box-sizing, keeping borders and padding as a lower bound.
++    const bool definite = available_height.type != containing_block_context::cbc_value_type_auto ||
++                          is_one_of(css().get_position(), element_position_absolute, element_position_fixed);
++    const auto base = horizontal ? available_width : definite ? available_height.value : 0_px;
++    const auto* argument = value.sizing_argument();
++    const float ratio = value.predef() == sizing_contain ? css().get_aspect_ratio(natural_ratio) : 0;
++    if(!horizontal && !definite && ratio <= 0 && (!argument || argument->has_percentage())) return std::nullopt;
++    const auto floor = horizontal ? box_sizing_width() : box_sizing_height();
++    auto used = (argument ? argument->calc_percent(base) : base) -
++                (horizontal ? render_offset_width() : render_offset_height());
++    if(ratio > 0)
++    {
++        // An indefinite height imposes no constraint on the target rectangle.
++        pixel_t width = available_width - render_offset_width();
++        pixel_t height = definite ? available_height.value - render_offset_height()
++                                  : pixel_t(css_length::max_math_pixels);
++        const auto& max_width = css().get_max_width();
++        const auto& max_height = css().get_max_height();
++        if(!max_width.is_predefined()) width = std::min(width, max_width.calc_percent(available_width));
++        if(!max_height.is_predefined() && (definite || !max_height.has_percentage()))
++            height = std::min(height, max_height.calc_percent(available_height));
++        const bool natural = natural_ratio > 0 && css().uses_natural_ratio();
++        const auto inset_x = natural ? box_sizing_width() : 0_px;
++        const auto inset_y = natural ? box_sizing_height() : 0_px;
++        width = std::max(0_px, width - inset_x);
++        height = std::max(0_px, height - inset_y);
++        used = horizontal ? std::min(width, height * ratio) + inset_x : std::min(height, width / ratio) + inset_y;
++    }
++    return std::max(floor, value.calculate_size(std::max(floor, used), base));
+ }
+ 
+ namespace
+@@ -1005,10 +1028,10 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+                                       padding.top.has_percentage() || padding.bottom.has_percentage() ||
+                                       margins.left.has_percentage() || margins.right.has_percentage() ||
+                                       margins.top.has_percentage() || margins.bottom.has_percentage();
+-    const bool  intrinsic_width = el_width.is_intrinsic_sizing() || el->css().get_min_width().is_intrinsic_sizing() ||
+-                                  el->css().get_max_width().is_intrinsic_sizing();
+-    const bool intrinsic_height = el_height.is_intrinsic_sizing() || el->css().get_min_height().is_intrinsic_sizing() ||
+-                                  el->css().get_max_height().is_intrinsic_sizing();
++    const bool  intrinsic_width = el_width.is_keyword_size() || el->css().get_min_width().is_keyword_size() ||
++                                  el->css().get_max_width().is_keyword_size();
++    const bool intrinsic_height = el_height.is_keyword_size() || el->css().get_min_height().is_keyword_size() ||
++                                  el->css().get_max_height().is_keyword_size();
+     const bool resolved_width   = intrinsic_width && !el_width.is_auto_or_none();
+     const bool resolved_height  = intrinsic_height && !el_height.is_auto_or_none();
+     if(intrinsic_width || intrinsic_height || percentage_outlines)
+@@ -1038,7 +1061,7 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+     auto fix_height_min_max = [&](pixel_t height) {
+         auto max_height = el->css().get_max_height();
+         auto min_height = el->css().get_min_height();
+-        if(!resolved_height && max_height.is_intrinsic_sizing())
++        if(!resolved_height && max_height.is_keyword_size())
+         {
+             height = std::min(height, el->m_pos.height + el->box_sizing_height());
+         } else if(!resolved_height && !max_height.is_predefined())
+@@ -1046,7 +1069,7 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+             pixel_t max_height_value = max_height.calc_percent(containing_block_size.height);
+             height                   = std::min(height, max_height_value);
+         }
+-        if(!resolved_height && min_height.is_intrinsic_sizing())
++        if(!resolved_height && min_height.is_keyword_size())
+         {
+             height = std::max(height, el->m_pos.height + el->box_sizing_height());
+         } else if(!resolved_height && !min_height.is_predefined())
+@@ -2705,7 +2728,13 @@ void litehtml::render_item::calc_cb_length(const css_length& len, pixel_t percen
+ void litehtml::render_item::calc_cb_width(const css_length& len, pixel_t percent_base,
+                                           containing_block_context::typed_pixel& out_value) const
+ {
+-    if(len.is_intrinsic_sizing())
++    if(len.is_calculated_size() && len.predef() == sizing_auto)
++    {
++        const auto basis = out_value.type == containing_block_context::cbc_value_type_auto
++                                ? out_value.value + box_sizing_width() : 0_px;
++        out_value.value = std::max(box_sizing_width(), len.calculate_size(basis, percent_base));
++        out_value.type = containing_block_context::cbc_value_type_absolute;
++    } else if(len.is_intrinsic_sizing())
+     {
+         auto available = percent_base;
+         if(len.predef() == sizing_fit_content &&
+@@ -2774,6 +2803,28 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+         ret.width.value = 0_px;
+     }
+ 
++    const bool out_of_flow = is_one_of(css().get_position(), element_position_absolute, element_position_fixed);
++    const auto& height_base = out_of_flow ? cb_context.height : cb_context.height_for_percentages(doc_mode);
++    const auto size_axis = [&](const css_length& length, bool horizontal, containing_block_context::typed_pixel& out) {
++        if(length.is_stretch_sizing())
++        {
++            if(auto result = stretch_size(length, horizontal, cb_context.width, height_base))
++                out = {*result, containing_block_context::cbc_value_type_absolute};
++        } else if(horizontal)
++        {
++            calc_cb_width(length, cb_context.width, out);
++        } else if(length.is_calculated_size() && length.predef() == sizing_auto &&
++                  out.type == containing_block_context::cbc_value_type_none)
++        {
++            out = {length.calculate_size(0_px, height_base.type == containing_block_context::cbc_value_type_auto
++                                                    ? 0_px : height_base.value),
++                   containing_block_context::cbc_value_type_absolute};
++        } else
++        {
++            calc_cb_length(length, height_base, out);
++        }
++    };
++
+     // Calculate width if css property is not auto
+     // We have to use aut value for display_table_cell also.
+     if(src_el()->css().get_display() != display_table_cell)
+@@ -2785,7 +2836,7 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+             ret.width.type  = containing_block_context::cbc_value_type_absolute;
+         } else
+         {
+-            calc_cb_width(css().get_width(), cb_context.width, ret.width);
++            size_axis(css().get_width(), true, ret.width);
+         }
+         if((cb_context.size_mode & containing_block_context::size_mode_exact_height) != 0)
+         {
+@@ -2794,14 +2845,12 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+         } else if((cb_context.size_mode & containing_block_context::size_mode_ignore_css_height) == 0)
+         {
+             const auto& height     = css().get_height();
+-            const bool out_of_flow = is_one_of(css().get_position(), element_position_absolute, element_position_fixed);
+-            const auto& percentage_base = out_of_flow ? cb_context.height : cb_context.height_for_percentages(doc_mode);
+             const bool  unresolved_percentage = !height.is_predefined() && height.has_percentage() &&
+-                                                percentage_base.type == containing_block_context::cbc_value_type_auto &&
++                                                height_base.type == containing_block_context::cbc_value_type_auto &&
+                                                 !out_of_flow;
+             if(!unresolved_percentage)
+             {
+-                calc_cb_length(height, percentage_base.value, ret.height);
++                size_axis(height, false, ret.height);
+             }
+         } else
+         {
+@@ -2820,24 +2869,24 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+ 
+     if(src_el()->css().get_display() != display_table_cell || !css().get_min_width().is_intrinsic_sizing())
+     {
+-        calc_cb_width(css().get_min_width(), cb_context.width, ret.min_width);
++        size_axis(css().get_min_width(), true, ret.min_width);
+     }
+     if(src_el()->css().get_display() != display_table_cell || !css().get_max_width().is_intrinsic_sizing())
+     {
+-        calc_cb_width(css().get_max_width(), cb_context.width, ret.max_width);
++        size_axis(css().get_max_width(), true, ret.max_width);
+     }
+ 
+     // In standards mode, an available height is not a definite percentage base.
+     const bool unresolved_height_base =
+         doc_mode != quirks_mode && cb_context.height.type == containing_block_context::cbc_value_type_auto &&
+         !is_one_of(css().get_position(), element_position_absolute, element_position_fixed);
+-    if(!unresolved_height_base || !css().get_min_height().has_percentage())
++    if(!unresolved_height_base || css().get_min_height().is_predefined() || !css().get_min_height().has_percentage())
+     {
+-        calc_cb_length(css().get_min_height(), cb_context.height, ret.min_height);
++        size_axis(css().get_min_height(), false, ret.min_height);
+     }
+-    if(!unresolved_height_base || !css().get_max_height().has_percentage())
++    if(!unresolved_height_base || css().get_max_height().is_predefined() || !css().get_max_height().has_percentage())
+     {
+-        calc_cb_length(css().get_max_height(), cb_context.height, ret.max_height);
++        size_axis(css().get_max_height(), false, ret.max_height);
+     }
+ 
+     // Issue #459: a flex item is rendered to its resolved main size via
+@@ -2861,6 +2910,16 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+         }
+     }
+ 
++    const float ratio = src_el()->is_replaced() || css().get_display() == display_table_cell ? 0 : css().get_aspect_ratio();
++    if(ratio > 0 && ret.width.type == containing_block_context::cbc_value_type_auto &&
++       ret.height.type != containing_block_context::cbc_value_type_auto && css().get_width().is_auto_or_none())
++    {
++        auto basis = ret.height.value;
++        if(ret.max_height.type != containing_block_context::cbc_value_type_none) basis = std::min(basis, ret.max_height.value);
++        if(ret.min_height.type != containing_block_context::cbc_value_type_none) basis = std::max(basis, ret.min_height.value);
++        const auto width = std::clamp(basis * ratio, box_sizing_width(), pixel_t(css_length::max_math_pixels));
++        ret.width = ret.render_width = {width, containing_block_context::cbc_value_type_absolute};
++    }
+     ret.unclamped_render_width = ret.render_width.value;
+ 
+     // An auto width is already a content width, so border-box limits must exclude padding and borders.
+@@ -2882,8 +2941,8 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+                 std::min(ret.render_width.value, ret.max_width.value - auto_width_sizing);
+         }
+     };
+-    if(css().get_width().is_intrinsic_sizing() || css().get_min_width().is_intrinsic_sizing() ||
+-       css().get_max_width().is_intrinsic_sizing())
++    if(css().get_width().is_keyword_size() || css().get_min_width().is_keyword_size() ||
++       css().get_max_width().is_keyword_size())
+     {
+         apply_max_width();
+         apply_min_width();
+@@ -2893,6 +2952,14 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+         apply_max_width();
+     }
+ 
++    if(ratio > 0 && ret.height.type == containing_block_context::cbc_value_type_auto &&
++       css().get_height().is_auto_or_none() && !(cb_context.size_mode & containing_block_context::size_mode_ignore_css_height))
++    {
++        const auto width = ret.render_width.value + auto_width_sizing;
++        const auto height = std::clamp(width / ratio, box_sizing_height(), pixel_t(css_length::max_math_pixels));
++        ret.height = {height, containing_block_context::cbc_value_type_absolute};
++    }
++
+     // Fix box sizing
+     if(ret.width.type != containing_block_context::cbc_value_type_auto)
+     {
+@@ -2923,7 +2990,6 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+             ret.quirks_height = ret.height;
+         } else
+         {
+-            const bool out_of_flow = is_one_of(css().get_position(), element_position_absolute, element_position_fixed);
+             const bool auto_height = css().get_height().is_auto_or_none();
+             // Auto-height html and body boxes can fill the viewport in quirks mode.
+             if(auto_height && !out_of_flow && css().get_float() == float_none &&
+diff --git a/src/render_multicol.cpp b/src/render_multicol.cpp
+index 692ebe1..2a6b461 100644
+--- a/src/render_multicol.cpp
++++ b/src/render_multicol.cpp
+@@ -108,7 +108,7 @@ void litehtml::render_item_multicol::calc_used_columns(const containing_block_co
+     const pixel_t content_width = self_size.render_width;
+     const int     count         = css().get_column_count();
+     const auto&   column_width  = css().get_column_width();
+-    if(count <= 0 && column_width.is_predefined())
++    if(count <= 0 && column_width.is_auto_or_none())
+     {
+         return; // not a multi-column container
+     }
+@@ -119,13 +119,23 @@ void litehtml::render_item_multicol::calc_used_columns(const containing_block_co
+ 
+     // The used values of column-count and column-width.
+     // https://drafts.csswg.org/css-multicol-1/#pseudo-algorithm
+-    const pixel_t specified  = column_width.is_predefined() ? 0_px : pixel_t(column_width.val());
++    pixel_t specified = column_width.calc_percent(content_width);
++    if(column_width.is_predefined() && !column_width.is_auto_or_none())
++    {
++        const auto limit = column_width.sizing_argument() ? column_width.sizing_argument()->calc_percent(content_width)
++                                                          : content_width;
++        if(column_width.predef() == sizing_min_content) specified = m_intrinsic_content_min_width;
++        else if(column_width.predef() == sizing_max_content) specified = m_intrinsic_content_max_width;
++        else if(column_width.is_stretch_sizing()) specified = limit;
++        else specified = std::min(m_intrinsic_content_max_width, std::max(m_intrinsic_content_min_width, limit));
++        specified = column_width.calculate_size(specified, content_width);
++    }
+     const pixel_t floor_size = std::max(1_px, specified);
+     const int     fitting =
+         std::max(1, static_cast<int>(std::floor(static_cast<float>((content_width + gap) / (floor_size + gap)))));
+ 
+     // When both are specified the count is the maximum number of columns.
+-    int n = count > 0 && !column_width.is_predefined() ? std::min(count, fitting) : (count > 0 ? count : fitting);
++    int n = count > 0 && !column_width.is_auto_or_none() ? std::min(count, fitting) : (count > 0 ? count : fitting);
+     // A very large count only creates degenerate columns; keep the geometry sane.
+     n = std::max(1, std::min(n, max_used_column_count));
+ 
+diff --git a/src/style.cpp b/src/style.cpp
+index b5120c1..bc02067 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1239,25 +1239,35 @@ namespace litehtml
+         }
+     }
+ 
+-    static bool parse_sizing_value(const css_token& val, css_length& length, const css_values& keywords)
++    static bool parse_aspect_ratio(const css_token_vector& tokens, float& ratio)
+     {
+-        if(val.type != CV_FUNCTION || lowcase(val.name()) != "fit-content")
+-        {
+-            return length.from_token(val, f_length_percentage | f_positive, keywords);
+-        }
+-        css_length argument;
+-        if(val.value.size() != 1 || !argument.from_token(val.value[0], f_length_percentage | f_positive))
+-        {
+-            return false;
++        if(tokens.empty() || tokens.size() > 4) return false;
++        const bool leading_auto = tokens.front().ident() == "auto";
++        size_t start = leading_auto ? 1 : 0;
++        size_t end = tokens.size();
++        const bool trailing_auto = !leading_auto && tokens.back().ident() == "auto";
++        if(trailing_auto) --end;
++        ratio = 0;
++        if(end == start) return leading_auto;
++        css_length numerator, denominator;
++        if(!numerator.from_token(tokens[start], f_number | f_positive)) return false;
++        if(end == start + 1) denominator = 1;
++        else if(end != start + 3 || tokens[start + 1].ch != '/' ||
++                !denominator.from_token(tokens[start + 2], f_number | f_positive)) return false;
++        // A degenerate ratio behaves like auto. A negative stored ratio means
++        // an image's natural ratio has priority over the supplied fallback.
++        if(numerator.val() > 0 && denominator.val() > 0)
++        {
++            ratio = std::min(css_length::max_math_pixels, numerator.val() / denominator.val());
++            if(leading_auto || trailing_auto) ratio = -ratio;
+         }
+-        length.set_fit_content(argument);
+         return true;
+     }
+ 
+     void style::add_sizing_property(string_id name, const css_token& val, const css_values& keywords, bool important)
+     {
+         css_length length;
+-        if(parse_sizing_value(val, length, keywords))
++        if(length.from_sizing_token(val, keywords))
+         {
+             add_parsed_property(name, property_value(length, important));
+         }
+@@ -1383,6 +1393,38 @@ namespace litehtml
+         if(name > _text_shadow_)
+         {
+             const auto& key = _s(name);
++            if(is_one_of(key, "size", "min-size", "max-size"))
++            {
++                const auto x = key == "size" ? _width_ : key == "min-size" ? _min_width_ : _max_width_;
++                const auto y = key == "size" ? _height_ : key == "min-size" ? _min_height_ : _max_height_;
++                if(vars != var_check::none)
++                {
++                    property_value pending(value, important, true);
++                    pending.m_var_shorthand = name;
++                    add_parsed_property(x, pending);
++                    add_parsed_property(y, pending);
++                    return;
++                }
++                if(value.size() > 2 || value.empty()) return;
++                if(value.size() == 1 && value.front().ident() == "inherit")
++                {
++                    inherit_property(x, important);
++                    inherit_property(y, important);
++                    return;
++                }
++                css_length first, second;
++                const css_values keywords = key == "max-size" ? css_values(sizing_none_strings)
++                                                               : css_values(sizing_auto_strings);
++                if(value.size() == 1 && is_one_of(value.front().ident(), "initial", "unset"))
++                {
++                    first.predef(sizing_auto);
++                } else if(!first.from_sizing_token(value.front(), keywords)) return;
++                if(value.size() == 1) second = first;
++                else if(!second.from_sizing_token(value.back(), keywords)) return;
++                add_parsed_property(x, property_value(first, important));
++                add_parsed_property(y, property_value(second, important));
++                return;
++            }
+             if(is_one_of(key, "place-items", "place-self", "place-content"))
+             {
+                 const auto align = key == "place-items" ? _align_items_ : key == "place-self" ? _align_self_ : _align_content_;
+@@ -1699,7 +1741,15 @@ namespace litehtml
+                 return add_length_property(name, val, auto_val, f_length_percentage, important);
+             }
+ 
+-        // auto | min-content | max-content | fit-content | fit-content() | <length-percentage [0,∞]>
++        case _aspect_ratio_:
++            {
++                float ratio = 0;
++                if(is_one_of(ident, "initial", "unset") || parse_aspect_ratio(value, ratio))
++                    add_parsed_property(name, property_value(ratio, important));
++                return;
++            }
++
++        // CSS Sizing 4 <box-size>
+         // https://developer.mozilla.org/en-US/docs/Web/CSS/width#formal_syntax
+         case _width_:
+         case _height_:
+@@ -1709,7 +1759,7 @@ namespace litehtml
+                 return add_sizing_property(name, val, sizing_auto_strings, important);
+             }
+ 
+-        // none | min-content | max-content | fit-content | fit-content() | <length-percentage [0,∞]>
++        // none | <box-size>
+         // https://developer.mozilla.org/en-US/docs/Web/CSS/max-width#formal_syntax
+         case _max_width_:
+         case _max_height_:
+@@ -1731,12 +1781,9 @@ namespace litehtml
+         case _font_size_:
+             return add_length_property(name, val, font_size_strings, f_length_percentage | f_positive, important);
+ 
+-        // column-width = auto | <length [0,∞]>  https://drafts.csswg.org/css-multicol-1/#column-width
++        // CSS Sizing 4 extends column-width with intrinsic and fit-content sizes.
+         case _column_width_:
+-            {
+-                constexpr auto auto_val = split_css_values<1>("auto");
+-                return add_length_property(name, val, auto_val, f_length | f_positive, important);
+-            }
++            return add_sizing_property(name, val, sizing_auto_strings, important);
+ 
+         // column-count = auto | <integer [1,∞]>  https://drafts.csswg.org/css-multicol-1/#column-count
+         case _column_count_:
+@@ -2856,8 +2903,6 @@ namespace litehtml
+     // https://drafts.csswg.org/css-multicol-1/#columns
+     void style::parse_columns(const css_token_vector& tokens, bool important)
+     {
+-        constexpr auto auto_val = split_css_values<1>("auto");
+-
+         if(tokens.empty() || tokens.size() > 2)
+         {
+             return;
+@@ -2881,7 +2926,7 @@ namespace litehtml
+             {
+                 count_value = static_cast<int>(token.n.number);
+                 has_count   = true;
+-            } else if(!has_width && width_value.from_token(token, f_length | f_positive, auto_val))
++            } else if(!has_width && width_value.from_sizing_token(token, sizing_auto_strings))
+             {
+                 has_width = true;
+             } else
+@@ -4343,7 +4388,7 @@ namespace litehtml
+                 {
+                     return false;
+                 }
+-                return parse_sizing_value(tok, m_basis, flex_basis_strings);
++                return m_basis.from_sizing_token(tok, flex_basis_strings);
+             }
+         };
+         flex flex;

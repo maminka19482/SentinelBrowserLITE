@@ -9,6 +9,7 @@
 // publish it with CREATE_NEW so an existing file is never replaced.
 
 #include "image.h"
+#include "svg.h"
 
 #include <windows.h>
 #include <objbase.h>
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <utility>
@@ -43,11 +45,13 @@ enum class Format { png, jpeg, gif, bmp, ico, webp };
 
 struct SourceInfo {
     Format format = Format::png;
+    bool has_resolution = false;
     unsigned width = 0;
     unsigned height = 0;
 };
 
 struct PngHeader {
+    bool has_resolution = false;
     unsigned width = 0;
     unsigned height = 0;
 };
@@ -104,6 +108,8 @@ bool read_png_header(std::span<const unsigned char> in, PngHeader& out, bool req
         if (in.size() - pos < need) return false;
 
         if (std::memcmp(type, "acTL", 4) == 0) return false;
+        if (std::memcmp(type, "pHYs", 4) == 0 && len == 9 && type[12] == 1 && be32(type+4) && be32(type+8))
+            out.has_resolution = true;
         if (std::memcmp(type, "IDAT", 4) == 0) {
             seen_idat = true;
             if (!require_iend) return true;
@@ -116,7 +122,7 @@ bool read_png_header(std::span<const unsigned char> in, PngHeader& out, bool req
 
 // Walks JPEG segments up to the first SOF, which carries the frame size. Placed
 // before any decoding so a hostile header cannot reach WIC.
-bool read_jpeg_size(std::span<const unsigned char> in, unsigned& w, unsigned& h) {
+bool read_jpeg_size(std::span<const unsigned char> in, unsigned& w, unsigned& h, bool& has_resolution) {
     if (in.size() < 4 || in[0] != 0xff || in[1] != 0xd8) return false;
     std::size_t pos = 2;
     while (pos + 4 <= in.size()) {
@@ -130,6 +136,8 @@ bool read_jpeg_size(std::span<const unsigned char> in, unsigned& w, unsigned& h)
         if (pos + 2 > in.size()) return false;
         const unsigned len = (static_cast<unsigned>(in[pos]) << 8) | in[pos + 1];
         if (len < 2 || pos + len > in.size()) return false;
+        if (marker == 0xe0 && len >= 16 && std::memcmp(in.data() + pos + 2, "JFIF\0", 5) == 0 &&
+            (in[pos + 9] == 1 || in[pos + 9] == 2)) has_resolution = true;
         const bool sof = marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 &&
                          marker != 0xcc;
         if (sof) {
@@ -227,6 +235,7 @@ bool sniff(std::span<const unsigned char> in, SourceInfo& out) {
         out.format = Format::png;
         out.width = header.width;
         out.height = header.height;
+        out.has_resolution = header.has_resolution;
         return true;
     }
     if (in.size() >= 16 && std::memcmp(p, "RIFF", 4) == 0 && std::memcmp(p + 8, "WEBP", 4) == 0) {
@@ -239,13 +248,14 @@ bool sniff(std::span<const unsigned char> in, SourceInfo& out) {
     }
     if (read_bmp_size(in, out.width, out.height)) {
         out.format = Format::bmp;
+        out.has_resolution = in.size() >= 46 && le32(p + 14) >= 40 && le32(p + 38) && le32(p + 42);
         return true;
     }
     if (read_icon_size(in, out.width, out.height)) {
         out.format = Format::ico;
         return true;
     }
-    if (read_jpeg_size(in, out.width, out.height)) {
+    if (read_jpeg_size(in, out.width, out.height, out.has_resolution)) {
         out.format = Format::jpeg;
         return true;
     }
@@ -511,11 +521,37 @@ bool write_new_file(const std::filesystem::path& path, std::span<const unsigned 
 
 }  // namespace
 
-Raster decode_image(std::span<const unsigned char> data, unsigned max_edge, std::size_t max_bytes) {
+Raster decode_image(std::span<const unsigned char> data, unsigned max_edge, std::size_t max_bytes,
+                    std::size_t* inline_svg_bytes) {
     if (data.empty() || data.size() > kMaxInputBytes || max_edge == 0 || max_bytes == 0) return {};
 
     SourceInfo source;
-    if (!sniff(data, source) || !dims_ok(source.width, source.height)) return {};
+    if (!sniff(data, source)) {
+        if (data.size() > (1u << 20) || !max_bytes) return {};
+        const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+        const auto first = text.find_first_not_of(" \t\r\n");
+        if (first == text.npos || (text[first] != '<' && !text.starts_with("\xef\xbb\xbf"))) return {};
+        SvgSource svg;
+        unsigned w = 0, h = 0;
+        if (!parse_svg(data, svg) || !dims_ok(svg.width, svg.height) ||
+            !fit_within(svg.width, svg.height, max_edge, w, h) || !bytes_within(w, h, max_bytes)) return {};
+        auto result = render_svg(svg, w, h);
+        if(inline_svg_bytes && !result.pixels.empty()) {
+            // Keep just one source representation. Large fragments can still
+            // use root styles if their sanitized drawing passes fit the cap.
+            if(data.size() + std::string{}.capacity() <= *inline_svg_bytes) {
+                std::string{}.swap(svg.xml);
+                std::vector<SvgEffect>{}.swap(svg.layers);
+                svg.fragment.assign(data.begin(),data.end());
+            }
+            if(svg.storage() <= *inline_svg_bytes) {
+                *inline_svg_bytes -= svg.storage();
+                result.inline_svg = std::make_shared<SvgSource>(std::move(svg));
+            }
+        }
+        return result;
+    }
+    if (!dims_ok(source.width, source.height)) return {};
 
     const unsigned cap = std::min(max_edge, kMaxAxis);
     if (source.format == Format::webp) {
@@ -545,6 +581,27 @@ Raster decode_image(std::span<const unsigned char> data, unsigned max_edge, std:
     raster.height = out_h;
     raster.original_width = wic.width;
     raster.original_height = wic.height;
+    // WIC synthesizes a density for formats with no metadata. Preserve the
+    // distinction so a CSS from-image fallback works on ordinary image files.
+    if (source.format == Format::jpeg) {
+        ComPtr<IWICMetadataQueryReader> metadata;
+        if (SUCCEEDED(wic.frame->GetMetadataQueryReader(&metadata))) {
+            PROPVARIANT value{};
+            if (SUCCEEDED(metadata->GetMetadataByName(L"/app1/ifd/{ushort=274}", &value)) &&
+                value.vt == VT_UI2 && value.uiVal >= 1 && value.uiVal <= 8) {
+                constexpr unsigned turns[] = {0, 4, 2, 6, 5, 1, 7, 3};
+                raster.orientation = turns[value.uiVal - 1];
+            }
+            PropVariantClear(&value);
+            if (SUCCEEDED(metadata->GetMetadataByName(L"/app1/ifd/{ushort=282}", &value)))
+                source.has_resolution = true;
+            PropVariantClear(&value);
+        }
+    }
+    double x = 0, y = 0;
+    if (source.has_resolution && SUCCEEDED(wic.frame->GetResolution(&x, &y)) &&
+        x > 0 && y > 0 && std::isfinite(x) && std::isfinite(y))
+        raster.resolution = static_cast<float>(x / 96.0);
     raster.pixels = std::move(pixels);
     return raster;
 }

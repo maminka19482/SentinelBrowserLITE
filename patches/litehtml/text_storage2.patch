@@ -1,0 +1,378 @@
+diff --git a/include/litehtml/el_text.h b/include/litehtml/el_text.h
+index 531274a..f0bf3e1 100644
+--- a/include/litehtml/el_text.h
++++ b/include/litehtml/el_text.h
+@@ -14,7 +14,6 @@ namespace litehtml
+         // Most runs render their source verbatim. Common whitespace substitutions
+         // need no allocation, even on pages containing thousands of single spaces.
+         enum class whitespace : unsigned char { original, space, tab, empty, ideographic, trimmed };
+-        std::unique_ptr<std::string> m_transformed_text;
+         size                         m_size;
+         bool                         m_has_soft_hyphen = false;
+         whitespace                   m_whitespace = whitespace::original;
+diff --git a/include/litehtml/element.h b/include/litehtml/element.h
+index 62c4145..eadb768 100644
+--- a/include/litehtml/element.h
++++ b/include/litehtml/element.h
+@@ -9,6 +9,7 @@
+ #include <functional>
+ #include <list>
+ #include <memory>
++#include <optional>
+ #include <tuple>
+ #include <vector>
+ 
+@@ -39,7 +40,9 @@ namespace litehtml
+       protected:
+         std::weak_ptr<element>  m_parent;
+         std::weak_ptr<document> m_doc;
+-        elements_list           m_children;
++        // Only tags retain child nodes. Raw text, comments and style/script
++        // elements need neither a vector nor an allocation for an empty list.
++        virtual elements_list* mutable_children() { return nullptr; }
+         // Identical cascades with identical inherited inputs may share their computed styles.
+         // Call writable_css() before applying an element-specific override.
+         std::shared_ptr<css_properties> m_css;
+@@ -47,19 +50,38 @@ namespace litehtml
+         virtual std::shared_ptr<css_properties>* text_style_slot() { return nullptr; }
+         // The render tree owns the boxes. Only split elements need more than one weak link.
+         std::weak_ptr<render_item> m_render;
+-        std::unique_ptr<std::vector<std::weak_ptr<render_item>>> m_extra_renders;
+ 
+         virtual void select_all(const css_selector& selector, elements_list& res);
+         element::ptr _add_before_after(int type, const style& style);
+ 
+       private:
+-        std::unique_ptr<std::map<string_id, int>> m_counter_values;
++        // Most nodes need only their first render link. Keep occasional
++        // counters, split boxes and transformed strings independent so a
++        // render-tree rebuild cannot invalidate the source or display text.
++        struct auxiliary_data
++        {
++            std::unique_ptr<std::vector<std::weak_ptr<render_item>>> extra_renders;
++            std::unique_ptr<std::map<string_id, int>> counters;
++            std::optional<std::string> transformed_text;
++        };
++        std::unique_ptr<auxiliary_data> m_aux;
++
++        auxiliary_data& auxiliary()
++        {
++            if(!m_aux) m_aux = std::make_unique<auxiliary_data>();
++            return *m_aux;
++        }
++
++        void release_empty_auxiliary()
++        {
++            if(m_aux && !m_aux->extra_renders && !m_aux->counters && !m_aux->transformed_text) m_aux.reset();
++        }
+ 
+         bool local_counter(string_id name, std::map<string_id, int>::iterator& found)
+         {
+-            if(!m_counter_values) return false;
+-            found = m_counter_values->find(name);
+-            return found != m_counter_values->end();
++            if(!m_aux || !m_aux->counters) return false;
++            found = m_aux->counters->find(name);
++            return found != m_aux->counters->end();
+         }
+ 
+       public:
+@@ -102,7 +124,7 @@ namespace litehtml
+         bool is_table_skip() const;
+ 
+         std::shared_ptr<document>                  get_document() const;
+-        const elements_list& children() const;
++        virtual const elements_list& children() const;
+ 
+         std::shared_ptr<render_item> get_render_item();
+ 
+@@ -297,7 +319,12 @@ namespace litehtml
+ 
+         std::string get_counter_value(const std::string& counter_name);
+         std::string get_counters_value(const std::vector<std::string>& parameters);
+-        void        clear_counters() { m_counter_values.reset(); }
++        void        clear_counters()
++        {
++            if(!m_aux) return;
++            m_aux->counters.reset();
++            release_empty_auxiliary();
++        }
+         void        increment_counter(const string_id& counter_name_id, int increment = 1);
+         void        reset_counter(const string_id& counter_name_id, int value = 0);
+ 
+@@ -418,7 +445,8 @@ namespace litehtml
+ 
+     inline const elements_list& element::children() const
+     {
+-        return m_children;
++        static const elements_list empty;
++        return empty;
+     }
+ 
+     inline std::shared_ptr<render_item> element::get_render_item()
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 5493f35..61b6198 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -65,6 +65,8 @@ namespace litehtml
+         using ptr = std::shared_ptr<html_tag>;
+ 
+       protected:
++        elements_list          m_children;
++        elements_list* mutable_children() override { return &m_children; }
+         string_id              m_tag = empty_id;
+         string_id              m_id  = empty_id;
+         mutable uint32_t       m_random_id = 0;
+@@ -173,6 +175,7 @@ namespace litehtml
+         css_quotes get_quotes() const override;
+ 
+         elements_list& children();
++        const elements_list& children() const override { return m_children; }
+ 
+         int select(const css_selector::vector& selector_list, bool apply_pseudo = true) override;
+         int select(const std::string& selector) override;
+diff --git a/src/document.cpp b/src/document.cpp
+index 5935861..1fcfe75 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -483,7 +483,7 @@ namespace litehtml
+                         if(!closed && node->v.element.children.length > 1 &&
+                            node->v.element.tag != GUMBO_TAG_STYLE && node->v.element.tag != GUMBO_TAG_SCRIPT)
+                         {
+-                            ret->m_children.reserve(node->v.element.children.length);
++                            if(auto* nodes = ret->mutable_children()) nodes->reserve(node->v.element.children.length);
+                         }
+                         GumboNode* summary = nullptr;
+                         if(details)
+@@ -574,10 +574,11 @@ namespace litehtml
+             break;
+         case GUMBO_NODE_WHITESPACE:
+             {
+-                std::string str = node->v.text.text;
+-                for(size_t i = 0; i < str.length(); i++)
++                const auto doc = shared_from_this();
++                for(const char* p = node->v.text.text; *p; ++p)
+                 {
+-                    elements.push_back(std::make_shared<el_space>(str.substr(i, 1).c_str(), shared_from_this()));
++                    const char space[] = {*p, 0};
++                    elements.push_back(std::make_shared<el_space>(space, doc));
+                 }
+             }
+             break;
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index c322a64..82f6a2b 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -135,7 +135,7 @@ const std::string& litehtml::el_text::display_text() const
+             static const std::string separator("\u3000");
+             return separator;
+         }
+-    default:                return m_transformed_text ? *m_transformed_text : m_text;
++    default:                return m_aux && m_aux->transformed_text ? *m_aux->transformed_text : m_text;
+     }
+ }
+ 
+@@ -195,7 +195,7 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+         }
+     }
+ 
+-    m_transformed_text.reset();
++    if(m_aux) m_aux->transformed_text.reset();
+     m_whitespace = whitespace::original;
+     if(m_text == "\u200b")
+     {
+@@ -254,10 +254,12 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+         }
+         if(transformed != m_text)
+         {
+-            m_transformed_text = std::make_unique<std::string>(std::move(transformed));
++            auxiliary().transformed_text.emplace(std::move(transformed));
+         }
+     }
+ 
++    release_empty_auxiliary();
++
+     font_metrics fm;
+     uint_ptr     font = 0;
+     if(el_parent)
+diff --git a/src/element.cpp b/src/element.cpp
+index f7dbc82..8a81bf0 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -647,7 +647,7 @@ namespace litehtml
+         inner_text_builder builder;
+         inner_text_context ctx;
+         ctx.select_contents = tag() == _select_;
+-        for(const auto& child : m_children)
++        for(const auto& child : children())
+         {
+             collect_inner_text(child, builder, ctx);
+         }
+@@ -726,10 +726,10 @@ namespace litehtml
+             cout.end_attrs_group();
+         }
+ 
+-        if(!m_children.empty())
++        if(!children().empty())
+         {
+             cout.begin_attrs_group("children");
+-            for(const auto& el : m_children)
++            for(const auto& el : children())
+             {
+                 el->dump(cout);
+             }
+@@ -748,7 +748,7 @@ namespace litehtml
+         if(is_space() && !is_break() && rendered_text() && rendered_text()->empty()) return;
+         if(css().get_display() == display_contents)
+         {
+-            for(const auto& child : m_children)
++            for(const auto& child : children())
+             {
+                 child->append_render_item(parent_ri);
+             }
+@@ -799,7 +799,7 @@ namespace litehtml
+         {
+             ret->parent(parent_ri);
+             if(css().skips_contents()) return ret;
+-            for(const auto& el : m_children)
++            for(const auto& el : children())
+             {
+                 el->append_render_item(ret);
+             }
+@@ -809,20 +809,25 @@ namespace litehtml
+ 
+     void element::add_render(const std::shared_ptr<render_item>& ri)
+     {
+-        if(m_render.expired() && !m_extra_renders)
++        if(m_render.expired() && (!m_aux || !m_aux->extra_renders))
+         {
+             m_render = ri;
+             return;
+         }
+-        if(!m_extra_renders) m_extra_renders = std::make_unique<std::vector<std::weak_ptr<render_item>>>();
+-        m_extra_renders->push_back(ri);
++        auto& extra = auxiliary().extra_renders;
++        if(!extra) extra = std::make_unique<std::vector<std::weak_ptr<render_item>>>();
++        extra->push_back(ri);
+     }
+ 
+     void element::clear_renders()
+     {
+         m_render.reset();
+-        m_extra_renders.reset();
+-        for(const auto& child : m_children)
++        if(m_aux)
++        {
++            m_aux->extra_renders.reset();
++            release_empty_auxiliary();
++        }
++        for(const auto& child : children())
+         {
+             child->clear_renders();
+         }
+@@ -864,7 +869,7 @@ namespace litehtml
+                 });
+                 if(el->css().get_display() == display_contents)
+                 {
+-                    for(const auto& child : el->m_children)
++                    for(const auto& child : el->children())
+                     {
+                         self(child, self);
+                     }
+@@ -873,7 +878,7 @@ namespace litehtml
+             process_boxes(shared_from_this(), process_boxes);
+             if(css().get_display() != display_contents)
+             {
+-                for(const auto& el : m_children)
++                for(const auto& el : children())
+                 {
+                     process_boxes(el, process_boxes);
+                 }
+@@ -881,7 +886,7 @@ namespace litehtml
+ 
+             update.changed_elements.push_back(shared_from_this());
+ 
+-            const size_t old_children = m_children.size();
++            const size_t old_children = children().size();
+             std::string  old_layout;
+             if(!update.layout_changed)
+             {
+@@ -892,7 +897,7 @@ namespace litehtml
+             // refresh_styles() also walks descendants. A newly matched pseudo
+             // on a descendant can add a box without changing its parent's display.
+             const auto generated = [](const element::ptr& el) -> unsigned char {
+-                const auto& children = el->m_children;
++                const auto& children = el->children();
+                 if(children.empty()) return 0;
+                 return (children.front()->tag() == __tag_before_ ? 1 : 0) |
+                        (children.back()->tag() == __tag_after_ ? 2 : 0);
+@@ -902,7 +907,7 @@ namespace litehtml
+             {
+                 const auto save_displays = [&](const auto& self, const element::ptr& el) -> void {
+                     old_displays.emplace_back(el, el->css().computed_display(), el->css().skips_contents(), generated(el));
+-                    for(const auto& child : el->m_children)
++                    for(const auto& child : el->children())
+                     {
+                         self(self, child);
+                     }
+@@ -925,7 +930,7 @@ namespace litehtml
+                     break;
+                 }
+             }
+-            if(m_children.size() != old_children)
++            if(children().size() != old_children)
+             {
+                 // ::before/::after elements can be added or removed by refresh_styles (content: none).
+                 update.render_tree_changed = true;
+@@ -956,7 +961,7 @@ namespace litehtml
+             }
+             ret = true;
+         }
+-        for(auto& el : m_children)
++        for(auto& el : children())
+         {
+             if(el->find_styles_changes(redraw_box, update))
+             {
+@@ -968,15 +973,17 @@ namespace litehtml
+ 
+     element::ptr element::_add_before_after(int type, const style& /*style*/)
+     {
++        auto* nodes = mutable_children();
++        if(!nodes) return nullptr;
+         element::ptr el;
+         if(type == 0)
+         {
+             el = std::make_shared<el_before>(get_document());
+-            m_children.insert(m_children.begin(), el);
++            nodes->insert(nodes->begin(), el);
+         } else
+         {
+             el = std::make_shared<el_after>(get_document());
+-            m_children.insert(m_children.end(), el);
++            nodes->push_back(el);
+         }
+         el->parent(shared_from_this());
+         return el;
+@@ -1143,8 +1150,9 @@ namespace litehtml
+ 
+     void litehtml::element::reset_counter(const string_id& counter_name_id, int value)
+     {
+-        if(!m_counter_values) m_counter_values = std::make_unique<std::map<string_id, int>>();
+-        (*m_counter_values)[counter_name_id] = value;
++        auto& counters = auxiliary().counters;
++        if(!counters) counters = std::make_unique<std::map<string_id, int>>();
++        (*counters)[counter_name_id] = value;
+     }
+ 
+     pixel_t litehtml::element::v_scroll(pixel_t dy) const
+@@ -1170,8 +1178,8 @@ namespace litehtml
+     void element::run_on_renderers(const std::function<bool(const std::shared_ptr<render_item>&)>& func) const
+     {
+         if(auto ri = m_render.lock(); ri && !func(ri)) return;
+-        if(!m_extra_renders) return;
+-        for(const auto& weak_ri : *m_extra_renders)
++        if(!m_aux || !m_aux->extra_renders) return;
++        for(const auto& weak_ri : *m_aux->extra_renders)
+         {
+             if(auto ri = weak_ri.lock(); ri && !func(ri)) break;
+         }

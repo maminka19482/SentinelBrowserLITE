@@ -284,38 +284,38 @@ void pop_last_segment(std::wstring& out) {
     }
 }
 
-std::wstring remove_dot_segments(std::wstring_view input) {
-    std::wstring in(input);
+// Recognize percent-encoded dots only in complete URL dot segments. Decoding
+// them in a filename, search string or fragment would change resource identity.
+int dot_segment(std::wstring_view segment) {
+    segment.remove_prefix(1); // initial slash
+    int dots = 0;
+    while (!segment.empty() && dots < 2) {
+        if (segment.front() == L'.') segment.remove_prefix(1);
+        else if (segment.starts_with(L"%2e") || segment.starts_with(L"%2E")) segment.remove_prefix(3);
+        else return 0;
+        ++dots;
+    }
+    return segment.empty() ? dots : 0;
+}
+
+// Resolve a rooted path without treating dots in the query or fragment as path segments.
+std::wstring resolved_tail(std::wstring_view tail) {
+    auto path = tail.substr(0, tail.find_first_of(L"?#"));
+    if (path.find(L"/.") == path.npos && path.find(L"/%2") == path.npos) return escape_bytes(tail, true);
+    const auto suffix = tail.substr(path.size());
     std::wstring out;
-    while (!in.empty()) {
-        if (in.rfind(L"../", 0) == 0) {
-            in.erase(0, 3);
-        } else if (in.rfind(L"./", 0) == 0) {
-            in.erase(0, 2);
-        } else if (in.rfind(L"/./", 0) == 0) {
-            in.replace(0, 3, L"/");
-        } else if (in == L"/.") {
-            in = L"/";
-        } else if (in.rfind(L"/../", 0) == 0) {
-            in.replace(0, 4, L"/");
-            pop_last_segment(out);
-        } else if (in == L"/..") {
-            in = L"/";
-            pop_last_segment(out);
-        } else if (in == L"." || in == L"..") {
-            in.clear();
+    while (!path.empty()) {
+        const auto segment = path.substr(0, path.find(L'/', 1));
+        path.remove_prefix(segment.size());
+        if (const int dots = dot_segment(segment)) {
+            if (dots == 2) pop_last_segment(out);
+            if (path.empty()) out += L'/';
         } else {
-            const auto next = in.find(L'/', in.front() == L'/' ? std::size_t{1} : std::size_t{0});
-            if (next == std::wstring::npos) {
-                out += in;
-                in.clear();
-            } else {
-                out.append(in, 0, next);
-                in.erase(0, next);
-            }
+            out += segment;
         }
     }
-    return out;
+    out += suffix;
+    return escape_bytes(out, true);
 }
 
 std::wstring normalize_title(std::wstring_view title) {
@@ -504,12 +504,12 @@ std::wstring resolve_link(std::wstring_view base, std::wstring_view link) {
     const std::wstring link_text = trim(link);
     if (has_control(link_text)) return {};
     const std::wstring_view r(link_text);
-    if (r.empty()) return prefix + escape_bytes(target_base.tail, true);
+    if (r.empty()) return prefix + resolved_tail(target_base.tail);
 
     if (const auto sep = r.find(L"://"); sep != std::wstring_view::npos && is_scheme_token(r.substr(0, sep))) {
         Absolute absolute;
         if (!split_absolute(r, absolute)) return {};
-        return build_url(absolute.scheme, absolute.authority, absolute.tail);
+        return build_url(absolute.scheme, absolute.authority, {}) + resolved_tail(absolute.tail);
     }
 
     const auto cut = r.find_first_of(L"/?#");
@@ -521,19 +521,25 @@ std::wstring resolve_link(std::wstring_view base, std::wstring_view link) {
     if (r.size() >= 2 && r[0] == L'/' && r[1] == L'/') {
         Absolute absolute;
         if (!split_absolute(target_base.scheme + L":" + std::wstring(r), absolute)) return {};
-        return build_url(absolute.scheme, absolute.authority, absolute.tail);
+        return build_url(absolute.scheme, absolute.authority, {}) + resolved_tail(absolute.tail);
     }
-    if (r.front() == L'#') return prefix + escape_bytes(target_base.tail.substr(0, target_base.tail.find(L'#')), true) + escape_bytes(r, true);
-    if (r.front() == L'?') return prefix + escape_bytes(path, true) + escape_bytes(r, true);
-    if (r.front() == L'/') return prefix + escape_bytes(r, true);
+    if (r.front() == L'#') return prefix + resolved_tail(target_base.tail.substr(0, target_base.tail.find(L'#'))) + escape_bytes(r, true);
+    if (r.front() == L'?') return prefix + resolved_tail(path) + escape_bytes(r, true);
+    if (r.front() == L'/') return prefix + resolved_tail(r);
 
-    const auto split = r.find_first_of(L"?#");
-    const auto relative = r.substr(0, split);
-    const std::wstring_view suffix = split == std::wstring_view::npos ? std::wstring_view{} : r.substr(split);
     const auto dir_end = path.rfind(L'/');
     std::wstring merged = dir_end == std::wstring::npos ? std::wstring(L"/") : path.substr(0, dir_end + 1);
-    merged.append(relative);
-    return prefix + escape_bytes(remove_dot_segments(merged), true) + escape_bytes(suffix, true);
+    merged.append(r);
+    return prefix + resolved_tail(merged);
+}
+
+std::wstring form_query(std::wstring_view url, std::string_view encoded) {
+    if (encoded.size() > max_url_chars) return {};
+    auto result = std::wstring(url.substr(0,url.find_first_of(L"?#")));
+    result += L'?';
+    result += wide(encoded);
+    if (const auto hash = url.find(L'#'); hash != url.npos) result += url.substr(hash);
+    return result;
 }
 
 Library::Library(std::filesystem::path directory) : dir_(std::move(directory)) {

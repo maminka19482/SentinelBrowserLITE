@@ -1,0 +1,63 @@
+diff --git a/include/litehtml/document_container.h b/include/litehtml/document_container.h
+index 4ec4378..9cc3c8c 100644
+--- a/include/litehtml/document_container.h
++++ b/include/litehtml/document_container.h
+@@ -17,6 +17,7 @@
+ 
+ namespace litehtml
+ {
++    class media_query_list_list;
+     struct list_marker
+     {
+         std::optional<uint_ptr> image_id;
+@@ -37,6 +38,9 @@ namespace litehtml
+     class document_container
+     {
+       public:
++        virtual void add_font_face(const css_token_vector&, const std::shared_ptr<media_query_list_list>&) {}
++        virtual void add_feature_values(const css_token_vector&, const css_token_vector&,
++                                        const std::shared_ptr<media_query_list_list>&) {}
+         virtual litehtml::uint_ptr create_font(const font_description& descr, const document* doc,
+                                                litehtml::font_metrics* fm)                                       = 0;
+         virtual void               delete_font(litehtml::uint_ptr hFont)                                         = 0;
+diff --git a/src/style.cpp b/src/style.cpp
+index eee8f81..650869c 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -4174,6 +4174,7 @@ namespace litehtml
+         std::string result;
+         for(const auto& name : list)
+         {
++            if(name.empty()) return false;
+             if(name.size() == 1 && name[0].type == STRING)
+             {
+                 // result.push_back(name[0].str);
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 65d3258..7320472 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -297,6 +297,24 @@ namespace litehtml
+                 }
+ 
+             default:
++                if(!m_current_query && equal_i(rule->name, "font-face"))
++                {
++                    if(rule->block.type == CURLY_BLOCK && normalize(rule->prelude, f_componentize | f_remove_whitespace).empty())
++                    {
++                        if(doc && doc->container()) doc->container()->add_font_face(rule->block.value, media);
++                        import_allowed = false;
++                    }
++                    break;
++                }
++                if(!m_current_query && equal_i(rule->name, "font-feature-values"))
++                {
++                    if(rule->block.type == CURLY_BLOCK && doc && doc->container())
++                    {
++                        doc->container()->add_feature_values(rule->prelude, rule->block.value, media);
++                        import_allowed = false;
++                    }
++                    break;
++                }
+                 if(equal_i(rule->name, "container"))
+                 {
+                     if(rule->block.type != CURLY_BLOCK) break;

@@ -1,0 +1,497 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index c0c8d76..7c6f723 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -115,6 +115,7 @@ namespace litehtml
+         mask                    m_mask;
+         box_decoration_break    m_box_decoration_break = box_decoration_break_slice;
+         bool                    m_has_clip_path = false;
++        bool                    m_dark_scheme = false;
+         box_shadow_vector       m_box_shadows;
+         size_vector             m_box_shadow_offsets;
+         length_vector           m_box_shadow_blurs;
+@@ -385,6 +386,7 @@ namespace litehtml
+         text_transform get_text_transform() const;
+         void           set_text_transform(text_transform mTextTransform);
+ 
++        bool dark_scheme() const { return m_dark_scheme; }
+         web_color get_color() const;
+         // Keep currentColor through inheritance. It refers to the color of
+         // the element painting the glyphs, including a styled text fragment.
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 7ef1b48..5493f35 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -160,7 +160,8 @@ namespace litehtml
+ 
+         const property_value* specified_property(string_id name) const
+         {
+-            return m_style.find_property(name, m_css->get_direction());
++            const auto* value = m_style.find_property(name, m_css->get_direction());
++            return value ? value->for_scheme(m_css->dark_scheme()) : nullptr;
+         }
+ 
+         template <class Type>
+@@ -262,7 +263,7 @@ namespace litehtml
+     const Type& html_tag::get_property(string_id name, bool inherited, const Type& default_value,
+                                        uint_ptr css_properties_member_offset) const
+     {
+-        if(const property_value* value = m_style.find_property(name, m_css->get_direction()))
++        if(const property_value* value = specified_property(name))
+         {
+             if(value->is<Type>())
+             {
+diff --git a/include/litehtml/master_css.h b/include/litehtml/master_css.h
+index ed69a22..97a2aef 100644
+--- a/include/litehtml/master_css.h
++++ b/include/litehtml/master_css.h
+@@ -71,7 +71,7 @@ center
+ a:link
+ {
+ 	text-decoration: underline;
+-	color: #00f;
++	color: light-dark(#00f, LinkText);
+ 	cursor: pointer;
+ }
+ 
+@@ -443,10 +443,10 @@ input {
+ 	width: 20ch;
+ 	height: auto;
+ 	padding: 0 2px;
+-	border: 1px solid #767676;
++	border: 1px solid ButtonBorder;
+ 	border-radius: 3px;
+-	background-color: #fff;
+-	color: #000;
++	background-color: Field;
++	color: FieldText;
+ 	cursor: text;
+ }
+ 
+@@ -458,10 +458,10 @@ input[type="number"] {
+ 	width: 20ch;
+ 	height: auto;
+ 	padding: 0 2px;
+-	border: 1px solid #767676;
++	border: 1px solid ButtonBorder;
+ 	border-radius: 3px;
+-	background-color: #fff;
+-	color: #000;
++	background-color: Field;
++	color: FieldText;
+ 	cursor: text;
+ }
+ 
+@@ -477,8 +477,8 @@ input[type="radio"] {
+ 	height: 13px;
+ 	padding: 0;
+ 	margin: 0 3px 0 0;
+-	border: 1px solid #767676;
+-	background-color: #fff;
++	border: 1px solid ButtonBorder;
++	background-color: Field;
+ 	cursor: pointer;
+ }
+ 
+@@ -493,12 +493,12 @@ input[type="radio"] {
+ }
+ 
+ input[type="checkbox"]:checked {
+-	border-color: #0b5ed7;
+-	background-color: #0b5ed7;
++	border-color: light-dark(#0b5ed7, AccentColor);
++	background-color: light-dark(#0b5ed7, AccentColor);
+ }
+ 
+ input[type="radio"]:checked {
+-	border-color: #0b5ed7;
++	border-color: light-dark(#0b5ed7, AccentColor);
+ }
+ 
+ input[type="button"],
+@@ -509,17 +509,17 @@ input[type="reset"] {
+ 	width: auto;
+ 	height: auto;
+ 	padding: 0px 4px;
+-	border: 1px solid #767676;
++	border: 1px solid ButtonBorder;
+ 	border-radius: 3px;
+-	background-color: #e9e9e9;
+-	color: #000;
++	background-color: light-dark(#e9e9e9, ButtonFace);
++	color: ButtonText;
+ 	cursor: default;
+ }
+ 
+ input[type="button"]:hover,
+ input[type="submit"]:hover,
+ input[type="reset"]:hover {
+-	background-color: #D0D0D7;
++	background-color: light-dark(#D0D0D7, #515151);
+ }
+ 
+ button {
+@@ -528,21 +528,21 @@ button {
+ 	width: auto;
+ 	height: auto;
+ 	padding: 2px 7px;
+-	border: 1px solid #767676;
++	border: 1px solid ButtonBorder;
+ 	border-radius: 3px;
+-	background-color: #efefef;
+-	color: #000;
++	background-color: ButtonFace;
++	color: ButtonText;
+ 	text-align: center;
+ 	cursor: default;
+ }
+ 
+ button:hover {
+-	background-color: #e5e5e5;
+-	border-color: #4f4f4f;
++	background-color: light-dark(#e5e5e5, #505050);
++	border-color: light-dark(#4f4f4f, #b0b0b0);
+ }
+ 
+ button:active {
+-	background-color: #f5f5f5;
++	background-color: light-dark(#f5f5f5, #292929);
+ }
+ 
+ input[type="image"] {
+@@ -561,10 +561,10 @@ textarea {
+ 	width: 20ch;
+ 	height: 3.7em;
+ 	padding: 2px;
+-	border: 1px solid #767676;
++	border: 1px solid ButtonBorder;
+ 	border-radius: 3px;
+-	background-color: #fff;
+-	color: #000;
++	background-color: Field;
++	color: FieldText;
+ 	vertical-align: top;
+ 	cursor: text;
+ }
+@@ -574,25 +574,25 @@ select {
+ 	box-sizing: border-box;
+ 	height: 1.5em;
+ 	padding: 0 2px;
+-	border: 1px solid #767676;
++	border: 1px solid ButtonBorder;
+ 	border-radius: 3px;
+-	background-color: #e9e9e9;
+-	color: #000;
++	background-color: light-dark(#e9e9e9, ButtonFace);
++	color: ButtonText;
+ 	cursor: default;
+ }
+ 
+ input:disabled,
+ textarea:disabled,
+ select:disabled {
+-	color: #999;
+-	background-color: #f2f2f2;
+-	border-color: #c0c0c0;
++	color: light-dark(#999, GrayText);
++	background-color: light-dark(#f2f2f2, #242424);
++	border-color: light-dark(#c0c0c0, #686868);
+ }
+ 
+ button:disabled {
+-	color: rgba(16, 16, 16, 0.3);
+-	background-color: rgba(239, 239, 239, 0.3);
+-	border-color: rgba(118, 118, 118, 0.3);
++	color: light-dark(rgba(16, 16, 16, 0.3), GrayText);
++	background-color: light-dark(rgba(239, 239, 239, 0.3), #242424);
++	border-color: light-dark(rgba(118, 118, 118, 0.3), #686868);
+ }
+ 
+ :focus-visible {
+@@ -649,7 +649,7 @@ figcaption {
+ 
+ /* Default text selection highlight; author ::selection rules override it. */
+ ::selection {
+-	background-color: #b4d5ff;
++	background-color: light-dark(#b4d5ff, Highlight);
+ }
+ 
+ )##";
+diff --git a/include/litehtml/string_id.h b/include/litehtml/string_id.h
+index eb73b8b..731f0e4 100644
+--- a/include/litehtml/string_id.h
++++ b/include/litehtml/string_id.h
+@@ -110,7 +110,7 @@ namespace litehtml
+ 
+         // at-rules and their components
+         _charset_, _layer_, _supports_, _import_, _media_, _and_, _or_, _boolean_, _plain_, _range_, _discrete_,
+-        _integer_, _length_, _resolution_, _ratio_, _keyword_, _orientation_, _portrait_, _landscape_, _device_width_,
++        _integer_, _length_, _resolution_, _ratio_, _keyword_, _prefers_color_scheme_, _light_, _dark_, _orientation_, _portrait_, _landscape_, _device_width_,
+         _device_height_, _aspect_ratio_, _device_aspect_ratio_, _color_index_, _monochrome_, _has_,
+ 
+         _grid_, _grid_template_, _grid_template_areas_, _grid_template_columns_, _grid_template_rows_,
+@@ -152,7 +152,7 @@ namespace litehtml
+         _column_count_, _column_width_, _columns_, _column_fill_, _column_span_, _column_rule_, _column_rule_color_,
+         _column_rule_style_, _column_rule_width_,
+ 
+-        _box_decoration_break_, _transform_, _direction_, _overflow_x_, _overflow_y_,
++        _box_decoration_break_, _transform_, _color_scheme_, _direction_, _overflow_x_, _overflow_y_,
+ 
+         // SVG properties are appended here for the same reason.
+         _fill_, _text_shadow_, )
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 2e01dce..9abddd4 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -73,6 +73,8 @@ namespace litehtml
+     struct border_pattern;
+     struct nine_slice;
+     struct shape_value;
++    struct scheme_pair;
++    using scheme_pair_ptr = std::shared_ptr<const scheme_pair>;
+     struct property_value
+         : variant<invalid, inherit, css_wide, std::shared_ptr<const border_pattern>, std::shared_ptr<const nine_slice>, std::shared_ptr<const shape_value>, int, int_vector, css_length, length_vector, float, web_color, color_vector,
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+@@ -81,7 +83,7 @@ namespace litehtml
+                   object_position_value, object_view_value, image_density, inline_background_positions,
+                   std::shared_ptr<const anchor_function>, std::shared_ptr<const anchor_options>,
+                   std::shared_ptr<const svg_layers>,
+-                  std::shared_ptr<const gap_pattern>>
++                  std::shared_ptr<const gap_pattern>, bool, scheme_pair_ptr>
+     {
+         bool                     m_important = false;
+         bool                     m_has_var   = false; // css_token_vector, parsing is delayed because of var()
+@@ -94,6 +96,7 @@ namespace litehtml
+         std::uint32_t m_cascade_scope = cascade_scope_author;
+         std::uint32_t m_cascade_rank  = 0;
+ 
++        const property_value* for_scheme(bool dark) const;
+         property_value() = default;
+         template <class T>
+         property_value(const T& val, bool important, bool has_var = false) :
+@@ -104,6 +107,18 @@ namespace litehtml
+         }
+     };
+ 
++    struct scheme_pair
++    {
++        property_value light, dark;
++    };
++
++    inline const property_value* property_value::for_scheme(bool dark) const
++    {
++        if(!is<scheme_pair_ptr>()) return this;
++        const auto& pair = *get<scheme_pair_ptr>();
++        return dark ? &pair.dark : &pair.light;
++    }
++
+     class html_tag;
+     using props_map = std::unordered_map<string_id, property_value>;
+ 
+@@ -187,6 +202,8 @@ namespace litehtml
+         void subst_vars(const html_tag* el);
+ 
+       private:
++        void parse_color_scheme(const css_token_vector&, bool);
++        bool parse_scheme_colors(string_id, const css_token_vector&, const std::string&, bool, document_container*);
+         void parse_transform(string_id, const css_token_vector&, bool, bool);
+         void parse_svg_paint(string_id, const css_token_vector&, const std::string&, bool, bool, document_container*);
+         void parse_interaction(string_id, const css_token_vector&, bool, bool, document_container*);
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index fe45e3e..a808cf0 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "css_properties.h"
++#include "css_color_scheme.h"
+ #include "css_borders.h"
+ #include "css_transform.h"
+ #include "css_shapes.h"
+@@ -28,7 +29,9 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     doc->m_unit_element = el;
+     m_direction =
+         static_cast<css_direction>(el->get_property<int>(_direction_, true, css_direction_ltr, offset(m_direction)));
+-    m_color = el->get_property<web_color>(_color_, true, web_color::black, offset(m_color));
++    m_dark_scheme = el->get_property<bool>(_color_scheme_, true, false, offset(m_dark_scheme));
++    const auto& canvas_text = m_dark_scheme ? dark_canvas_text : web_color::black;
++    m_color = el->get_property<web_color>(_color_, true, canvas_text, offset(m_color));
+     m_text_fill_color = el->get_property<web_color>(text_id(TextOption::fill_color), true, web_color::current_color,
+                                                     offset(m_text_fill_color));
+     m_fill  = el->get_property<svg_paint>(_fill_, true, svg_paint(), offset(m_fill));
+diff --git a/src/el_input.cpp b/src/el_input.cpp
+index 56a6816..58898b9 100644
+--- a/src/el_input.cpp
++++ b/src/el_input.cpp
+@@ -736,12 +736,13 @@ namespace litehtml
+         if(!is_checked() && !user_state.mixed) return;
+         auto*    container = get_document()->container();
+         clipping checkbox_clipping(pos, border_radiuses{}, clip_chain);
+-        auto tick = web_color::white;
++        auto tick = css().dark_scheme() ? web_color::black : web_color::white;
+         if(interaction_value(this, Interaction::accent_color))
+         {
+             const auto accent = interaction_color(this, Interaction::accent_color, css().get_color());
+             fill_rect(hdc, pos, accent, &checkbox_clipping);
+-            if(accent.red * 299 + accent.green * 587 + accent.blue * 114 > 155000) tick = web_color::black;
++            tick = accent.red * 299 + accent.green * 587 + accent.blue * 114 > 155000
++                       ? web_color::black : web_color::white;
+         }
+         if(user_state.mixed)
+         {
+@@ -769,7 +770,8 @@ namespace litehtml
+         layer.border_radius.top_right_x = layer.border_radius.top_right_y = radius;
+         layer.border_radius.bottom_right_x = layer.border_radius.bottom_right_y = radius;
+         layer.border_radius.bottom_left_x = layer.border_radius.bottom_left_y = radius;
+-        get_document()->container()->draw_solid_fill(hdc, layer, interaction_color(this, Interaction::accent_color, web_color(11, 94, 215)), clip_chain);
++        get_document()->container()->draw_solid_fill(hdc, layer, interaction_color(this, Interaction::accent_color,
++            css().dark_scheme() ? web_color(125, 179, 255) : web_color(11, 94, 215)), clip_chain);
+     }
+ 
+     void el_input::draw_image(uint_ptr hdc, const position& pos, const std::shared_ptr<render_item>& ri,
+diff --git a/src/el_select.cpp b/src/el_select.cpp
+index f01827a..0b39924 100644
+--- a/src/el_select.cpp
++++ b/src/el_select.cpp
+@@ -442,7 +442,7 @@ namespace litehtml
+         border  side;
+         side.width = 2_px;
+         side.style = border_style_solid;
+-        side.color = web_color(16, 16, 16);
++        side.color = css().dark_scheme() ? web_color::white : web_color(16, 16, 16);
+ 
+         bdr.left              = side;
+         bdr.top               = side;
+@@ -468,7 +468,8 @@ namespace litehtml
+         const bool focused   = get_document()->get_focused_element().get() == this;
+         const auto text      = css().get_text_fill_color();
+ 
+-        const auto& selection_bg = focused ? listbox_selection_focused_color : listbox_selection_color;
++        const auto selection_bg = focused ? listbox_selection_focused_color :
++                                  css().dark_scheme() ? web_color(76, 76, 76) : listbox_selection_color;
+         const auto& selection_fg = focused ? web_color::white : text;
+         const auto  bold_font    = select_bold_font(*this);
+ 
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index 9ab37ea..06e16d9 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -313,6 +313,7 @@ namespace
+                 continue;
+             }
+             const auto* value = style->find_property(name);
++            if(value) value = value->for_scheme(el->css().dark_scheme());
+             if(!value)
+             {
+                 continue;
+@@ -326,6 +327,7 @@ namespace
+         }
+ 
+         const auto* base_value = base.find_property(name);
++        if(base_value) base_value = base_value->for_scheme(start && start->css().dark_scheme());
+         if(scoped && base_value)
+         {
+             if(scoped->m_important == base_value->m_important)
+diff --git a/src/media_query.cpp b/src/media_query.cpp
+index 63a6a1b..bb55d0f 100644
+--- a/src/media_query.cpp
++++ b/src/media_query.cpp
+@@ -100,6 +100,9 @@ namespace litehtml
+             return compare(feat.color);
+         case _color_index_:
+             return compare(feat.color_index);
++        case _prefers_color_scheme_:
++            // The default is the reader preference, independent of the page's color-scheme.
++            return compare(_light_);
+         case _monochrome_:
+             return compare(feat.monochrome);
+         case _resolution_:
+@@ -512,6 +515,7 @@ namespace litehtml
+ 
+         // https://drafts.csswg.org/mediaqueries/#monochrome
+         {"monochrome",          {_range_, _integer_}                               },
++        {"prefers-color-scheme", {_discrete_, _keyword_, {_light_, _dark_}}         },
+ 
+         ////////////////////////////////////////////////
+         // 7. Interaction Media Features
+diff --git a/src/style.cpp b/src/style.cpp
+index 7b1141c..6cc5050 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1466,6 +1466,7 @@ namespace litehtml
+             return;
+         }
+ 
++        if(vars == var_check::none && parse_scheme_colors(name, value, baseurl, important, container)) return;
+         if((border_property_index(name) >= 0 && border_property_index(name) < image_border) ||
+            (is_one_of(name, _border_color_, _border_left_color_, _border_top_color_, _border_right_color_, _border_bottom_color_,
+                       _border_, _border_top_, _border_right_, _border_bottom_, _border_left_) &&
+@@ -2165,6 +2166,9 @@ namespace litehtml
+ 
+             //  =============================  COLOR  =============================
+ 
++        case _color_scheme_:
++            return parse_color_scheme(value, important);
++
+         case _color_:
+             if(ident == "currentcolor")
+             {
+diff --git a/src/web_color.cpp b/src/web_color.cpp
+index 0a7b572..5b428c8 100644
+--- a/src/web_color.cpp
++++ b/src/web_color.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "web_color.h"
++#include "css_color_scheme.h"
+ 
+ #include <array>
+ #include <cmath>
+@@ -175,26 +176,6 @@ namespace litehtml
+         {"Yellow",               "#FFFF00"         },
+         {"YellowGreen",          "#9ACD32"         },
+         {"rebeccapurple",        "#663399"         },
+-        // CSS Color 4 system colors (CSS Color 4 §5.2).
+-        {"Canvas",               "#FFFFFF"         },
+-        {"CanvasText",           "#000000"         },
+-        {"LinkText",             "#0000EE"         },
+-        {"VisitedText",          "#551A8B"         },
+-        {"ActiveText",           "#FF0000"         },
+-        {"ButtonFace",           "#EFEFEF"         },
+-        {"ButtonText",           "#000000"         },
+-        {"ButtonBorder",         "#767676"         },
+-        {"Field",                "#FFFFFF"         },
+-        {"FieldText",            "#000000"         },
+-        {"Highlight",            "#B2D7FF"         },
+-        {"HighlightText",        "#000000"         },
+-        {"GrayText",             "#777777"         },
+-        {"Mark",                 "#FFFF00"         },
+-        {"MarkText",             "#000000"         },
+-        {"SelectedItem",         "#B2D7FF"         },
+-        {"SelectedItemText",     "#000000"         },
+-        {"AccentColor",          "#0078D7"         },
+-        {"AccentColorText",      "#FFFFFF"         },
+     };
+ 
+     // <hex-color>  https://drafts.csswg.org/css-color-4/#typedef-hex-color
+@@ -1690,6 +1671,11 @@ namespace litehtml
+             return true;
+         }
+         if(equal_i(tok.name(), "transparent")) { color = web_color::transparent; return true; }
++        if(const auto* system = system_color(tok.name(), false))
++        {
++            color = *system;
++            return true;
++        }
+         std::string str = resolve_name(tok.name(), container);
+         if(str.empty()) return false;
+         if(str.front() == '#') return parse_hash_color(css_token(HASH, str.substr(1)), color);
+@@ -1719,7 +1705,7 @@ namespace litehtml
+             const auto& args = tok.value;
+             if(name == "light-dark")
+             {
+-                // The reader uses a light canvas. Validate the unselected branch too.
++                // Standalone parsing defaults to light and validates both alternatives.
+                 web_color dark;
+                 return args.size() == 3 && args[1].type == COMMA &&
+                        parse_color_depth(args[0], color, container, depth + 1) &&

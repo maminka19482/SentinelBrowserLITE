@@ -1,0 +1,39 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index adbe0db..8f3de5d 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -4298,13 +4298,20 @@ namespace litehtml
+             if(name.empty()) return false;
+             if(name.size() == 1 && name[0].type == STRING)
+             {
+-                // result.push_back(name[0].str);
+-                result += name[0].str() + ',';
++                // Keep strings distinct from generic families. Their commas
++                // and CSS escapes are part of a single font name.
++                result += name[0].get_repr() + ',';
++                continue;
++            }
++            if(name.size() == 1 && name[0].type == CV_FUNCTION && equal_i(name[0].name(), "generic"))
++            {
++                const auto& args = name[0].value;
++                if(args.size() != 1 || !script_generic(args.front().ident())) return false;
++                result += "generic(" + args.front().ident() + "),";
+                 continue;
+             }
+ 
+             // Otherwise: name must be a list of <custom-ident>s
+-            // Note: generic( <custom-ident>+ ) is not supported
+             std::string str;
+             for(const auto& tok : name)
+             {
+@@ -4312,9 +4319,8 @@ namespace litehtml
+                 {
+                     return false;
+                 }
+-                str += tok.name() + ' ';
++                str += (tok.repr.empty() ? tok.name() : tok.repr) + ' ';
+             }
+-            // result.push_back(trim(str));
+             result += trim(str) + ',';
+         }
+         result.resize(result.size() - 1); // remove last ','

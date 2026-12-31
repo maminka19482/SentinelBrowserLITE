@@ -1,0 +1,54 @@
+diff --git a/src/document.cpp b/src/document.cpp
+index 302e730..50006f6 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -3,6 +3,7 @@
+ #include "css_controls.h"
+ #include "css_mathml.h"
+ #include "css_transform.h"
++#include "css_filters.h"
+ #include "css_shapes.h"
+ #include "document.h"
+ #include "css_borders.h"
+@@ -971,8 +972,11 @@ namespace litehtml
+             root_mask.get_layers(pos, m_root.get(), m_root_render, layers);
+             m_container->push_mask(hdc, layers);
+         }
+-        if(m_root_render->is_visible()) m_root->draw(hdc, x, y, clip, nullptr, m_root_render);
+-        m_root_render->draw_stacking_context(hdc, x, y, clip, true, nullptr, nullptr);
++        {
++            filter_scope filters(m_container, hdc, *m_root_render, x, y, nullptr);
++            if(m_root_render->is_visible()) m_root->draw(hdc, x, y, clip, nullptr, m_root_render);
++            m_root_render->draw_stacking_context(hdc, x, y, clip, true, nullptr, nullptr);
++        }
+         if(masked)
+         {
+             m_container->pop_mask(hdc);
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 4a6dd20..826a64b 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -1,6 +1,7 @@
+ #include "render_item.h"
+ #include "css_interaction.h"
+ #include "css_transform.h"
++#include "css_filters.h"
+ #include "css_shapes.h"
+ #include "css_anchors.h"
+ #include "css_text.h"
+@@ -87,9 +88,12 @@ namespace
+             mask.get_layers(pos, el->src_el().get(), el, layers);
+             container->push_mask(hdc, layers);
+         }
+-        if(el->is_visible()) el->src_el()->draw(hdc, x, y, clip, draw_clipping, el);
+-        el->draw_stacking_context(hdc, x, y, clip, el->creates_stacking_context(), cur_clipping, abs_clipping,
+-                                  fixed_clipping);
++        {
++            litehtml::filter_scope filters(container, hdc, *el, x, y, draw_clipping);
++            if(el->is_visible()) el->src_el()->draw(hdc, x, y, clip, draw_clipping, el);
++            el->draw_stacking_context(hdc, x, y, clip, el->creates_stacking_context(), cur_clipping, abs_clipping,
++                                      fixed_clipping);
++        }
+         if(masked)
+         {
+             container->pop_mask(hdc);

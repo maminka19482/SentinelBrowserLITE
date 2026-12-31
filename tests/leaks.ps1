@@ -14,7 +14,8 @@ param(
     [string]$Exe = "$PSScriptRoot/../build-release/SentinelBrowserLITE.exe",
     [ValidateRange(6, 400)][int]$Cycles = 30,
     [switch]$ImageHeavy,
-    [switch]$Diagnose
+    [switch]$Diagnose,
+    [switch]$TraceObjects
 )
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $Exe)) { throw 'Browser executable is missing.' }
@@ -37,10 +38,24 @@ public static class SblLeak {
   [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr w, string text, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr w, StringBuilder l, uint flags, uint timeout, out IntPtr result);
   [DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr process, uint flags);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+  [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr w, out int pid);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr w, StringBuilder b, int n);
+  public static string[] Classes(IntPtr parent, int id) {
+    var names = new System.Collections.Generic.List<string>();
+    var buffer = new StringBuilder(128);
+    IntPtr w = IntPtr.Zero;
+    while ((w = FindWindowExW(parent, w, null, null)) != IntPtr.Zero) {
+      GetWindowThreadProcessId(w, out int pid);
+      if (pid == id && GetClassName(w, buffer, buffer.Capacity) > 0) names.Add(buffer.ToString());
+    }
+    return names.ToArray();
+  }
   [DllImport("user32.dll")] static extern bool GetScrollRange(IntPtr hwnd, int bar, out int min, out int max);
   public static int PageHeight(IntPtr parent) {
     var page = FindWindowExW(parent, IntPtr.Zero, "SentinelReader", null);
@@ -63,6 +78,10 @@ function Get-Text([int]$id) {
     return $buffer.ToString()
 }
 function TabText([int]$index) { Get-Text ($TabBase + $index) }
+function Window-State {
+    $window = $proc.MainWindowHandle
+    "minimized=$([SblLeak]::IsIconic($window)) enabled=$([SblLeak]::IsWindowEnabled($window)) foreground=$([SblLeak]::GetForegroundWindow() -eq $window)"
+}
 function Wait-For([scriptblock]$check, [string]$label, [int]$timeoutMs = 15000) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -71,8 +90,14 @@ function Wait-For([scriptblock]$check, [string]$label, [int]$timeoutMs = 15000) 
         if (& $check) { return }
         Start-Sleep -Milliseconds 45
     } while ($watch.ElapsedMilliseconds -lt $timeoutMs)
-    $tabs = try { " Tab0='$(TabText 0)' Tab1='$(TabText 1)'" } catch { '' }
-    throw "Timed out after $timeoutMs ms waiting for $label. Window: '$($proc.MainWindowTitle)'$tabs"
+    $tabs = try {
+        $details = foreach ($i in 0..5) {
+            $h = Control ($TabBase + $i)
+            if ($h -ne [IntPtr]::Zero) { "Tab$i($h)='$(TabText $i)'" }
+        }
+        " Cycle=$cycle, window=$($proc.MainWindowHandle), address='$(Get-Text $Address)', requests=$(PageRequests), $($details -join ' ')"
+    } catch { " Could not read test state: $_" }
+    throw "Timed out after $timeoutMs ms waiting for $label. Window: '$($proc.MainWindowTitle)' $(Window-State)$tabs"
 }
 function Wait-Title([string]$pattern) { Wait-For { $proc.MainWindowTitle -match $pattern } "window title /$pattern/" 20000 }
 function Click([int]$id) {
@@ -158,7 +183,22 @@ function Get-Gui([int]$kind) {
     if ($handle -eq [IntPtr]::Zero) { throw "Cannot query GDI/USER counts for process $($proc.Id)." }
     try { return [SblLeak]::GetGuiResources($handle, $kind) } finally { [void][SblLeak]::CloseHandle($handle) }
 }
+function Trace-Objects([string]$label) {
+    $proc.Refresh()
+    $classes = foreach ($parent in [IntPtr]::Zero, [IntPtr](-3), $proc.MainWindowHandle) {
+        [SblLeak]::Classes($parent, $proc.Id)
+    }
+    $summary = ($classes | Group-Object | ForEach-Object { "$($_.Name):$($_.Count)" }) -join ' '
+    $modules = @($proc.Modules | ForEach-Object ModuleName)
+    if ($script:priorModules) {
+        $added = @($modules | Where-Object { $_ -notin $script:priorModules })
+        if ($added) { Write-Host "${label}: loaded $($added -join ', ')" }
+    }
+    $script:priorModules = $modules
+    Write-Host "${label}: handles=$($proc.HandleCount) threads=$($proc.Threads.Count) USER=$(Get-Gui 1) windows=$($classes.Count) $summary $(Window-State)"
+}
 function Get-Sample([string]$label) {
+    if ($TraceObjects) { Trace-Objects $label }
     $children = Get-Descendants
     if ($children.Count) {
         $list = ($children | ForEach-Object { "$($_.Name)#$($_.Id)" }) -join ', '
@@ -249,7 +289,15 @@ try {
             $proc.Refresh()
             $children = Get-Descendants
             $native = Get-Process -Id $proc.Id -ErrorAction Ignore
-            try { $modules = if ($native) { Get-EngineModules $native } else { @('gone') } }
+            try {
+                $modules = if ($native) { Get-EngineModules $native } else { @('gone') }
+                $currentModules = @($native.Modules | ForEach-Object ModuleName)
+                if ($script:priorModules) {
+                    $new = @($currentModules | Where-Object { $_ -notin $script:priorModules })
+                    if ($new) { Write-Host "${name}: loaded $($new -join ', ')" }
+                }
+                $script:priorModules = $currentModules
+            }
             finally { if ($native) { $native.Dispose() } }
             Write-Host "$name handles $($proc.HandleCount) GDI $(Get-Gui 0) USER $(Get-Gui 1) children $($children.Count) engine modules $($modules.Count)"
         }
@@ -300,7 +348,10 @@ try {
             Invoke-ClosedLoad $slowUrl
             Start-Sleep -Milliseconds $SettleMs
             $samples.Add((Get-Sample "cycle $cycle")); Write-Sample $samples[-1]
-        } elseif ($cycle % 10 -eq 0) { Write-Host "  cycle $cycle done." }
+        } elseif ($cycle % 10 -eq 0) {
+            if ($TraceObjects) { Trace-Objects "cycle $cycle" }
+            else { Write-Host "  cycle $cycle done." }
+        }
     }
 
     $requests = PageRequests

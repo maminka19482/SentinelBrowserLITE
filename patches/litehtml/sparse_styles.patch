@@ -1,0 +1,552 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index 7c6f723..74e1b91 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -111,17 +111,22 @@ namespace litehtml
+         std::string             m_list_style_image_baseurl;
+         size                    m_marker_size;
+         pixel_t                 m_marker_gap = 0_px;
+-        background              m_bg;
+-        mask                    m_mask;
++        // Non-inherited groups share immutable initial values until a
++        // longhand is specified. Recomputing a style replaces the group.
++        std::shared_ptr<const background> m_background;
++        std::shared_ptr<const mask> m_mask;
+         box_decoration_break    m_box_decoration_break = box_decoration_break_slice;
+         bool                    m_has_clip_path = false;
+         bool                    m_dark_scheme = false;
+-        box_shadow_vector       m_box_shadows;
+-        size_vector             m_box_shadow_offsets;
+-        length_vector           m_box_shadow_blurs;
+-        length_vector           m_box_shadow_spreads;
+-        color_vector            m_box_shadow_colors;
+-        int_vector              m_box_shadow_positions;
++        struct shadow_properties
++        {
++            box_shadow_vector layers;
++            size_vector offsets;
++            length_vector blurs, spreads;
++            color_vector colors;
++            int_vector positions;
++        };
++        std::shared_ptr<const shadow_properties> m_shadows;
+         uint_ptr                m_font = 0;
+         font_description        m_font_description;
+         css_length              m_font_size = 0;
+@@ -158,15 +163,15 @@ namespace litehtml
+         flex_align_items     m_flex_align_self      = flex_align_items_auto;
+         flex_align_content   m_flex_align_content   = flex_align_content_stretch;
+ 
+-        grid_track_list     m_grid_template_columns;
+-        grid_track_list     m_grid_template_rows;
+-        grid_template_areas m_grid_template_areas;
+-        grid_track_list     m_grid_auto_columns;
+-        grid_track_list     m_grid_auto_rows;
+-        grid_line           m_grid_column_start;
+-        grid_line           m_grid_column_end;
+-        grid_line           m_grid_row_start;
+-        grid_line           m_grid_row_end;
++        struct grid_properties
++        {
++            grid_track_list template_columns, template_rows, auto_columns, auto_rows;
++            grid_template_areas areas;
++            grid_line column_start, column_end, row_start, row_end;
++        };
++        std::shared_ptr<const grid_properties> m_grid;
++        static const grid_properties& initial_grid();
++        const grid_properties& grid() const { return m_grid ? *m_grid : initial_grid(); }
+         grid_auto_flow      m_grid_auto_flow     = grid_auto_flow_row;
+         flex_align_items    m_grid_justify_items = flex_align_items_normal;
+         flex_align_items    m_grid_justify_self  = flex_align_items_auto;
+@@ -483,49 +488,49 @@ namespace litehtml
+ 
+         const grid_track_list& get_grid_template_columns() const
+         {
+-            return m_grid_template_columns;
++            return grid().template_columns;
+         }
+         const grid_track_list& get_grid_template_rows() const
+         {
+-            return m_grid_template_rows;
++            return grid().template_rows;
+         }
+         const grid_template_areas& get_grid_template_areas() const
+         {
+-            return m_grid_template_areas;
++            return grid().areas;
+         }
+         const grid_track_size& get_grid_auto_columns() const
+         {
+             static const grid_track_size auto_track{};
+-            return m_grid_auto_columns.empty() ? auto_track : m_grid_auto_columns[0];
++            return grid().auto_columns.empty() ? auto_track : grid().auto_columns[0];
+         }
+         const grid_track_size& get_grid_auto_rows() const
+         {
+             static const grid_track_size auto_track{};
+-            return m_grid_auto_rows.empty() ? auto_track : m_grid_auto_rows[0];
++            return grid().auto_rows.empty() ? auto_track : grid().auto_rows[0];
+         }
+         const grid_track_list& get_grid_auto_column_pattern() const
+         {
+-            return m_grid_auto_columns;
++            return grid().auto_columns;
+         }
+         const grid_track_list& get_grid_auto_row_pattern() const
+         {
+-            return m_grid_auto_rows;
++            return grid().auto_rows;
+         }
+         const grid_line& get_grid_column_start() const
+         {
+-            return m_grid_column_start;
++            return grid().column_start;
+         }
+         const grid_line& get_grid_column_end() const
+         {
+-            return m_grid_column_end;
++            return grid().column_end;
+         }
+         const grid_line& get_grid_row_start() const
+         {
+-            return m_grid_row_start;
++            return grid().row_start;
+         }
+         const grid_line& get_grid_row_end() const
+         {
+-            return m_grid_row_end;
++            return grid().row_end;
+         }
+         grid_auto_flow get_grid_auto_flow() const
+         {
+@@ -740,7 +745,8 @@ namespace litehtml
+ 
+     inline const box_shadow_vector& css_properties::get_box_shadows() const
+     {
+-        return m_box_shadows;
++        static const box_shadow_vector none;
++        return m_shadows ? m_shadows->layers : none;
+     }
+ 
+     inline const css_border& css_properties::get_outline() const
+@@ -884,24 +890,14 @@ namespace litehtml
+         m_list_style_image_baseurl = url;
+     }
+ 
+-    inline const background& css_properties::get_bg() const
+-    {
+-        return m_bg;
+-    }
+-
+     inline void css_properties::set_bg(const background& mBg)
+     {
+-        m_bg = mBg;
+-    }
+-
+-    inline const mask& css_properties::get_mask() const
+-    {
+-        return m_mask;
++        m_background = std::make_shared<background>(mBg);
+     }
+ 
+     inline void css_properties::set_mask(const mask& mMask)
+     {
+-        m_mask = mMask;
++        m_mask = std::make_shared<mask>(mMask);
+     }
+ 
+     inline pixel_t css_properties::get_font_size() const
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 9f9c32d..45d2377 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -500,43 +500,136 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     compute_grid(el, doc);
+ }
+ 
+-void litehtml::css_properties::compute_box_shadow(const html_tag* el, const document::ptr& doc)
++namespace litehtml
+ {
+-    m_box_shadow_offsets = el->get_property<size_vector>(_box_shadow_offset_, false, {}, offset(m_box_shadow_offsets));
+-    m_box_shadow_blurs   = el->get_property<length_vector>(_box_shadow_blur_, false, {}, offset(m_box_shadow_blurs));
+-    m_box_shadow_spreads =
+-        el->get_property<length_vector>(_box_shadow_spread_, false, {}, offset(m_box_shadow_spreads));
+-    m_box_shadow_colors = el->get_property<color_vector>(_box_shadow_color_, false, {}, offset(m_box_shadow_colors));
+-    m_box_shadow_positions =
+-        el->get_property<int_vector>(_box_shadow_position_, false, {}, offset(m_box_shadow_positions));
++    // get_property() uses byte offsets for members stored directly in the
++    // parent style. For optional groups follow a typed pointer to the parent
++    // group instead. Only an explicit inherit copies a parent's value.
++    template<class Group> struct property_group
++    {
++        const html_tag& el;
++        const std::shared_ptr<const Group> css_properties::*slot;
++        const Group& initial;
++        std::shared_ptr<Group> value;
++
++        Group& write()
++        {
++            if(!value) value = std::make_shared<Group>(initial);
++            return *value;
++        }
++
++        template<class T> void read(string_id name, T Group::*field)
++        {
++            const auto* specified = el.specified_property(name);
++            if(!specified) return;
++            if(specified->is<T>()) write().*field = specified->get<T>();
++            else if(specified->is<inherit>())
++            {
++                if(const auto parent = el.parent())
++                {
++                    const auto& group = parent->css().*slot;
++                    if(group) write().*field = (*group).*field;
++                }
++            }
++        }
++    };
++
++    template<class Layers> static void initial_layers(Layers& layers)
++    {
++        layers.m_position_x = layers.m_position_y = {css_length(0, css_units_percentage)};
++        const auto size = css_length::predef_value(background_size_auto);
++        layers.m_size = {css_size(size, size)};
++        layers.m_repeat = {background_repeat_repeat};
++    }
+ 
+-    m_box_shadows.clear();
++    static const background& initial_background()
++    {
++        static const auto initial = [] {
++            background bg;
++            initial_layers(bg);
++            bg.m_color = web_color::transparent;
++            bg.m_image.emplace_back();
++            bg.m_attachment = {background_attachment_scroll};
++            bg.m_clip = {background_box_border};
++            bg.m_origin = {background_box_padding};
++            return bg;
++        }();
++        return initial;
++    }
++
++    static const mask& initial_mask()
++    {
++        static const auto initial = [] {
++            mask layers;
++            initial_layers(layers);
++            layers.m_clip = layers.m_origin = {mask_box_border};
++            layers.m_mode = {mask_mode_match_source};
++            layers.m_composite = {mask_composite_add};
++            return layers;
++        }();
++        return initial;
++    }
++
++    const background& css_properties::get_bg() const
++    {
++        return m_background ? *m_background : initial_background();
++    }
++
++    const mask& css_properties::get_mask() const
++    {
++        return m_mask ? *m_mask : initial_mask();
++    }
++
++    const css_properties::grid_properties& css_properties::initial_grid()
++    {
++        static const auto initial = [] {
++            grid_properties values;
++            values.auto_columns.append({grid_track_size{}});
++            values.auto_rows = values.auto_columns;
++            return values;
++        }();
++        return initial;
++    }
++}
++
++void litehtml::css_properties::compute_box_shadow(const html_tag* el, const document::ptr& doc)
++{
++    static const shadow_properties initial;
++    property_group<shadow_properties> group{*el, &css_properties::m_shadows, initial, {}};
++    group.read(_box_shadow_offset_, &shadow_properties::offsets);
++    group.read(_box_shadow_blur_, &shadow_properties::blurs);
++    group.read(_box_shadow_spread_, &shadow_properties::spreads);
++    group.read(_box_shadow_color_, &shadow_properties::colors);
++    group.read(_box_shadow_position_, &shadow_properties::positions);
++    m_shadows = group.value;
++    if(!group.value) return;
++    auto& shadows = *group.value;
+ 
+     // The longhand lists are matched by index; shorter lists repeat, as for other CSS lists.
+     // Offsets are mandatory: without them the element has no shadow.
+-    const size_t count = m_box_shadow_offsets.size();
++    const size_t count = shadows.offsets.size();
+     for(size_t i = 0; i < count; i++)
+     {
+         // Keep none in the offset list for parallel list indexing, but never paint it.
+-        if(m_box_shadow_offsets[i].width.is_predefined()) continue;
++        if(shadows.offsets[i].width.is_predefined()) continue;
+         box_shadow shadow;
+-        shadow.x = m_box_shadow_offsets[i].width;
+-        shadow.y = m_box_shadow_offsets[i].height;
+-        if(!m_box_shadow_blurs.empty())
++        shadow.x = shadows.offsets[i].width;
++        shadow.y = shadows.offsets[i].height;
++        if(!shadows.blurs.empty())
+         {
+-            shadow.blur = m_box_shadow_blurs[i % m_box_shadow_blurs.size()];
++            shadow.blur = shadows.blurs[i % shadows.blurs.size()];
+         }
+-        if(!m_box_shadow_spreads.empty())
++        if(!shadows.spreads.empty())
+         {
+-            shadow.spread = m_box_shadow_spreads[i % m_box_shadow_spreads.size()];
++            shadow.spread = shadows.spreads[i % shadows.spreads.size()];
+         }
+-        if(!m_box_shadow_colors.empty())
++        if(!shadows.colors.empty())
+         {
+-            shadow.color = m_box_shadow_colors[i % m_box_shadow_colors.size()];
++            shadow.color = shadows.colors[i % shadows.colors.size()];
+         }
+-        if(!m_box_shadow_positions.empty())
++        if(!shadows.positions.empty())
+         {
+-            shadow.inset = m_box_shadow_positions[i % m_box_shadow_positions.size()] != 0;
++            shadow.inset = shadows.positions[i % shadows.positions.size()] != 0;
+         }
+ 
+         doc->cvt_units(shadow.x, m_font_metrics, 0_px);
+@@ -551,7 +644,7 @@ void litehtml::css_properties::compute_box_shadow(const html_tag* el, const docu
+         {
+             shadow.color = m_color;
+         }
+-        m_box_shadows.push_back(shadow);
++        shadows.layers.push_back(shadow);
+     }
+ }
+ 
+@@ -853,122 +946,92 @@ void litehtml::css_properties::compute_image(image& source, const std::string& b
+ 
+ void litehtml::css_properties::compute_background(const html_tag* el, const document::ptr& doc)
+ {
+-    m_bg.m_color = get_color_property(el, _background_color_, false, web_color::transparent, offset(m_bg.m_color));
+-
+-    const css_size auto_auto(css_length::predef_value(background_size_auto),
+-                             css_length::predef_value(background_size_auto));
++    property_group<background> group{*el, &css_properties::m_background, initial_background(), {}};
++    group.read(_background_color_, &background::m_color);
+     const auto* x_position = el->specified_property(_background_position_x_);
+     if(x_position && x_position->is<inline_background_positions>())
+     {
+         const auto& positions = x_position->get<inline_background_positions>();
+-        m_bg.m_position_x = m_direction == css_direction_rtl ? positions.rtl : positions.ltr;
+-    } else
+-    {
+-        m_bg.m_position_x = el->get_property<length_vector>(
+-            _background_position_x_, false, {css_length(0, css_units_percentage)}, offset(m_bg.m_position_x));
+-    }
+-    m_bg.m_position_y = el->get_property<length_vector>(
+-        _background_position_y_, false, {css_length(0, css_units_percentage)}, offset(m_bg.m_position_y));
+-    m_bg.m_size = el->get_property<size_vector>(_background_size_, false, {auto_auto}, offset(m_bg.m_size));
+-
+-    for(auto& x : m_bg.m_position_x)
++        group.write().m_position_x = m_direction == css_direction_rtl ? positions.rtl : positions.ltr;
++    } else group.read(_background_position_x_, &background::m_position_x);
++    group.read(_background_position_y_, &background::m_position_y);
++    group.read(_background_size_, &background::m_size);
++    group.read(_background_attachment_, &background::m_attachment);
++    group.read(_background_repeat_, &background::m_repeat);
++    group.read(_background_clip_, &background::m_clip);
++    group.read(_background_origin_, &background::m_origin);
++    group.read(_background_image_, &background::m_image);
++    group.read(_background_image_baseurl_, &background::m_baseurl);
++    m_background = group.value;
++    if(!group.value) return;
++    auto& bg = *group.value;
++    if(bg.m_color.is_current_color) bg.m_color = m_color;
++
++    for(auto& x : bg.m_position_x)
+     {
+         doc->cvt_units(x, m_font_metrics, 0_px);
+     }
+-    for(auto& y : m_bg.m_position_y)
++    for(auto& y : bg.m_position_y)
+     {
+         doc->cvt_units(y, m_font_metrics, 0_px);
+     }
+-    for(auto& size : m_bg.m_size)
++    for(auto& size : bg.m_size)
+     {
+         doc->cvt_units(size.width, m_font_metrics, 0_px);
+         doc->cvt_units(size.height, m_font_metrics, 0_px);
+     }
+ 
+-    m_bg.m_attachment = el->get_property<int_vector>(_background_attachment_, false, {background_attachment_scroll},
+-                                                     offset(m_bg.m_attachment));
+-    m_bg.m_repeat =
+-        el->get_property<int_vector>(_background_repeat_, false, {background_repeat_repeat}, offset(m_bg.m_repeat));
+-    m_bg.m_clip = el->get_property<int_vector>(_background_clip_, false, {background_box_border}, offset(m_bg.m_clip));
+-    m_bg.m_origin =
+-        el->get_property<int_vector>(_background_origin_, false, {background_box_padding}, offset(m_bg.m_origin));
+-
+-    m_bg.m_image   = el->get_property<std::vector<image>>(_background_image_, false, {image()}, offset(m_bg.m_image));
+-    m_bg.m_baseurl = el->get_property<std::string>(_background_image_baseurl_, false, "", offset(m_bg.m_baseurl));
+-
+-    for(auto& image : m_bg.m_image)
++    for(auto& image : bg.m_image)
+     {
+         if(image.type == litehtml::image::type_url && !image.url.empty() && image.m_gradient.is_empty())
+-            image.image_id = doc->container()->load_deferred_image(image.url, m_bg.m_baseurl, true);
+-        else compute_image(image, m_bg.m_baseurl, doc);
++            image.image_id = doc->container()->load_deferred_image(image.url, bg.m_baseurl, true);
++        else compute_image(image, bg.m_baseurl, doc);
+     }
+ }
+ 
+ void litehtml::css_properties::compute_mask(const html_tag* el, const document::ptr& doc)
+ {
+-    const css_size auto_auto(css_length::predef_value(background_size_auto),
+-                             css_length::predef_value(background_size_auto));
+-
+-    m_mask.m_image      = el->get_property<std::vector<image>>(_mask_image_, false, {}, offset(m_mask.m_image));
+-    m_mask.m_baseurl    = el->get_property<std::string>(_mask_image_baseurl_, false, "", offset(m_mask.m_baseurl));
+-    m_mask.m_position_x = el->get_property<length_vector>(
+-        _mask_position_x_, false, {css_length(0, css_units_percentage)}, offset(m_mask.m_position_x));
+-    m_mask.m_position_y = el->get_property<length_vector>(
+-        _mask_position_y_, false, {css_length(0, css_units_percentage)}, offset(m_mask.m_position_y));
+-    m_mask.m_size = el->get_property<size_vector>(_mask_size_, false, {auto_auto}, offset(m_mask.m_size));
+-    m_mask.m_repeat =
+-        el->get_property<int_vector>(_mask_repeat_, false, {background_repeat_repeat}, offset(m_mask.m_repeat));
+-    m_mask.m_origin = el->get_property<int_vector>(_mask_origin_, false, {mask_box_border}, offset(m_mask.m_origin));
+-    m_mask.m_clip   = el->get_property<int_vector>(_mask_clip_, false, {mask_box_border}, offset(m_mask.m_clip));
+-    m_mask.m_mode   = el->get_property<int_vector>(_mask_mode_, false, {mask_mode_match_source}, offset(m_mask.m_mode));
+-    m_mask.m_composite =
+-        el->get_property<int_vector>(_mask_composite_, false, {mask_composite_add}, offset(m_mask.m_composite));
+-
+-    for(auto& x : m_mask.m_position_x)
++    property_group<mask> group{*el, &css_properties::m_mask, initial_mask(), {}};
++    group.read(_mask_image_, &mask::m_image);
++    group.read(_mask_image_baseurl_, &mask::m_baseurl);
++    group.read(_mask_position_x_, &mask::m_position_x);
++    group.read(_mask_position_y_, &mask::m_position_y);
++    group.read(_mask_size_, &mask::m_size);
++    group.read(_mask_repeat_, &mask::m_repeat);
++    group.read(_mask_origin_, &mask::m_origin);
++    group.read(_mask_clip_, &mask::m_clip);
++    group.read(_mask_mode_, &mask::m_mode);
++    group.read(_mask_composite_, &mask::m_composite);
++    m_mask = group.value;
++    if(!group.value) return;
++    auto& layers = *group.value;
++
++    for(auto& x : layers.m_position_x)
+     {
+         doc->cvt_units(x, m_font_metrics, 0_px);
+     }
+-    for(auto& y : m_mask.m_position_y)
++    for(auto& y : layers.m_position_y)
+     {
+         doc->cvt_units(y, m_font_metrics, 0_px);
+     }
+-    for(auto& size : m_mask.m_size)
++    for(auto& size : layers.m_size)
+     {
+         doc->cvt_units(size.width, m_font_metrics, 0_px);
+         doc->cvt_units(size.height, m_font_metrics, 0_px);
+     }
+ 
+-    for(auto& image : m_mask.m_image)
++    for(auto& image : layers.m_image)
+     {
+         // Mask tiles resolve their image dimensions at paint time, as do
+         // backgrounds. Only an image() fallback can change the chosen source.
+         if(image.type == litehtml::image::type_url && !image.url.empty() && image.m_gradient.is_empty())
+-            image.image_id = doc->container()->load_deferred_image(image.url, m_mask.m_baseurl, true);
+-        else compute_image(image, m_mask.m_baseurl, doc);
++            image.image_id = doc->container()->load_deferred_image(image.url, layers.m_baseurl, true);
++        else compute_image(image, layers.m_baseurl, doc);
+     }
+ }
+ 
+ void litehtml::css_properties::compute_grid(const html_tag* el, const document::ptr& doc)
+ {
+-    const grid_track_list empty_tracks;
+-    grid_track_list       auto_tracks;
+-    auto_tracks.append({grid_track_size{}});
+-    const grid_line auto_line;
+-    m_grid_template_columns = el->get_property<grid_track_list>(_grid_template_columns_, false, empty_tracks,
+-                                                                offset(m_grid_template_columns));
+-    m_grid_template_rows =
+-        el->get_property<grid_track_list>(_grid_template_rows_, false, empty_tracks, offset(m_grid_template_rows));
+-    m_grid_template_areas = el->get_property<grid_template_areas>(_grid_template_areas_, false, grid_template_areas{},
+-                                                                  offset(m_grid_template_areas));
+-    m_grid_auto_columns =
+-        el->get_property<grid_track_list>(_grid_auto_columns_, false, auto_tracks, offset(m_grid_auto_columns));
+-    m_grid_auto_rows =
+-        el->get_property<grid_track_list>(_grid_auto_rows_, false, auto_tracks, offset(m_grid_auto_rows));
+-    m_grid_column_start =
+-        el->get_property<grid_line>(_grid_column_start_, false, auto_line, offset(m_grid_column_start));
+-    m_grid_column_end = el->get_property<grid_line>(_grid_column_end_, false, auto_line, offset(m_grid_column_end));
+-    m_grid_row_start  = el->get_property<grid_line>(_grid_row_start_, false, auto_line, offset(m_grid_row_start));
+-    m_grid_row_end    = el->get_property<grid_line>(_grid_row_end_, false, auto_line, offset(m_grid_row_end));
+     m_grid_auto_flow  = static_cast<grid_auto_flow>(
+         el->get_property<int>(_grid_auto_flow_, false, grid_auto_flow_row, offset(m_grid_auto_flow)));
+     m_grid_justify_items = static_cast<flex_align_items>(
+@@ -990,6 +1053,21 @@ void litehtml::css_properties::compute_grid(const html_tag* el, const document::
+     doc->cvt_units(m_row_gap, m_font_metrics, 0_px);
+     doc->cvt_units(m_column_gap, m_font_metrics, 0_px);
+ 
++    // Gaps and alignment above apply independently of the track lists.
++    property_group<grid_properties> group{*el, &css_properties::m_grid, initial_grid(), {}};
++    group.read(_grid_template_columns_, &grid_properties::template_columns);
++    group.read(_grid_template_rows_, &grid_properties::template_rows);
++    group.read(_grid_template_areas_, &grid_properties::areas);
++    group.read(_grid_auto_columns_, &grid_properties::auto_columns);
++    group.read(_grid_auto_rows_, &grid_properties::auto_rows);
++    group.read(_grid_column_start_, &grid_properties::column_start);
++    group.read(_grid_column_end_, &grid_properties::column_end);
++    group.read(_grid_row_start_, &grid_properties::row_start);
++    group.read(_grid_row_end_, &grid_properties::row_end);
++    m_grid = group.value;
++    if(!group.value) return;
++    auto& values = *group.value;
++
+     auto convert_track = [&](grid_track_size& track) {
+         if(track.min.type == grid_breadth_type::length)
+         {
+@@ -1000,7 +1078,7 @@ void litehtml::css_properties::compute_grid(const html_tag* el, const document::
+             doc->cvt_units(track.max.length, m_font_metrics, 0_px);
+         }
+     };
+-    for(auto* tracks : {&m_grid_template_columns, &m_grid_template_rows, &m_grid_auto_columns, &m_grid_auto_rows})
++    for(auto* tracks : {&values.template_columns, &values.template_rows, &values.auto_columns, &values.auto_rows})
+     {
+         tracks->for_each_definition(convert_track);
+     }
+@@ -1279,15 +1357,15 @@ std::string litehtml::css_properties::layout_signature() const
+     add_int("flex_align_content", static_cast<int>(m_flex_align_content));
+     add_int("order", m_order);
+ 
+-    add("grid_template_columns", m_grid_template_columns.to_string());
+-    add("grid_template_rows", m_grid_template_rows.to_string());
+-    add("grid_template_areas", m_grid_template_areas.to_string());
+-    add("grid_auto_columns", m_grid_auto_columns.to_string());
+-    add("grid_auto_rows", m_grid_auto_rows.to_string());
+-    add("grid_column_start", m_grid_column_start.to_string());
+-    add("grid_column_end", m_grid_column_end.to_string());
+-    add("grid_row_start", m_grid_row_start.to_string());
+-    add("grid_row_end", m_grid_row_end.to_string());
++    add("grid_template_columns", grid().template_columns.to_string());
++    add("grid_template_rows", grid().template_rows.to_string());
++    add("grid_template_areas", grid().areas.to_string());
++    add("grid_auto_columns", grid().auto_columns.to_string());
++    add("grid_auto_rows", grid().auto_rows.to_string());
++    add("grid_column_start", grid().column_start.to_string());
++    add("grid_column_end", grid().column_end.to_string());
++    add("grid_row_start", grid().row_start.to_string());
++    add("grid_row_end", grid().row_end.to_string());
+     add_int("grid_auto_flow", static_cast<int>(m_grid_auto_flow));
+     add_int("grid_justify_items", static_cast<int>(m_grid_justify_items));
+     add_int("grid_justify_self", static_cast<int>(m_grid_justify_self));

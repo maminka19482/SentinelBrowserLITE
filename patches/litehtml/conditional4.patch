@@ -1,0 +1,312 @@
+diff --git a/include/litehtml/css_selector.h b/include/litehtml/css_selector.h
+index 18704c9..c1ff386 100644
+--- a/include/litehtml/css_selector.h
++++ b/include/litehtml/css_selector.h
+@@ -288,6 +288,7 @@ namespace litehtml
+     css_selector selector_without_selection_pseudo_element(const css_selector& selector);
+ 
+     css_selector::vector parse_selector_list(const css_token_vector& tokens, int options, document_mode mode);
++    bool supports_selector(const css_token_vector& tokens);
+ } // namespace litehtml
+ 
+ #endif // LITEHTML_CSS_SELECTOR_H
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index 7d2e3d2..d9e22db 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -377,6 +377,16 @@ namespace litehtml
+         return -1;
+     }
+ 
++    // Feature queries must reject an unsupported branch even in a forgiving list.
++    struct selector_context
++    {
++        document_mode mode;
++        bool          query = false;
++        unsigned      depth = 0;
++    };
++
++    static css_selector::vector parse_list(const css_token_vector& tokens, int options, selector_context ctx);
++
+     // :nth-child(An+B [of S]?)      https://www.w3.org/TR/selectors-4/#the-nth-child-pseudo
+     // :nth-last-child(An+B [of S]?)
+     //    where S is a forgiving <complex-selector-list>
+@@ -384,7 +394,7 @@ namespace litehtml
+     // :nth-of-type(An+B)            https://www.w3.org/TR/selectors-4/#the-nth-of-type-pseudo
+     // :nth-last-of-type(An+B)
+     //
+-    css_attribute_selector parse_nth_child(const css_token& token, bool of_keyword, document_mode mode)
++    css_attribute_selector parse_nth_child(const css_token& token, bool of_keyword, selector_context ctx)
+     {
+         css_attribute_selector selector(select_pseudo_class, lowcase(token.name()));
+ 
+@@ -401,15 +411,8 @@ namespace litehtml
+             // "The structural pseudo-classes only apply to elements in the document tree;
+             // they must never match pseudo-elements." https://www.w3.org/TR/selectors-4/#structural-pseudos
+             // So I parse as if they were not allowed.
+-            selector.selector_list =
+-                parse_selector_list(selector_tokens, forgiving_mode + forbid_pseudo_elements, mode);
+-            // NOTE: selector_list may be empty, this does not invalidate the selector.
+-
+-            // Chrome/Firefox behavior differs from the standard: they treat S as unforgiving and allow pseudo-elements.
+-            // NOTE: :is(), which also accepts <forgiving-selector-list>, is handled correctly by Chrome/Firefox.
+-            // Use this code instead of above to match Chrome/Firefox behavior:
+-            // selector.selector_list = parse_selector_list(selector_tokens, strict_mode);
+-            // if (selector.selector_list.empty()) return {};
++            selector.selector_list = parse_list(selector_tokens, forgiving_mode | forbid_pseudo_elements, ctx);
++            if(ctx.query && selector.selector_list.empty()) return {};
+         }
+ 
+         // get string representation of everything between "nth-child(" and "of" or ")", except for comments
+@@ -427,18 +430,19 @@ namespace litehtml
+         return selector;
+     }
+ 
+-    css_selector::vector parse_relative_selector_list(const css_token_vector& tokens, document_mode mode);
++    css_selector::vector parse_relative_selector_list(const css_token_vector& tokens, selector_context ctx);
+ 
+-    css_attribute_selector parse_function_pseudo_class(const css_token& token, document_mode mode)
++    css_attribute_selector parse_function_pseudo_class(const css_token& token, selector_context ctx)
+     {
++        if(ctx.query && ++ctx.depth > 32) return {};
+         std::string name = lowcase(token.name());
+         if(name == "nth-child" || name == "nth-last-child")
+         {
+-            return parse_nth_child(token, true, mode);
++            return parse_nth_child(token, true, ctx);
+         }
+         if(name == "nth-of-type" || name == "nth-last-of-type")
+         {
+-            return parse_nth_child(token, false, mode);
++            return parse_nth_child(token, false, ctx);
+         }
+         // https://www.w3.org/TR/selectors-4/#matches
+         // https://www.w3.org/TR/selectors-4/#zero-matches
+@@ -448,7 +452,8 @@ namespace litehtml
+             css_attribute_selector selector(select_pseudo_class, name);
+             // "taking a <forgiving-selector-list> as its sole argument"
+             // "Pseudo-elements... are not valid within :is()."
+-            selector.selector_list = parse_selector_list(token.value, forgiving_mode + forbid_pseudo_elements, mode);
++            selector.selector_list = parse_list(token.value, forgiving_mode | forbid_pseudo_elements, ctx);
++            if(ctx.query && selector.selector_list.empty()) return {};
+             return selector;
+         }
+         if(name == "not") // https://www.w3.org/TR/selectors-4/#negation
+@@ -456,7 +461,7 @@ namespace litehtml
+             css_attribute_selector selector(select_pseudo_class, name);
+             // "taking a selector list as an argument"
+             // "Pseudo-elements... are not valid within :not()."
+-            selector.selector_list = parse_selector_list(token.value, strict_mode + forbid_pseudo_elements, mode);
++            selector.selector_list = parse_list(token.value, strict_mode | forbid_pseudo_elements, ctx);
+             if(selector.selector_list.empty())
+             {
+                 return {};
+@@ -466,7 +471,7 @@ namespace litehtml
+         if(name == "has") // https://www.w3.org/TR/selectors-4/#relational
+         {
+             css_attribute_selector selector(select_pseudo_class, name);
+-            selector.selector_list = parse_relative_selector_list(token.value, mode);
++            selector.selector_list = parse_relative_selector_list(token.value, ctx);
+             if(selector.selector_list.empty())
+             {
+                 return {};
+@@ -529,7 +534,7 @@ namespace litehtml
+     // <pseudo-class-selector> = ':' <ident-token> |
+     //                           ':' <function-token> <any-value> ')'
+     //                           where <ident-token> is not before, after, first-line or first-letter
+-    css_attribute_selector parse_pseudo_class(const css_token_vector& tokens, int& index, document_mode mode)
++    css_attribute_selector parse_pseudo_class(const css_token_vector& tokens, int& index, selector_context ctx)
+     {
+         const auto& a = at(tokens, index);
+         const auto& b = at(tokens, index + 1);
+@@ -552,7 +557,7 @@ namespace litehtml
+         }
+         if(b.type == CV_FUNCTION)
+         {
+-            css_attribute_selector sel = parse_function_pseudo_class(b, mode);
++            css_attribute_selector sel = parse_function_pseudo_class(b, ctx);
+             if(sel)
+             {
+                 index += 2;
+@@ -566,7 +571,7 @@ namespace litehtml
+     // <subclass-selector> = <id-selector> | <class-selector> | <attribute-selector> | <pseudo-class-selector>
+     // <id-selector> = <hash-token> with hash_type == ID
+     // <class-selector> = '.' <ident-token>
+-    css_attribute_selector parse_subclass_selector(const css_token_vector& tokens, int& index, document_mode mode)
++    css_attribute_selector parse_subclass_selector(const css_token_vector& tokens, int& index, selector_context ctx)
+     {
+         css_attribute_selector selector;
+ 
+@@ -582,7 +587,7 @@ namespace litehtml
+                 selector.type    = select_id;
+                 std::string name = tok0.name();
+                 // ids are matched ASCII case-insensitively in quirks mode
+-                if(mode == quirks_mode)
++                if(ctx.mode == quirks_mode)
+                 {
+                     lcase(name);
+                 }
+@@ -598,7 +603,7 @@ namespace litehtml
+                 selector.type     = select_class;
+                 std::string name  = tok1.name();
+                 // class names are matched ASCII case-insensitively in quirks mode
+-                if(mode == quirks_mode)
++                if(ctx.mode == quirks_mode)
+                 {
+                     lcase(name);
+                 }
+@@ -609,6 +614,7 @@ namespace litehtml
+ 
+         case SQUARE_BLOCK:
+             selector = parse_attribute_selector(tok0);
++            if(ctx.query && selector.prefix != empty_id && selector.prefix != star_id) return {};
+             if(selector)
+             {
+                 index++;
+@@ -616,7 +622,7 @@ namespace litehtml
+             return selector;
+ 
+         default:
+-            return parse_pseudo_class(tokens, index, mode);
++            return parse_pseudo_class(tokens, index, ctx);
+         }
+     }
+ 
+@@ -685,17 +691,18 @@ namespace litehtml
+     // NOTE: This grammar allows pseudo-classes to go before #id and .class and [attr].
+     // Whitespace is forbidden:
+     // * Between any of the top-level components of a <compound-selector>
+-    css_element_selector::ptr parse_compound_selector(const css_token_vector& tokens, int& index, document_mode mode)
++    css_element_selector::ptr parse_compound_selector(const css_token_vector& tokens, int& index, selector_context ctx)
+     {
+         auto selector = std::make_shared<css_element_selector>();
+ 
+         // <type-selector>?
+         wq_name wq_name    = parse_type_selector(tokens, index);
++        if(ctx.query && !wq_name.prefix.empty() && wq_name.prefix != "*") return nullptr;
+         selector->m_prefix = _id(wq_name.prefix);
+         selector->m_tag    = _id(wq_name.name);
+ 
+         // <subclass-selector>*
+-        while(css_attribute_selector sel = parse_subclass_selector(tokens, index, mode))
++        while(css_attribute_selector sel = parse_subclass_selector(tokens, index, ctx))
+         {
+             selector->m_attrs.push_back(sel);
+         }
+@@ -710,7 +717,7 @@ namespace litehtml
+             }
+             selector->m_attrs.push_back(sel);
+ 
+-            while((sel = parse_pseudo_class(tokens, index, mode)))
++            while((sel = parse_pseudo_class(tokens, index, ctx)))
+             {
+                 selector->m_attrs.push_back(sel);
+             }
+@@ -763,11 +770,11 @@ namespace litehtml
+         return false;
+     }
+ 
+-    css_selector::ptr parse_complex_selector(const css_token_vector& tokens, document_mode mode)
++    css_selector::ptr parse_complex_selector(const css_token_vector& tokens, selector_context ctx)
+     {
+         int index = 0;
+         skip_whitespace(tokens, index);
+-        auto sel = parse_compound_selector(tokens, index, mode);
++        auto sel = parse_compound_selector(tokens, index, ctx);
+         if(!sel)
+         {
+             return nullptr;
+@@ -801,7 +808,7 @@ namespace litehtml
+ 
+             // otherwise: index is not at the end, combinator is good and tokens[index] is not whitespace
+             // it means if parse_compound_selector fails it's an error
+-            sel = parse_compound_selector(tokens, index, mode);
++            sel = parse_compound_selector(tokens, index, ctx);
+             if(!sel)
+             {
+                 return nullptr;
+@@ -839,7 +846,7 @@ namespace litehtml
+     // https://www.w3.org/TR/selectors-4/#selector-list
+     // https://www.w3.org/TR/selectors-4/#forgiving-selector
+     // Parse comma-separated list of complex selectors.
+-    css_selector::vector parse_selector_list(const css_token_vector& tokens, int options, document_mode mode)
++    static css_selector::vector parse_list(const css_token_vector& tokens, int options, selector_context ctx)
+     {
+         // NOTE: this is unnecessary: "If input contains only <whitespace-token>s, return an empty list."
+ 
+@@ -848,13 +855,13 @@ namespace litehtml
+ 
+         for(const auto& list : list_of_lists)
+         {
+-            css_selector::ptr selector = parse_complex_selector(list, mode);
++            css_selector::ptr selector = parse_complex_selector(list, ctx);
+ 
+             // if selector is failed to parse or not allowed by the options
+             if(!selector || ((options & forbid_pseudo_elements) && has_selector(*selector, select_pseudo_element)))
+             {
+                 // in forgiving mode, ignore the bad selector
+-                if(options & forgiving_mode)
++                if(!ctx.query && (options & forgiving_mode))
+                 {
+                     continue;
+                 }
+@@ -869,6 +876,16 @@ namespace litehtml
+         return result;
+     }
+ 
++    css_selector::vector parse_selector_list(const css_token_vector& tokens, int options, document_mode mode)
++    {
++        return parse_list(tokens, options, {mode});
++    }
++
++    bool supports_selector(const css_token_vector& tokens)
++    {
++        return parse_complex_selector(tokens, {no_quirks_mode, true}) != nullptr;
++    }
++
+     bool contains_has_function(const css_token_vector& tokens)
+     {
+         for(const auto& token : tokens)
+@@ -885,7 +902,7 @@ namespace litehtml
+         return false;
+     }
+ 
+-    css_selector::vector parse_relative_selector_list(const css_token_vector& tokens, document_mode mode)
++    css_selector::vector parse_relative_selector_list(const css_token_vector& tokens, selector_context ctx)
+     {
+         css_selector::vector result;
+         for(const auto& relative_tokens : parse_comma_separated_list(tokens))
+@@ -912,7 +929,7 @@ namespace litehtml
+             }
+ 
+             css_token_vector selector_tokens(relative_tokens.begin() + index, relative_tokens.end());
+-            auto             selector = parse_complex_selector(selector_tokens, mode);
++            auto             selector = parse_complex_selector(selector_tokens, ctx);
+             if(!selector || has_selector(*selector, select_pseudo_element))
+             {
+                 return {};
+@@ -933,7 +950,7 @@ namespace litehtml
+     bool css_selector::parse(const std::string& text, document_mode mode)
+     {
+         auto tokens = normalize(text, f_componentize);
+-        auto ptr    = parse_complex_selector(tokens, mode);
++        auto ptr    = parse_complex_selector(tokens, {mode});
+         if(!ptr)
+         {
+             return false;
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 8ebf249..703dec0 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -35,10 +35,9 @@ namespace litehtml
+     static bool parse_supports_in_parens(const css_token& token, bool& result, document_container* container)
+     {
+         // <general-enclosed> = <function-token> <any-value>? )
+-        // Any such function is unsupported, so it evaluates to false.
+         if(token.type == CV_FUNCTION)
+         {
+-            result = false;
++            result = lowcase(token.name()) == "selector" && supports_selector(token.value);
+             return true;
+         }
+         // everything but a block is not a <supports-in-parens> at all

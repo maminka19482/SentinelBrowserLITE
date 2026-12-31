@@ -1,0 +1,77 @@
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -22445,6 +22445,7 @@
+     JSFunctionDef *cur_func;
+     bool is_module; /* parsing a module */
+     bool allow_html_comments;
++    bool interrupted; /* survives speculative lookahead and rewinds */
+ } JSParseState;
+ 
+ typedef struct JSOpCode {
+@@ -23099,7 +23100,20 @@
+ }
+ 
+ 
++static __exception int read_token(JSParseState *s);
++
+ static __exception int next_token(JSParseState *s)
++{
++    /* Poll before releasing the previous token. Speculative scans may
++       ignore a failed read, so keep cancellation local to this parse. */
++    if (unlikely(s->interrupted || js_poll_interrupts(s->ctx))) {
++        s->interrupted = true;
++        return -1;
++    }
++    return read_token(s);
++}
++
++static __exception int read_token(JSParseState *s)
+ {
+     const uint8_t *p, *p_next;
+     int c;
+@@ -23757,6 +23771,8 @@
+     int c;
+     JSAtom atom;
+ 
++    if (unlikely(js_poll_interrupts(s->ctx)))
++        return -1;
+     if (js_check_stack_overflow(s->ctx->rt, 1000)) {
+         JS_ThrowStackOverflow(s->ctx);
+         return -1;
+@@ -25063,7 +25079,9 @@
+     s->eol = sp->eol;
+     s->mark = sp->mark;
+     s->got_lf = sp->got_lf;
+-    return next_token(s);
++    /* Lookahead always needs the original token back. Only advancing
++       the parser polls the host or propagates a pending interrupt. */
++    return read_token(s);
+ }
+ 
+ /* return true if a regexp literal is allowed after this token */
+@@ -37027,6 +37045,12 @@
+     int function_size, byte_code_offset, cpool_offset;
+     int closure_var_offset, vardefs_offset;
+ 
++    /* The second pass runs after lexing. Charge a function boundary
++       like 64 tokens, before any resources change ownership. */
++    ctx->interrupt_counter -= 63;
++    if (unlikely(js_poll_interrupts(ctx)))
++        goto fail;
++
+     /* recompute scope linkage */
+     for (scope = 0; scope < fd->scope_count; scope++) {
+         fd->scopes[scope].first = -1;
+@@ -38292,6 +38316,11 @@
+     fd->body_scope = fd->scope_level;
+ 
+     err = js_parse_program(s);
++    if (s->interrupted) {
++        /* A speculative parse can replace the original exception. */
++        JS_ThrowInterrupted(ctx);
++        goto fail;
++    }
+     if (err) {
+     fail:
+         free_token(s, &s->token);

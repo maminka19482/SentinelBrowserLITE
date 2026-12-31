@@ -1,0 +1,434 @@
+diff --git a/src/web_color.cpp b/src/web_color.cpp
+index 4893bcc..e1f047e 100644
+--- a/src/web_color.cpp
++++ b/src/web_color.cpp
+@@ -1,6 +1,7 @@
+ #include "html.h"
+ #include "web_color.h"
+ 
++#include <array>
+ #include <cmath>
+ #include "css_parser.h"
+ #include "os_types.h"
+@@ -169,6 +170,27 @@ namespace litehtml
+         {"WhiteSmoke",           "#F5F5F5"         },
+         {"Yellow",               "#FFFF00"         },
+         {"YellowGreen",          "#9ACD32"         },
++        {"rebeccapurple",        "#663399"         },
++        // CSS Color 4 system colors (CSS Color 4 §5.2).
++        {"Canvas",               "#FFFFFF"         },
++        {"CanvasText",           "#000000"         },
++        {"LinkText",             "#0000EE"         },
++        {"VisitedText",          "#551A8B"         },
++        {"ActiveText",           "#FF0000"         },
++        {"ButtonFace",           "#EFEFEF"         },
++        {"ButtonText",           "#000000"         },
++        {"ButtonBorder",         "#767676"         },
++        {"Field",                "#FFFFFF"         },
++        {"FieldText",            "#000000"         },
++        {"Highlight",            "#B2D7FF"         },
++        {"HighlightText",        "#000000"         },
++        {"GrayText",             "#777777"         },
++        {"Mark",                 "#FFFF00"         },
++        {"MarkText",             "#000000"         },
++        {"SelectedItem",         "#B2D7FF"         },
++        {"SelectedItemText",     "#000000"         },
++        {"AccentColor",          "#0078D7"         },
++        {"AccentColorText",      "#FFFFFF"         },
+     };
+ 
+     // <hex-color>  https://drafts.csswg.org/css-color-4/#typedef-hex-color
+@@ -467,6 +489,11 @@ namespace litehtml
+         float r, g, b;
+         hsl_to_rgb(hue, sat, lit, r, g, b);
+ 
++        if(!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b))
++        {
++            return false;
++        }
++
+         r = clamp(r, 0, 1);
+         g = clamp(g, 0, 1);
+         b = clamp(b, 0, 1);
+@@ -476,10 +503,379 @@ namespace litehtml
+         return true;
+     }
+ 
+-    // https://drafts.csswg.org/css-color-5/#typedef-color-function
++    namespace {
++    using color_matrix = std::array<std::array<float, 3>, 3>;
++    // Bradford adaptation to D65 followed by XYZ to linear sRGB.
++    constexpr color_matrix xyz50_to_srgb = {{
++        { 3.13413585f, -1.61738600f, -0.49066222f},
++        {-0.97879548f,  1.91625438f,  0.03344288f},
++        { 0.07195539f, -0.22897676f,  1.40538603f}
++    }};
++
++    std::array<float, 3> mul_matrix(const color_matrix& m, float x, float y, float z)
++    {
++        return {m[0][0] * x + m[0][1] * y + m[0][2] * z,
++                m[1][0] * x + m[1][1] * y + m[1][2] * z,
++                m[2][0] * x + m[2][1] * y + m[2][2] * z};
++    }
++
++    float srgb_encode(float c)
++    {
++        c = clamp(c, 0.f, 1.f);
++        return c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f;
++    }
++
++    float srgb_decode(float c)
++    {
++        float v = std::abs(c);
++        return v <= 0.04045f ? c / 12.92f : std::copysign(std::pow((v + 0.055f) / 1.055f, 2.4f), c);
++    }
++
++    web_color from_encoded_srgb(float r, float g, float b, float alpha)
++    {
++        auto to_byte = [](float c) { return static_cast<byte>(c > 0 ? std::round(clamp(c, 0.f, 1.f) * 255) : 0); };
++        return web_color(to_byte(r), to_byte(g), to_byte(b), to_byte(alpha));
++    }
++
++    bool set_linear_rgb(web_color& color, const std::array<float, 3>& rgb, float alpha)
++    {
++        if(!std::isfinite(rgb[0]) || !std::isfinite(rgb[1]) || !std::isfinite(rgb[2]))
++        {
++            return false;
++        }
++        color = from_encoded_srgb(srgb_encode(rgb[0]), srgb_encode(rgb[1]), srgb_encode(rgb[2]), alpha);
++        return true;
++    }
++
++    struct color4_args
++    {
++        float v[3]   = {0.f, 0.f, 0.f};
++        bool  pct[3] = {false, false, false};
++        float alpha  = 1.f;
++    };
++
++    // [ <component> | none ]{3} [ / [<alpha-value> | none] ]?
++    // hue_index, if >= 0, selects the component accepting <hue> = <number> | <angle>.
++    bool parse_color4_args(const css_token_vector& tokens, int hue_index, color4_args& args)
++    {
++        auto n = tokens.size();
++        if(n != 3 && n != 5)
++        {
++            return false;
++        }
++        if(n == 5)
++        {
++            if(tokens[3].ch != '/')
++            {
++                return false;
++            }
++            const auto& a = tokens[4];
++            if(a.type == IDENT)
++            {
++                if(!equal_i(a.name(), "none"))
++                {
++                    return false;
++                }
++                args.alpha = 0.f;
++            } else if(a.type == NUMBER)
++            {
++                args.alpha = a.n.number;
++            } else if(a.type == PERCENTAGE)
++            {
++                args.alpha = a.n.number / 100.f;
++            } else
++            {
++                return false;
++            }
++        }
++        for(int i = 0; i < 3; ++i)
++        {
++            const auto& t = tokens[i];
++            args.pct[i] = false;
++            if(t.type == IDENT)
++            {
++                if(!equal_i(t.name(), "none"))
++                {
++                    return false;
++                }
++                args.v[i] = 0.f;
++            } else if(i == hue_index)
++            {
++                if(t.type == NUMBER)
++                {
++                    args.v[i] = t.n.number;
++                } else if(t.type != DIMENSION || !parse_angle(t, args.v[i]) || !std::isfinite(args.v[i]))
++                {
++                    return false;
++                }
++            } else if(t.type == NUMBER)
++            {
++                args.v[i] = t.n.number;
++            } else if(t.type == PERCENTAGE)
++            {
++                args.v[i] = t.n.number;
++                args.pct[i] = true;
++            } else
++            {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    float color4_component(const color4_args& args, int index, float pct_scale)
++    {
++        return args.pct[index] ? args.v[index] / 100.f * pct_scale : args.v[index];
++    }
++
++    // https://drafts.csswg.org/css-color-4/#the-hwb-notation
++    bool parse_hwb_func(const css_token& tok, web_color& color)
++    {
++        if(tok.type != CV_FUNCTION || lowcase(tok.name()) != "hwb")
++        {
++            return false;
++        }
++        color4_args args;
++        if(!parse_color4_args(tok.value, 0, args))
++        {
++            return false;
++        }
++        float hue = std::fmod(args.v[0], 360.f);
++        if(hue < 0)
++        {
++            hue += 360.f;
++        }
++        float white = clamp(args.v[1], 0.f, 100.f) / 100.f;
++        float black = clamp(args.v[2], 0.f, 100.f) / 100.f;
++        float r, g, b;
++        hsl_to_rgb(hue, 100.f, 50.f, r, g, b);
++        if(white + black >= 1.f)
++        {
++            float gray = white / (white + black);
++            r = g = b = gray;
++        } else
++        {
++            float factor = 1.f - white - black;
++            r = r * factor + white;
++            g = g * factor + white;
++            b = b * factor + white;
++        }
++        color = from_encoded_srgb(r, g, b, args.alpha);
++        return true;
++    }
++
++    // https://drafts.csswg.org/css-color-4/#specifying-lab-lch
++    std::array<float, 3> lab_to_linear_rgb(float l, float a, float b)
++    {
++        constexpr float d50_x = 0.3457f / 0.3585f;
++        constexpr float d50_z = (1.f - 0.3457f - 0.3585f) / 0.3585f;
++        auto inv = [](float t) { return t * t * t > 0.008856f ? t * t * t : (t - 16.f / 116.f) / 7.787f; };
++        float fy = (l + 16.f) / 116.f;
++        float fx = a / 500.f + fy;
++        float fz = fy - b / 200.f;
++        return mul_matrix(xyz50_to_srgb, d50_x * inv(fx), inv(fy), d50_z * inv(fz));
++    }
++
++    bool parse_lab_func(const css_token& tok, web_color& color)
++    {
++        if(tok.type != CV_FUNCTION || lowcase(tok.name()) != "lab")
++        {
++            return false;
++        }
++        color4_args args;
++        if(!parse_color4_args(tok.value, -1, args))
++        {
++            return false;
++        }
++        float l = clamp(color4_component(args, 0, 100.f), 0.f, 100.f);
++        float a = color4_component(args, 1, 125.f);
++        float b = color4_component(args, 2, 125.f);
++        auto  rgb = lab_to_linear_rgb(l, a, b);
++        return set_linear_rgb(color, rgb, args.alpha);
++    }
++
++    bool parse_lch_func(const css_token& tok, web_color& color)
++    {
++        if(tok.type != CV_FUNCTION || lowcase(tok.name()) != "lch")
++        {
++            return false;
++        }
++        color4_args args;
++        if(!parse_color4_args(tok.value, 2, args))
++        {
++            return false;
++        }
++        float l = clamp(color4_component(args, 0, 100.f), 0.f, 100.f);
++        float c = std::fmax(0.f, color4_component(args, 1, 150.f));
++        float h = args.v[2] * static_cast<float>(3.14159265358979323846 / 180.0);
++        auto  rgb = lab_to_linear_rgb(l, c * std::cos(h), c * std::sin(h));
++        return set_linear_rgb(color, rgb, args.alpha);
++    }
++
++    // https://drafts.csswg.org/css-color-4/#specifying-oklab-oklch
++    std::array<float, 3> oklab_to_linear_rgb(float l, float a, float b)
++    {
++        float l_ = l + 0.3963377774f * a + 0.2158037573f * b;
++        float m_ = l - 0.1055613458f * a - 0.0638541728f * b;
++        float s_ = l - 0.0894841775f * a - 1.2914855480f * b;
++        float ll = l_ * l_ * l_;
++        float mm = m_ * m_ * m_;
++        float ss = s_ * s_ * s_;
++        return { 4.0767416621f * ll - 3.3077115913f * mm + 0.2309699292f * ss,
++                -1.2684380046f * ll + 2.6097574011f * mm - 0.3413193965f * ss,
++                -0.0041960863f * ll - 0.7034186147f * mm + 1.7076147010f * ss};
++    }
++
++    bool parse_oklab_func(const css_token& tok, web_color& color)
++    {
++        if(tok.type != CV_FUNCTION || lowcase(tok.name()) != "oklab")
++        {
++            return false;
++        }
++        color4_args args;
++        if(!parse_color4_args(tok.value, -1, args))
++        {
++            return false;
++        }
++        float l = clamp(color4_component(args, 0, 1.f), 0.f, 1.f);
++        float a = color4_component(args, 1, 0.4f);
++        float b = color4_component(args, 2, 0.4f);
++        auto  rgb = oklab_to_linear_rgb(l, a, b);
++        return set_linear_rgb(color, rgb, args.alpha);
++    }
++
++    bool parse_oklch_func(const css_token& tok, web_color& color)
++    {
++        if(tok.type != CV_FUNCTION || lowcase(tok.name()) != "oklch")
++        {
++            return false;
++        }
++        color4_args args;
++        if(!parse_color4_args(tok.value, 2, args))
++        {
++            return false;
++        }
++        float l = clamp(color4_component(args, 0, 1.f), 0.f, 1.f);
++        float c = std::fmax(0.f, color4_component(args, 1, 0.4f));
++        float h = args.v[2] * static_cast<float>(3.14159265358979323846 / 180.0);
++        auto  rgb = oklab_to_linear_rgb(l, c * std::cos(h), c * std::sin(h));
++        return set_linear_rgb(color, rgb, args.alpha);
++    }
++
++    // https://drafts.csswg.org/css-color-4/#color-function
++    bool parse_color_space_func(const css_token& tok, web_color& color)
++    {
++        if(tok.type != CV_FUNCTION || lowcase(tok.name()) != "color")
++        {
++            return false;
++        }
++        const auto& tokens = tok.value;
++        if((tokens.size() != 4 && tokens.size() != 6) || tokens[0].type != IDENT)
++        {
++            return false;
++        }
++        std::string space = lowcase(tokens[0].name());
++        css_token_vector args_tokens(tokens.begin() + 1, tokens.end());
++        color4_args      args;
++        if(!parse_color4_args(args_tokens, -1, args))
++        {
++            return false;
++        }
++        float x = color4_component(args, 0, 1.f);
++        float y = color4_component(args, 1, 1.f);
++        float z = color4_component(args, 2, 1.f);
++
++        constexpr color_matrix xyz65_to_srgb = {{
++            { 3.2409699419045226f, -1.537383177570094f,  -0.4986107602930034f},
++            {-0.9692436362808796f,  1.8759675015077202f,  0.04155505740717559f},
++            { 0.05563007969699366f,-0.20397695888897652f, 1.0569715142428786f}
++        }};
++        constexpr color_matrix p3_to_xyz65 = {{
++            { 0.4865709486482162f,  0.26566769316909306f, 0.1982172852343625f},
++            { 0.2289745640697488f,  0.6917385218365064f,  0.079286914093745f},
++            { 0.0f,                  0.04511338185890264f, 1.043944368900976f}
++        }};
++        constexpr color_matrix a98_to_xyz65 = {{
++            { 0.5766690429101305f,  0.1855582379065463f,  0.1882286462349947f},
++            { 0.29734497525053605f, 0.6273635662554661f,  0.07529145849399788f},
++            { 0.02703136138641234f, 0.07068885253582723f, 0.9913375368376388f}
++        }};
++        constexpr color_matrix rec2020_to_xyz65 = {{
++            { 0.6369580483012914f,  0.14461690358620832f, 0.1688809751641721f},
++            { 0.2627002120112671f,  0.6779980715188708f,  0.05930171646986196f},
++            { 0.0f,                  0.028072693049087428f,1.060985057710791f}
++        }};
++        constexpr color_matrix prophoto_to_xyz50 = {{
++            { 0.7977666449006423f,  0.13518129740053308f, 0.0313477341283922f},
++            { 0.2880748288194013f,  0.7118352342418730f,  0.00008993693872564f},
++            { 0.0f,                  0.0f,                  0.8251046025104602f}
++        }};
++
++        std::array<float, 3> lin;
++        if(space == "srgb")
++        {
++            color = from_encoded_srgb(x, y, z, args.alpha);
++            return true;
++        } else if(space == "srgb-linear")
++        {
++            lin = {x, y, z};
++        } else if(space == "xyz-d65" || space == "xyz")
++        {
++            lin = mul_matrix(xyz65_to_srgb, x, y, z);
++        } else if(space == "xyz-d50")
++        {
++            lin = mul_matrix(xyz50_to_srgb, x, y, z);
++        } else if(space == "display-p3")
++        {
++            auto xyz = mul_matrix(p3_to_xyz65, srgb_decode(x), srgb_decode(y), srgb_decode(z));
++            lin = mul_matrix(xyz65_to_srgb, xyz[0], xyz[1], xyz[2]);
++        } else if(space == "a98-rgb")
++        {
++            auto decode = [](float v) { return std::copysign(std::pow(std::abs(v), 563.f / 256.f), v); };
++            auto xyz = mul_matrix(a98_to_xyz65, decode(x), decode(y), decode(z));
++            lin = mul_matrix(xyz65_to_srgb, xyz[0], xyz[1], xyz[2]);
++        } else if(space == "rec2020")
++        {
++            auto decode = [](float v) {
++                constexpr float alpha = 1.0992968268f;
++                return std::abs(v) < 0.0812428583f ? v / 4.5f :
++                    std::copysign(std::pow((std::abs(v) + alpha - 1.f) / alpha, 1.f / 0.45f), v);
++            };
++            auto xyz = mul_matrix(rec2020_to_xyz65, decode(x), decode(y), decode(z));
++            lin = mul_matrix(xyz65_to_srgb, xyz[0], xyz[1], xyz[2]);
++        } else if(space == "prophoto-rgb")
++        {
++            auto decode = [](float v) {
++                return std::abs(v) <= 1.f / 32.f ? v / 16.f : std::copysign(std::pow(std::abs(v), 1.8f), v);
++            };
++            auto xyz = mul_matrix(prophoto_to_xyz50, decode(x), decode(y), decode(z));
++            lin = mul_matrix(xyz50_to_srgb, xyz[0], xyz[1], xyz[2]);
++        } else
++        {
++            return false;
++        }
++        return set_linear_rgb(color, lin, args.alpha);
++    }
++
++    } // namespace
++
++    // https://drafts.csswg.org/css-color-4/#typedef-color
+     bool parse_func_color(const css_token& tok, web_color& color)
+     {
+-        return parse_rgb_func(tok, color) || parse_hsl_func(tok, color);
++        if(tok.type != CV_FUNCTION || tok.value.size() > 7)
++        {
++            return false;
++        }
++        for(const auto& component : tok.value)
++        {
++            if(is_one_of(component.type, NUMBER, PERCENTAGE, DIMENSION) && !std::isfinite(component.n.number))
++            {
++                return false;
++            }
++        }
++        return parse_rgb_func(tok, color) || parse_hsl_func(tok, color) || parse_hwb_func(tok, color) ||
++               parse_lab_func(tok, color) || parse_lch_func(tok, color) || parse_oklab_func(tok, color) ||
++               parse_oklch_func(tok, color) || parse_color_space_func(tok, color);
+     }
+ 
+     std::string resolve_name(const std::string& name, document_container* container)

@@ -1,0 +1,86 @@
+diff --git a/src/css_length.cpp b/src/css_length.cpp
+index 6b42a67..8b7eec0 100644
+--- a/src/css_length.cpp
++++ b/src/css_length.cpp
+@@ -22,7 +22,8 @@ namespace litehtml
+             minimum,
+             maximum,
+             clamp,
+-            absolute
++            absolute,
++            progress
+         };
+         operation                                               op               = literal;
+         double                                                  value            = 0;
+@@ -65,7 +66,7 @@ namespace litehtml
+                 return text.str();
+             }
+             const char* name      = op == minimum ? "min(" : op == maximum ? "max(" : op == clamp ? "clamp("
+-                                    : op == absolute ? "abs(" : "calc(";
++                                    : op == absolute ? "abs(" : op == progress ? "progress(" : "calc(";
+             const char* separator = op == sum          ? " + "
+                                     : op == difference ? " - "
+                                     : op == product    ? " * "
+@@ -114,6 +115,17 @@ namespace litehtml
+                 const double upper  = args[2] ? args[2]->evaluate(basis) : std::numeric_limits<double>::infinity();
+                 return compare(result, compare(center, upper, true), false);
+             }
++            if(op == progress)
++            {
++                const double start = args[1]->evaluate(basis);
++                const double end   = args[2]->evaluate(basis);
++                const double span  = end - start;
++                if(span == 0)
++                {
++                    return 0;
++                }
++                return std::max(0.0, std::min((result - start) / span, 1.0));
++            }
+             for(size_t i = 1; i < args.size(); i++)
+             {
+                 const double right = args[i]->evaluate(basis);
+@@ -376,13 +388,13 @@ namespace litehtml
+                 {
+                     return math_parser(token.value, options, depth).parse();
+                 }
+-                if(name != "min" && name != "max" && name != "clamp" && name != "abs")
++                if(name != "min" && name != "max" && name != "clamp" && name != "abs" && name != "progress")
+                 {
+                     return nullptr;
+                 }
+                 auto node    = std::make_shared<math>();
+                 node->op     = name == "min" ? math::minimum : name == "max" ? math::maximum
+-                               : name == "abs" ? math::absolute : math::clamp;
++                               : name == "abs" ? math::absolute : name == "progress" ? math::progress : math::clamp;
+                 size_t begin = 0;
+                 for(size_t end = 0; end <= token.value.size(); end++)
+                 {
+@@ -418,7 +430,8 @@ namespace litehtml
+                     node->args.push_back(arg);
+                     begin = end + 1;
+                 }
+-                if((name == "clamp" && node->args.size() != 3) || (name == "abs" && node->args.size() != 1))
++                if((name == "clamp" && node->args.size() != 3) || (name == "abs" && node->args.size() != 1) ||
++                   (name == "progress" && node->args.size() != 3))
+                 {
+                     return nullptr;
+                 }
+@@ -447,8 +460,16 @@ namespace litehtml
+                 {
+                     return nullptr;
+                 }
+-                node->length_power     = type->length_power;
+-                node->percentage_power = type->percentage_power;
++                if(name == "progress")
++                {
++                    // The three arguments share a consistent dimension, but the result is a <number>.
++                    node->length_power     = 0;
++                    node->percentage_power = 0;
++                } else
++                {
++                    node->length_power     = type->length_power;
++                    node->percentage_power = type->percentage_power;
++                }
+                 return node;
+             }
+         };

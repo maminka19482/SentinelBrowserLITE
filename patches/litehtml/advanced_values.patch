@@ -1,0 +1,762 @@
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index 638e6c2..b646e04 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -303,7 +303,8 @@ namespace litehtml
+     // CSS units
+     // ==========================================================
+     inline constexpr auto css_units_strings =
+-        split_css_values<19>("none;%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch;lh;rlh");
++        split_css_values<30>("none;%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch;lh;rlh;"
++                             "rex;cap;rcap;rch;ic;ric;cqw;cqh;cqi;cqb;cqmin;cqmax");
+ 
+     enum css_units : uint8_t // see css_length
+     {
+@@ -325,6 +326,18 @@ namespace litehtml
+         css_units_ch,
+         css_units_lh,
+         css_units_rlh,
++        css_units_rex,
++        css_units_cap,
++        css_units_rcap,
++        css_units_rch,
++        css_units_ic,
++        css_units_ric,
++        css_units_cqw,
++        css_units_cqh,
++        css_units_cqi,
++        css_units_cqb,
++        css_units_cqmin,
++        css_units_cqmax,
+     };
+ 
+     // ==========================================================
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index b7152a4..4b06448 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -9,6 +9,7 @@
+ #include "types.h"
+ 
+ #include <functional>
++#include <map>
+ #include <optional>
+ #include <unordered_set>
+ #include <vector>
+@@ -80,6 +81,14 @@ namespace litehtml
+         // Computed lengths keep pixels. Remember which dimensions those pixels depend on.
+         mutable bool                  m_uses_viewport_width  = false;
+         mutable bool                  m_uses_viewport_height = false;
++        // Keep the element being styled only while resolving computed lengths.
++        friend class css_properties;
++        const element* m_unit_element = nullptr;
++        using query_box = std::weak_ptr<element>;
++        mutable std::map<query_box, size, std::owner_less<query_box>> m_query_boxes;
++        pixel_t query_axis(bool horizontal) const;
++        bool refresh_query_units();
++        pixel_t render_once(pixel_t max_width, render_type rt);
+         std::string                   m_lang;
+         std::string                   m_culture;
+         std::string                   m_text;
+diff --git a/include/litehtml/types.h b/include/litehtml/types.h
+index 4aff8c7..6e3f3eb 100644
+--- a/include/litehtml/types.h
++++ b/include/litehtml/types.h
+@@ -335,6 +335,9 @@ namespace litehtml
+         pixel_t x_height;
+         // Width of the symbol 0
+         pixel_t ch_width;
++        // GDI glyph metrics for the cap and ideographic-character units.
++        pixel_t cap_height;
++        pixel_t ic_width;
+         // Computed line height in pixels (used by the lh/rlh CSS units).
+         pixel_t line_height = 0_px;
+         // True to call draw text function for spaces. If False, just use space width without draw.
+diff --git a/src/css_length.cpp b/src/css_length.cpp
+index 8b7eec0..b8f962e 100644
+--- a/src/css_length.cpp
++++ b/src/css_length.cpp
+@@ -1,6 +1,7 @@
+ #include "html.h"
+ #include "css_length.h"
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <limits>
+ #include <iomanip>
+@@ -10,6 +11,13 @@
+ 
+ namespace litehtml
+ {
++    // Use the canonical CSS units for non-length arithmetic. A unit can be
++    // cancelled by division even when the property's final type is a length.
++    using dimensions = std::array<int, 6>; // px, %, radians, seconds, dppx, Hz
++    constexpr dimensions number_type{}, length_type{1}, percent_type{0, 1}, angle_type{0, 0, 1},
++        time_type{0, 0, 0, 1}, resolution_type{0, 0, 0, 0, 1}, frequency_type{0, 0, 0, 0, 0, 1};
++    constexpr double pi = 3.14159265358979323846;
++
+     struct css_math_expression
+     {
+         enum operation
+@@ -23,13 +31,34 @@ namespace litehtml
+             maximum,
+             clamp,
+             absolute,
+-            progress
++            progress,
++            round_nearest, round_up, round_down, round_to_zero,
++            modulo, remainder,
++            sine, cosine, tangent, arcsine, arccosine, arctangent, arctangent2,
++            power, square_root, hypotenuse, logarithm, exponential, signum,
++            calc_mix, mix,
++        };
++        struct function_type
++        {
++            std::string_view name;
++            operation        op;
++            size_t           minimum_args;
++            size_t           maximum_args; // 0 for unbounded argument lists
++        };
++        inline static constexpr function_type functions[] = {
++            {"min", minimum, 1, 0}, {"max", maximum, 1, 0}, {"clamp", clamp, 3, 3},
++            {"abs", absolute, 1, 1}, {"progress", progress, 3, 3}, {"round", round_nearest, 1, 2},
++            {"mod", modulo, 2, 2}, {"rem", remainder, 2, 2}, {"sin", sine, 1, 1},
++            {"cos", cosine, 1, 1}, {"tan", tangent, 1, 1}, {"asin", arcsine, 1, 1},
++            {"acos", arccosine, 1, 1}, {"atan", arctangent, 1, 1}, {"atan2", arctangent2, 2, 2},
++            {"pow", power, 2, 2}, {"sqrt", square_root, 1, 1}, {"hypot", hypotenuse, 1, 0},
++            {"log", logarithm, 1, 2}, {"exp", exponential, 1, 1}, {"sign", signum, 1, 1},
++            {"calc-mix", calc_mix, 3, 3}, {"mix", mix, 3, 3},
+         };
+         operation                                               op               = literal;
+         double                                                  value            = 0;
+         css_units                                               unit             = css_units_none;
+-        int                                                     length_power     = 0;
+-        int                                                     percentage_power = 0;
++        dimensions                                              type             = number_type;
+         bool                                                    percentage       = false;
+         bool                                                    needs_conversion = false;
+         int                                                     tree_depth       = 0;
+@@ -49,11 +78,13 @@ namespace litehtml
+         {
+             if(op == literal)
+             {
+-                const auto suffix = unit == css_units_none ? "" : css_values(css_units_strings).value_by_index(unit);
++                const std::string_view suffix = unit != css_units_none ? css_values(css_units_strings).value_by_index(unit)
++                    : type == angle_type ? "rad" : type == time_type ? "s" : type == resolution_type ? "dppx"
++                    : type == frequency_type ? "Hz" : "";
+                 if(!std::isfinite(value))
+                 {
+                     const auto keyword = std::isnan(value) ? "NaN" : std::signbit(value) ? "-infinity" : "infinity";
+-                    if(unit == css_units_none)
++                    if(suffix.empty())
+                     {
+                         return keyword;
+                     }
+@@ -65,14 +96,24 @@ namespace litehtml
+                 text << std::setprecision(std::numeric_limits<double>::max_digits10) << value << suffix;
+                 return text.str();
+             }
+-            const char* name      = op == minimum ? "min(" : op == maximum ? "max(" : op == clamp ? "clamp("
+-                                    : op == absolute ? "abs(" : op == progress ? "progress(" : "calc(";
++            std::string result = "calc(";
++            if(op == round_up) result = "round(up, ";
++            else if(op == round_down) result = "round(down, ";
++            else if(op == round_to_zero) result = "round(to-zero, ";
++            else for(const auto& fn : functions)
++            {
++                if(fn.op == op)
++                {
++                    result = fn.name;
++                    result += '(';
++                    break;
++                }
++            }
+             const char* separator = op == sum          ? " + "
+                                     : op == difference ? " - "
+                                     : op == product    ? " * "
+                                     : op == quotient   ? " / "
+                                                        : ", ";
+-            std::string result    = name;
+             for(size_t i = 0; i < args.size(); i++)
+             {
+                 if(i)
+@@ -102,12 +143,68 @@ namespace litehtml
+         {
+             if(op == literal)
+             {
+-                return unit == css_units_percentage ? (length_power ? basis * value / 100 : value / 100) : value;
++                return unit == css_units_percentage ? (type == length_type ? basis * value / 100 : value / 100) : value;
+             }
+             double result = args[0] ? args[0]->evaluate(basis) : -std::numeric_limits<double>::infinity();
+-            if(op == absolute)
++            const auto second = [&] { return args[1]->evaluate(basis); };
++            switch(op)
++            {
++            case absolute: return std::abs(result);
++            case signum: return result == 0 || std::isnan(result) ? result : std::copysign(1.0, result);
++            case sine: return std::sin(result);
++            case cosine: return std::cos(result);
++            case tangent:
++                if(std::abs(std::fmod(result, pi)) == pi / 2)
++                    return std::copysign(std::numeric_limits<double>::infinity(), std::remainder(result, 2 * pi));
++                return std::tan(result);
++            case arcsine: return std::asin(result);
++            case arccosine: return std::acos(result);
++            case arctangent: return std::atan(result);
++            case arctangent2: return std::atan2(result, second());
++            case power: return std::pow(result, second());
++            case square_root: return std::sqrt(result);
++            case logarithm: return args.size() == 1 ? std::log(result) : std::log(result) / std::log(second());
++            case exponential: return std::exp(result);
++            case remainder: return std::fmod(result, second());
++            case modulo:
++            {
++                const double step = second();
++                double rem = std::fmod(result, step);
++                if(std::isinf(step) && std::signbit(result) != std::signbit(step))
++                    return std::numeric_limits<double>::quiet_NaN();
++                if(rem == 0) return std::copysign(0.0, step);
++                return std::signbit(rem) == std::signbit(step) ? rem : rem + step;
++            }
++            case round_nearest: case round_up: case round_down: case round_to_zero:
++            {
++                const double step = args.size() == 1 ? 1.0 : std::abs(second());
++                if(step == 0 || std::isnan(step) || (std::isinf(step) && std::isinf(result)))
++                    return std::numeric_limits<double>::quiet_NaN();
++                if(result == 0 || !std::isfinite(result)) return result;
++                if(std::isinf(step))
++                {
++                    if(op == round_up && result > 0) return step;
++                    if(op == round_down && result < 0) return -step;
++                    return std::copysign(0.0, result);
++                }
++                // Subtracting the remainder avoids overflowing a quotient for tiny intervals.
++                const double rem = std::fmod(result, step);
++                if(rem == 0) return result;
++                const double toward_zero = std::copysign(result - rem, result);
++                const double other = toward_zero + std::copysign(step, result);
++                if(op == round_up) return result > 0 ? other : toward_zero;
++                if(op == round_down) return result < 0 ? other : toward_zero;
++                if(op == round_to_zero) return toward_zero;
++                return std::abs(rem) > step / 2 || rem == step / 2 ? other : toward_zero;
++            }
++            case calc_mix: case mix:
+             {
+-                return std::abs(result);
++                const double a = second(), b = args[2]->evaluate(basis);
++                if(result <= 0) return a;
++                if(result >= 1) return b;
++                return (1 - result) * a + result * b;
++            }
++            default: break;
+             }
+             if(op == clamp)
+             {
+@@ -126,6 +223,7 @@ namespace litehtml
+                 }
+                 return std::max(0.0, std::min((result - start) / span, 1.0));
+             }
++            if(op == hypotenuse) result = std::abs(result);
+             for(size_t i = 1; i < args.size(); i++)
+             {
+                 const double right = args[i]->evaluate(basis);
+@@ -143,6 +241,9 @@ namespace litehtml
+                 case quotient:
+                     result /= right;
+                     break;
++                case hypotenuse:
++                    result = std::hypot(result, right);
++                    break;
+                 case minimum:
+                 case maximum:
+                     // CSS comparisons distinguish positive and negative zero.
+@@ -263,24 +364,41 @@ namespace litehtml
+                         node->unit = css_units_percentage;
+                         if((options & f_length_percentage) == f_length_percentage)
+                         {
+-                            node->length_power = 1;
++                            node->type         = length_type;
+                             node->percentage   = true;
+                         } else
+                         {
+-                            node->percentage_power = 1;
++                            node->type = percent_type;
+                         }
+                     } else if(token.type == DIMENSION)
+                     {
+                         const auto name = lowcase(token.unit());
+-                        const auto unit = length_unit(name);
+-                        if(!unit)
++                        if(name == "deg" || name == "turn" || name == "grad" || name == "rad")
+                         {
+-                            return nullptr;
++                            node->type = angle_type;
++                            node->value *= name == "deg" ? pi / 180 : name == "grad" ? pi / 200
++                                           : name == "turn" ? 2 * pi : 1;
++                        } else if(name == "s" || name == "ms")
++                        {
++                            node->type = time_type;
++                            if(name == "ms") node->value /= 1000;
++                        } else if(name == "hz" || name == "khz")
++                        {
++                            node->type = frequency_type;
++                            if(name == "khz") node->value *= 1000;
++                        } else if(name == "dpi" || name == "dppx" || name == "dpcm" || name == "x")
++                        {
++                            node->type = resolution_type;
++                            node->value *= name == "dpi" ? 1.0 / 96 : name == "dpcm" ? 2.54 / 96 : 1;
++                        } else
++                        {
++                            const auto unit = length_unit(name);
++                            if(!unit) return nullptr;
++                            node->value           *= name == "q" ? quarter_mm_scale : 1.0;
++                            node->unit             = *unit;
++                            node->type             = length_type;
++                            node->needs_conversion = node->unit != css_units_px;
+                         }
+-                        node->value            *= name == "q" ? quarter_mm_scale : 1.0;
+-                        node->unit             = *unit;
+-                        node->length_power     = 1;
+-                        node->needs_conversion = node->unit != css_units_px;
+                     }
+                 } else
+                 {
+@@ -302,19 +420,14 @@ namespace litehtml
+                 {
+                     return nullptr;
+                 }
++                node->type = left->type;
+                 if(op == math::product || op == math::quotient)
+                 {
+-                    const int sign         = op == math::product ? 1 : -1;
+-                    node->length_power     = left->length_power + sign * right->length_power;
+-                    node->percentage_power = left->percentage_power + sign * right->percentage_power;
+-                } else
++                    const int sign = op == math::product ? 1 : -1;
++                    for(size_t i = 0; i < node->type.size(); ++i) node->type[i] += sign * right->type[i];
++                } else if(left->type != right->type)
+                 {
+-                    if(left->length_power != right->length_power || left->percentage_power != right->percentage_power)
+-                    {
+-                        return nullptr;
+-                    }
+-                    node->length_power     = left->length_power;
+-                    node->percentage_power = left->percentage_power;
++                    return nullptr;
+                 }
+                 node->percentage       = left->percentage || right->percentage;
+                 node->needs_conversion = left->needs_conversion || right->needs_conversion;
+@@ -388,87 +501,118 @@ namespace litehtml
+                 {
+                     return math_parser(token.value, options, depth).parse();
+                 }
+-                if(name != "min" && name != "max" && name != "clamp" && name != "abs" && name != "progress")
+-                {
+-                    return nullptr;
+-                }
+-                auto node    = std::make_shared<math>();
+-                node->op     = name == "min" ? math::minimum : name == "max" ? math::maximum
+-                               : name == "abs" ? math::absolute : name == "progress" ? math::progress : math::clamp;
+-                size_t begin = 0;
+-                for(size_t end = 0; end <= token.value.size(); end++)
++                const bool media = name == "media-progress";
++                const bool container = name == "container-progress";
++                const auto id = media || container ? "progress" : name;
++                const auto fn = std::find_if(std::begin(math::functions), std::end(math::functions),
++                                             [&](const auto& item) { return id == item.name; });
++                if(fn == std::end(math::functions)) return nullptr;
++                auto node = std::make_shared<math>();
++                node->op = fn->op;
++                const bool mix = fn->op == math::calc_mix || fn->op == math::mix;
++                // Parse directly from component values. Copying each nested argument
++                // vector here would multiply memory usage by the nesting depth.
++                math_parser parser(token.value, options, depth + 1);
++                parser.whitespace();
++                auto ident = [&]() {
++                    return parser.index == token.value.size() ? std::string{} : token.value[parser.index].ident();
++                };
++                auto comma = [&]() {
++                    parser.whitespace();
++                    if(parser.index == token.value.size() || token.value[parser.index].type != COMMA) return false;
++                    ++parser.index;
++                    parser.whitespace();
++                    return true;
++                };
++                if(fn->op == math::round_nearest)
+                 {
+-                    if(end != token.value.size() && token.value[end].type != COMMA)
++                    const auto strategy = ident();
++                    if(strategy == "up" || strategy == "down" || strategy == "to-zero" || strategy == "nearest")
+                     {
+-                        continue;
++                        if(strategy == "up") node->op = math::round_up;
++                        if(strategy == "down") node->op = math::round_down;
++                        if(strategy == "to-zero") node->op = math::round_to_zero;
++                        ++parser.index;
++                        if(!comma()) return nullptr;
+                     }
+-                    css_token_vector part(token.value.begin() + static_cast<std::ptrdiff_t>(begin),
+-                                          token.value.begin() + static_cast<std::ptrdiff_t>(end));
+-                    expression       arg;
+-                    size_t           first = 0;
+-                    while(first < part.size() && part[first].type == WHITESPACE)
++                }
++                if(media || container)
++                {
++                    const auto feature = ident();
++                    auto current = std::make_shared<math>();
++                    if(feature == "resolution" && media)
+                     {
+-                        first++;
+-                    }
+-                    size_t last = part.size();
+-                    while(last > first && part[last - 1].type == WHITESPACE)
++                        current->type = resolution_type;
++                        current->value = 1; // The native viewport reports 96 dpi, or 1 dppx.
++                    } else
+                     {
+-                        last--;
++                        if(feature == "width" || (container && feature == "inline-size"))
++                            current->unit = media ? css_units_vw : css_units_cqw;
++                        else if(feature == "height" || (container && feature == "block-size"))
++                            current->unit = media ? css_units_vh : css_units_cqh;
++                        else return nullptr;
++                        current->type = length_type;
++                        current->needs_conversion = true;
++                        current->value = 100;
+                     }
+-                    if(name == "clamp" && last == first + 1 && part[first].ident() == "none" &&
+-                       (node->args.empty() || node->args.size() == 2))
++                    ++parser.index;
++                    if(!comma()) return nullptr;
++                    node->args.push_back(std::move(current));
++                }
++                do
++                {
++                    if(fn->maximum_args && node->args.size() >= fn->maximum_args) return nullptr;
++                    expression arg;
++                    if(node->op == math::clamp && node->args.size() != 1 && ident() == "none")
+                     {
+-                        arg = nullptr;
++                        ++parser.index;
++                        parser.whitespace();
+                     } else
+                     {
+-                        arg = math_parser(part, options, depth + 1).parse();
+-                        if(!arg)
+-                        {
+-                            return nullptr;
+-                        }
++                        // Numeric mixing factors treat a percentage as a fraction,
++                        // independent of the length's percentage basis.
++                        const bool factor = mix && node->args.empty();
++                        parser.options = factor ? f_percentage : options;
++                        arg = parser.sum();
++                        if(!arg) return nullptr;
++                        if(factor && arg->type != number_type && arg->type != percent_type) return nullptr;
+                     }
+-                    node->args.push_back(arg);
+-                    begin = end + 1;
+-                }
+-                if((name == "clamp" && node->args.size() != 3) || (name == "abs" && node->args.size() != 1) ||
+-                   (name == "progress" && node->args.size() != 3))
+-                {
+-                    return nullptr;
+-                }
++                    node->args.push_back(std::move(arg));
++                } while(comma());
++                if(parser.index != token.value.size() || node->args.size() < fn->minimum_args) return nullptr;
+                 expression type;
+                 for(const auto& arg : node->args)
+                 {
+-                    if(!arg)
++                    if(!arg) continue;
++                    if(!mix || &arg != &node->args.front())
+                     {
+-                        continue;
++                        if(type && type->type != arg->type) return nullptr;
++                        type = arg;
+                     }
+-                    if(type &&
+-                       (type->length_power != arg->length_power || type->percentage_power != arg->percentage_power))
+-                    {
+-                        return nullptr;
+-                    }
+-                    type                   = arg;
+                     node->percentage       = node->percentage || arg->percentage;
+                     node->needs_conversion = node->needs_conversion || arg->needs_conversion;
+                     node->tree_depth       = std::max(node->tree_depth, arg->tree_depth + 1);
+                 }
+-                if(!type)
+-                {
+-                    return nullptr;
+-                }
+-                if(node->tree_depth > 128)
+-                {
+-                    return nullptr;
+-                }
+-                if(name == "progress")
+-                {
+-                    // The three arguments share a consistent dimension, but the result is a <number>.
+-                    node->length_power     = 0;
+-                    node->percentage_power = 0;
+-                } else
++                if(!type || node->tree_depth > 128) return nullptr;
++                node->type = type->type;
++                switch(fn->op)
+                 {
+-                    node->length_power     = type->length_power;
+-                    node->percentage_power = type->percentage_power;
++                case math::sine: case math::cosine: case math::tangent:
++                    if(node->type != number_type && node->type != angle_type) return nullptr;
++                    node->type = number_type;
++                    break;
++                case math::arcsine: case math::arccosine: case math::arctangent:
++                    if(node->type != number_type) return nullptr;
++                    [[fallthrough]];
++                case math::arctangent2: node->type = angle_type; break;
++                case math::progress: case math::signum: node->type = number_type; break;
++                case math::round_nearest:
++                    if(node->args.size() == 1 && node->type != number_type) return nullptr;
++                    break;
++                case math::exponential: case math::power: case math::square_root: case math::logarithm:
++                    if(node->type != number_type) return nullptr;
++                    break;
++                default: break;
+                 }
+                 return node;
+             }
+@@ -476,6 +620,7 @@ namespace litehtml
+ 
+         expression convert_expression(const expression& input, const std::function<float(float, css_units)>& convert)
+         {
++            if(!input->needs_conversion) return input;
+             auto node              = std::make_shared<math>(*input);
+             node->needs_conversion = false;
+             if(node->op == math::literal && node->unit != css_units_none && node->unit != css_units_percentage)
+@@ -590,7 +735,7 @@ namespace litehtml
+     {
+         if(token.type == CV_FUNCTION)
+         {
+-            if(!(options & f_length))
++            if(!(options & (f_length | f_number | f_percentage)))
+             {
+                 return false;
+             }
+@@ -600,19 +745,28 @@ namespace litehtml
+                 return false;
+             }
+             css_units unit;
+-            if(expr->length_power == 1 && expr->percentage_power == 0 && (options & f_length))
++            if(expr->type == length_type && (options & f_length))
+             {
+                 unit = css_units_px;
+-            } else if(expr->length_power == 0 && expr->percentage_power == 1 && (options & f_percentage))
++            } else if(expr->type == percent_type && (options & f_percentage))
+             {
+                 unit = css_units_percentage;
+-            } else if(expr->length_power == 0 && expr->percentage_power == 0 && (options & f_number))
++            } else if(expr->type == number_type && (options & f_number))
+             {
+                 unit = css_units_none;
+             } else
+             {
+                 return false;
+             }
++            if(!(options & f_length))
++            {
++                // Scalar consumers (e.g. rgb() channels) have no layout context.
++                // Resolve now and preserve the percentage scale of a literal token.
++                if(expr->needs_conversion) return false;
++                const double scale = unit == css_units_percentage ? 100.0 : 1.0;
++                set_value(calculation_value(scale * expr->evaluate(0), (options & f_positive) != 0, unit), unit);
++                return true;
++            }
+             m_expression = std::move(expr);
+             m_fit_content_argument.reset();
+             m_is_predefined = false;
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index b45a055..d030411 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -13,6 +13,13 @@
+ 
+ void litehtml::css_properties::compute(const html_tag* el, const document::ptr& doc)
+ {
++    struct restore_context
++    {
++        const element*& active;
++        const element* previous;
++        ~restore_context() { active = previous; }
++    } context{doc->m_unit_element, doc->m_unit_element};
++    doc->m_unit_element = el;
+     m_direction =
+         static_cast<css_direction>(el->get_property<int>(_direction_, true, css_direction_ltr, offset(m_direction)));
+     m_color = el->get_property<web_color>(_color_, true, web_color::black, offset(m_color));
+@@ -603,7 +610,10 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+     {
+         font_metrics fm;
+         fm.x_height = fm.font_size = parent_sz;
+-        if(sz.is_expression())
++        if(sz.is_expression() || (!el_parent && sz.units() == css_units_rem) ||
++           is_one_of(sz.units(), css_units_ex, css_units_cap, css_units_ch, css_units_ic,
++                                            css_units_lh, css_units_rex, css_units_rcap, css_units_rch,
++                                            css_units_ric, css_units_rlh))
+         {
+             if(el_parent)
+             {
+@@ -616,11 +626,21 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+                 initial.weight = 400;
+                 doc->get_font(initial, &fm);
+             }
+-            sz.resolve_units([&](float value, css_units unit) {
+-                return !el_parent && unit == css_units_rem
+-                           ? (doc_font_size * value).value()
+-                           : doc->to_pixels(css_length(value, unit), fm, parent_sz).value();
+-            });
++            // On the root, its own font-size is resolved against the initial font.
++            auto font_unit = [&](float value, css_units unit) {
++                if(!el_parent)
++                {
++                    if(unit == css_units_rem) return (doc_font_size * value).value();
++                    if(unit == css_units_rex) unit = css_units_ex;
++                    if(unit == css_units_rcap) unit = css_units_cap;
++                    if(unit == css_units_rch) unit = css_units_ch;
++                    if(unit == css_units_ric) unit = css_units_ic;
++                    if(unit == css_units_rlh) unit = css_units_lh;
++                }
++                return doc->to_pixels(css_length(value, unit), fm, parent_sz).value();
++            };
++            if(sz.is_expression()) sz.resolve_units(font_unit);
++            else if(!el_parent) sz.set_value(font_unit(sz.val(), sz.units()), css_units_px);
+         }
+         font_size = doc->to_pixels(sz, fm, parent_sz);
+     }
+diff --git a/src/document.cpp b/src/document.cpp
+index 039a089..3d71672 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -666,6 +666,7 @@ namespace litehtml
+     {
+         if(descr.size == 0_px)
+         {
++            if(fm) *fm = {};
+             return 0;
+         }
+ 
+@@ -684,7 +685,78 @@ namespace litehtml
+         return add_font(descr, fm);
+     }
+ 
++    // A container can be sized by layout itself (flex, grid, percentages, auto).
++    // Only remember ancestors actually referenced by a container-relative unit.
++    pixel_t document::query_axis(bool horizontal) const
++    {
++        if(m_unit_element)
++        {
++            for(auto parent = m_unit_element->layout_parent(); parent; parent = parent->layout_parent())
++            {
++                const auto type = parent->css().get_container_type();
++                if(type != container_type_size && !(horizontal && type == container_type_inline_size)) continue;
++                if(parent->css().get_display() == display_inline) continue;
++                const auto& box = m_query_boxes[parent];
++                return horizontal ? box.width : box.height;
++            }
++        }
++        // With no eligible ancestor the small viewport is the query container.
++        if(horizontal) m_uses_viewport_width = true;
++        else m_uses_viewport_height = true;
++        return horizontal ? m_media.width : m_media.height;
++    }
++
++    bool document::refresh_query_units()
++    {
++        std::vector<element::ptr> changed;
++        std::unordered_set<const element*> dirty;
++        for(auto it = m_query_boxes.begin(); it != m_query_boxes.end();)
++        {
++            auto el = it->first.lock();
++            auto item = el ? el->get_render_item() : nullptr;
++            if(!item)
++            {
++                it = m_query_boxes.erase(it);
++                continue;
++            }
++            const auto& pos = item->pos(); // content box, without border or padding
++            auto& box = it->second;
++            const auto height = el->css().get_container_type() == container_type_size ? pos.height : 0_px;
++            if(box.width != pos.width || box.height != height)
++            {
++                box = {pos.width, height};
++                changed.push_back(el);
++                dirty.insert(el.get());
++            }
++            ++it;
++        }
++        for(const auto& el : changed)
++        {
++            auto parent = el->parent();
++            while(parent && !dirty.count(parent.get())) parent = parent->parent();
++            if(parent) continue; // An ancestor already covers this subtree.
++            for(const auto& child : el->children()) child->compute_styles();
++        }
++        return !changed.empty();
++    }
++
+     pixel_t document::render(pixel_t max_width, render_type rt)
++    {
++        auto result = render_once(max_width, rt);
++        // Bound nested and cyclic dependencies. The normal path is one pass and
++        // does not allocate a query map entry or recalculate any styles.
++        if(rt == render_all && !m_query_boxes.empty())
++        {
++            for(int pass = 0; pass < 3 && refresh_query_units(); ++pass)
++            {
++                invalidate_layout_cache();
++                result = render_once(max_width, rt);
++            }
++        }
++        return result;
++    }
++
++    pixel_t document::render_once(pixel_t max_width, render_type rt)
+     {
+         if(rt != render_fixed_only)
+         {
+@@ -910,6 +982,36 @@ namespace litehtml
+         case css_units_ch:
+             ret = pixel_t(metrics.ch_width.value() * val.val());
+             break;
++        case css_units_cap:
++        case css_units_ic:
++        case css_units_rex:
++        case css_units_rch:
++        case css_units_rcap:
++        case css_units_ric:
++        {
++            const auto& fm = m_root && val.units() != css_units_cap && val.units() != css_units_ic
++                                 ? m_root->css().get_font_metrics() : metrics;
++            pixel_t scale;
++            if(val.units() == css_units_rex) scale = fm.x_height;
++            else if(val.units() == css_units_rch) scale = fm.ch_width;
++            else if(val.units() == css_units_cap || val.units() == css_units_rcap)
++                scale = fm.cap_height > 0_px ? fm.cap_height : fm.ascent;
++            else scale = fm.ic_width > 0_px ? fm.ic_width : fm.font_size;
++            ret = scale * val.val();
++            break;
++        }
++        case css_units_cqw: case css_units_cqi:
++            ret = query_axis(true) * (val.val() / 100.0f);
++            break;
++        case css_units_cqh: case css_units_cqb:
++            ret = query_axis(false) * (val.val() / 100.0f);
++            break;
++        case css_units_cqmin: case css_units_cqmax:
++        {
++            const auto w = query_axis(true), h = query_axis(false);
++            ret = (val.units() == css_units_cqmin ? std::min(w, h) : std::max(w, h)) * (val.val() / 100.0f);
++            break;
++        }
+         case css_units_lh:
+             {
+                 const auto line_height = metrics.line_height > 0_px ? metrics.line_height : metrics.font_size;

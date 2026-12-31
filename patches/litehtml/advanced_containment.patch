@@ -1,0 +1,542 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index ad64c3c..7df1489 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -144,6 +144,11 @@ namespace litehtml
+         mix_blend_mode m_mix_blend_mode = mix_blend_mode_normal;
+ 
+         container_type m_container_type = container_type_normal;
++        int m_contain = contain_none;
++        int m_content_visibility = content_visible;
++        int m_min_intrinsic_sizing = intrinsic_legacy;
++        size m_intrinsic_fallback{};
++
+ 
+         int         m_column_count = 0; // 0 means auto
+         css_length  m_column_width;
+@@ -354,6 +359,42 @@ namespace litehtml
+         mix_blend_mode get_mix_blend_mode() const;
+         void         set_caption_side(caption_side side);
+ 
++        bool has_size_container() const
++        {
++            return m_container_type == container_type_size || m_container_type == container_type_inline_size;
++        }
++        bool contains_style() const
++        {
++            return (m_contain & contain_style) || m_content_visibility != content_visible || has_size_container();
++        }
++        bool has_principal_box() const
++        {
++            return m_display == display_block || m_display == display_inline_block || m_display == display_list_item ||
++                   m_display == display_flex || m_display == display_inline_flex || m_display == display_grid ||
++                   m_display == display_inline_grid || m_display == display_table_caption || m_display == display_table_cell ||
++                   m_display == display_table || m_display == display_inline_table;
++        }
++        bool skips_contents() const { return m_content_visibility == content_hidden && has_principal_box(); }
++        bool contains_paint() const
++        {
++            return ((m_contain & contain_paint) || m_content_visibility != content_visible) && has_principal_box();
++        }
++        bool isolates_layout() const
++        {
++            return ((m_contain & (contain_layout | contain_paint)) || m_content_visibility != content_visible) &&
++                   has_principal_box();
++        }
++        bool contains_size(bool horizontal) const
++        {
++            const int axes = horizontal ? contain_inline_size : contain_size;
++            if((m_contain & axes) != axes && m_content_visibility != content_hidden &&
++               m_container_type != container_type_size && !(horizontal && m_container_type == container_type_inline_size))
++                return false;
++            return has_principal_box() && m_display != display_table && m_display != display_inline_table &&
++                   m_display != display_table_cell;
++        }
++        int get_min_intrinsic_sizing() const { return m_min_intrinsic_sizing; }
++        const size& intrinsic_fallback() const { return m_intrinsic_fallback; }
+         container_type get_container_type() const;
+         void           set_container_type(container_type type);
+ 
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index 961ecb5..0b04ce8 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -846,6 +846,20 @@ namespace litehtml
+     // ==========================================================
+     // CSS Property: container-type
+     // ==========================================================
++    enum containment
++    {
++        contain_none = 0,
++        contain_inline_size = 1,
++        contain_size = contain_inline_size | 2,
++        contain_layout = 4,
++        contain_paint = 8,
++        contain_style = 16,
++        contain_content = contain_layout | contain_paint | contain_style,
++        contain_strict = contain_content | contain_size,
++    };
++    enum content_visibility { content_visible, content_hidden, content_auto };
++    enum min_intrinsic_sizing { intrinsic_legacy = 0, zero_if_scroll = 1, zero_if_extrinsic = 2 };
++
+     inline constexpr auto container_type_strings = split_css_values<4>("normal;none;size;inline-size");
+ 
+     enum container_type
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 809451e..2b1d999 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -316,6 +316,7 @@ namespace litehtml
+         }
+ 
+         bool has_transform() const;
++        bool establishes_positioning_context() const { return has_transform() || css().isolates_layout(); }
+         bool is_viewport_fixed() const;
+ 
+         // Calculates the position of the element in the document
+@@ -960,11 +961,11 @@ namespace litehtml
+         }
+         bool clips_overflow_x() const
+         {
+-            return uses_element_overflow() && css().get_overflow_x() != overflow_visible;
++            return css().contains_paint() || (uses_element_overflow() && css().get_overflow_x() != overflow_visible);
+         }
+         bool clips_overflow_y() const
+         {
+-            return uses_element_overflow() && css().get_overflow_y() != overflow_visible;
++            return css().contains_paint() || (uses_element_overflow() && css().get_overflow_y() != overflow_visible);
+         }
+         bool uses_overflow_scroll_view() const
+         {
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 2ce572a..db3b9b2 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -225,6 +225,28 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+             ? 0_px
+             : doc->to_pixels(m_vertical_align_length, m_font_metrics, m_line_height.computed_value);
+ 
++    m_contain = el->get_property<int>(_id("contain"), false, contain_none, offset(m_contain));
++    m_content_visibility = el->get_property<int>(_id("content-visibility"), false, content_visible,
++                                                  offset(m_content_visibility));
++    m_min_intrinsic_sizing = el->get_property<int>(_id("min-intrinsic-sizing"), false, intrinsic_legacy,
++                                                    offset(m_min_intrinsic_sizing));
++    const auto fallback = [&](const char* key, bool horizontal) {
++        const auto* property = el->specified_property(_id(key));
++        if(property && property->is<inherit>())
++        {
++            if(auto parent = el->parent())
++            {
++                const auto& inherited = parent->css().intrinsic_fallback();
++                return horizontal ? inherited.width : inherited.height;
++            }
++        } else if(property && property->is<css_length>())
++        {
++            const auto& length = property->get<css_length>();
++            if(!length.is_predefined()) return std::max(0_px, doc->to_pixels(length, m_font_metrics, 0_px));
++        }
++        return 0_px;
++    };
++    m_intrinsic_fallback = {fallback("contain-intrinsic-width", true), fallback("contain-intrinsic-height", false)};
+     m_aspect_ratio = el->get_property<float>(_aspect_ratio_, false, 0.0f, offset(m_aspect_ratio));
+     m_css_width  = el->get_property<css_length>(_width_, false, _auto, offset(m_css_width));
+     m_css_height = el->get_property<css_length>(_height_, false, _auto, offset(m_css_height));
+@@ -1107,6 +1129,11 @@ std::string litehtml::css_properties::layout_signature() const
+     add_int("overflow_x", static_cast<int>(m_overflow_x));
+     add_int("overflow_y", static_cast<int>(m_overflow_y));
+     add_int("container_type", static_cast<int>(m_container_type));
++    if(m_contain) add_int("contain", m_contain);
++    if(m_content_visibility) add_int("content_visibility", m_content_visibility);
++    if(m_min_intrinsic_sizing) add_int("min_intrinsic_sizing", m_min_intrinsic_sizing);
++    if(m_intrinsic_fallback.width != 0_px) add_float("intrinsic_width", m_intrinsic_fallback.width.value());
++    if(m_intrinsic_fallback.height != 0_px) add_float("intrinsic_height", m_intrinsic_fallback.height.value());
+     add("z_index", m_z_index.to_string());
+     add_int("transform_count", static_cast<int>(m_transform.size()));
+     for(const auto& length : m_transform)
+diff --git a/src/document.cpp b/src/document.cpp
+index c25114b..0ce8e15 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -2185,9 +2185,12 @@ namespace litehtml
+                 regenerated = true;
+             }
+         }
++        // Style containment scopes quote-depth changes made by descendants.
++        int local_depth = quote_depth;
++        auto& child_depth = el->css().contains_style() ? local_depth : quote_depth;
+         for(const auto& child : el->children())
+         {
+-            resolve_generated_quotes_in(child.get(), quote_depth, regenerated);
++            resolve_generated_quotes_in(child.get(), child_depth, regenerated);
+         }
+     }
+ 
+diff --git a/src/el_image.cpp b/src/el_image.cpp
+index 8d43c56..0a60d82 100644
+--- a/src/el_image.cpp
++++ b/src/el_image.cpp
+@@ -45,6 +45,7 @@ void litehtml::el_image::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position
+                               const std::shared_ptr<render_item>& ri)
+ {
+     html_tag::draw(hdc, x, y, clip, clip_chain, ri);
++    if(css().skips_contents()) return;
+     position pos  = ri->pos();
+     pos.x        += x;
+     pos.y        += y;
+diff --git a/src/element.cpp b/src/element.cpp
+index 711b0a0..64e1180 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -803,6 +803,7 @@ namespace litehtml
+         if(ret)
+         {
+             ret->parent(parent_ri);
++            if(css().skips_contents()) return ret;
+             for(const auto& el : m_children)
+             {
+                 el->append_render_item(ret);
+@@ -903,11 +904,11 @@ namespace litehtml
+                 old_layout = css().layout_signature();
+             }
+ 
+-            std::vector<std::pair<element::ptr, style_display>> old_displays;
++            std::vector<std::tuple<element::ptr, style_display, bool>> old_displays;
+             if(!update.render_tree_changed)
+             {
+                 const auto save_displays = [&](const auto& self, const element::ptr& el) -> void {
+-                    old_displays.emplace_back(el, el->css().get_display());
++                    old_displays.emplace_back(el, el->css().get_display(), el->css().skips_contents());
+                     for(const auto& child : el->m_children)
+                     {
+                         self(self, child);
+@@ -918,9 +919,9 @@ namespace litehtml
+             refresh_styles();
+             compute_styles();
+ 
+-            for(const auto& old_display : old_displays)
++            for(const auto& [el, display, skipped] : old_displays)
+             {
+-                if(old_display.first->css().get_display() != old_display.second)
++                if(el->css().get_display() != display || el->css().skips_contents() != skipped)
+                 {
+                     update.render_tree_changed = true;
+                     break;
+@@ -990,7 +991,8 @@ namespace litehtml
+         }
+         // A multi-column container establishes an independent block formatting context.
+         // https://drafts.csswg.org/css-multicol-1/#the-multi-column-model
+-        if(m_css->is_multicol_container())
++        if(m_css->is_multicol_container() || m_css->isolates_layout() ||
++           (m_css->has_size_container() && m_css->has_principal_box()))
+         {
+             return true;
+         }
+diff --git a/src/render_block.cpp b/src/render_block.cpp
+index e64a042..ddb5a13 100644
+--- a/src/render_block.cpp
++++ b/src/render_block.cpp
+@@ -228,6 +228,7 @@ litehtml::pixel_t litehtml::render_item_block::_render(pixel_t x, pixel_t y,
+         {
+             natural_height = std::max(natural_height, measure_ctx.get_floats_height());
+         }
++        if(css().contains_size(false)) natural_height = css().intrinsic_fallback().height;
+         natural_height             = std::max(0_px, natural_height);
+         m_intrinsic_content_height = natural_height;
+ 
+@@ -310,6 +311,9 @@ litehtml::pixel_t litehtml::render_item_block::_render(pixel_t x, pixel_t y,
+         }
+     }
+ 
++    if(css().contains_size(false) && (self_size.height.type == containing_block_context::cbc_value_type_auto ||
++       (containing_block_size.size_mode & containing_block_context::size_mode_content)))
++        m_pos.height = css().intrinsic_fallback().height;
+     if(css().get_height().is_calculated_size() && self_size.height.type == containing_block_context::cbc_value_type_auto &&
+        !(containing_block_size.size_mode & containing_block_context::size_mode_ignore_css_height))
+     {
+diff --git a/src/render_image.cpp b/src/render_image.cpp
+index c9c1fe5..35d41bf 100644
+--- a/src/render_image.cpp
++++ b/src/render_image.cpp
+@@ -19,6 +19,8 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
+ 
+     litehtml::size sz;
+     src_el()->get_content_size(sz, containing_block_size.width);
++    if(css().contains_size(true)) sz.width = css().intrinsic_fallback().width;
++    if(css().contains_size(false)) sz.height = css().intrinsic_fallback().height;
+ 
+     m_pos.width  = sz.width;
+     m_pos.height = sz.height;
+@@ -44,7 +46,7 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
+         const bool height_base_definite = height_base.type != containing_block_context::cbc_value_type_auto ||
+                                          is_one_of(css().get_position(), element_position_absolute, element_position_fixed);
+         const auto percentage_height = height_base_definite ? height_base.value : 0_px;
+-        const float natural = sz.height > 0_px ? sz.width.value() / sz.height.value() : 0;
++        const float natural = sz.height > 0_px && !css().contains_size(true) ? sz.width.value() / sz.height.value() : 0;
+         const float ratio = css().get_aspect_ratio(natural);
+         const bool use_box = !css().uses_natural_ratio() || natural <= 0;
+         const auto inset_x = use_box ? box_sizing_width() : 0_px;
+@@ -160,7 +162,7 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
+     const pixel_t bs_height = box_sizing_height();
+     // The intrinsic aspect ratio of a form control does not couple its width and height: a wider
+     // search box is not a taller one. Images keep the ratio.
+-    const bool keep_ratio = src_el()->get_control_type() == control_type::none;
++    const bool keep_ratio = src_el()->get_control_type() == control_type::none && !css().contains_size(true);
+     // Browsers stretch form controls as flex items, unlike replaced elements such as images.
+     // The default stylesheet must not stop an auto-sized control from filling the flex line when
+     // the layout passes an exact size for the stretched item.
+@@ -269,6 +271,8 @@ void litehtml::render_item_image::calc_intrinsic_size()
+     litehtml::size sz;
+ 
+     src_el()->get_content_size(sz, 0_px);
++    if(css().contains_size(true)) sz.width = css().intrinsic_fallback().width;
++    if(css().contains_size(false)) sz.height = css().intrinsic_fallback().height;
+ 
+     pixel_t     intrinsic_width = sz.width;
+     const auto& width           = css().get_width();
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 4aea427..e6b14ee 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -246,6 +246,12 @@ void litehtml::render_item::update_intrinsic_size()
+     // Percent based outlines should be calculated to the zero
+     calc_outlines(0_px);
+     calc_intrinsic_size();
++    // Contain only the contribution of the content. Explicit sizes, constraints
++    // and the border box still participate in the normal sizing algorithm below.
++    if(css().contains_size(true))
++        m_intrinsic_max_size.width = m_intrinsic_min_size.width = css().intrinsic_fallback().width + content_offset_width();
++    if(css().contains_size(false))
++        m_intrinsic_max_size.height = m_intrinsic_min_size.height = css().intrinsic_fallback().height + content_offset_height();
+     // Replaced elements store the same outer intrinsic size as the other render items, so only the
+     // text has a content-only intrinsic size.
+     const auto intrinsic_offset   = src_el()->is_text() ? 0_px : content_offset_width();
+@@ -253,6 +259,23 @@ void litehtml::render_item::update_intrinsic_size()
+     m_intrinsic_content_max_width =
+         std::max(m_intrinsic_content_min_width, m_intrinsic_max_size.width - intrinsic_offset);
+ 
++    const int compress = css().get_min_intrinsic_sizing();
++    if(compress && !src_el()->is_replaced() && css().has_principal_box())
++    {
++        const auto empty_contribution = [&](const css_length& preferred, const css_length& maximum, overflow behavior) {
++            if(preferred.is_intrinsic_sizing() || maximum.is_intrinsic_sizing()) return false;
++            const auto extrinsic = [](const css_length& length) {
++                return length.has_percentage() || length.is_stretch_sizing();
++            };
++            return ((compress & zero_if_scroll) && is_scrollable_overflow(behavior)) ||
++                   ((compress & zero_if_extrinsic) && (extrinsic(preferred) || extrinsic(maximum)));
++        };
++        if(empty_contribution(css().get_width(), css().get_max_width(), css().get_overflow_x()))
++            m_intrinsic_min_size.width = content_offset_width();
++        if(empty_contribution(css().get_height(), css().get_max_height(), css().get_overflow_y()))
++            m_intrinsic_min_size.height = content_offset_height();
++    }
++
+     // Flex items have their intrisict size calculated based on the flex container, so we skip this step for them
+     // We also skip this step for text elements, because they have their intrisict size calculated based on the text
+     // content
+@@ -855,7 +878,7 @@ bool litehtml::render_item::has_transform() const
+ 
+ int litehtml::render_item::stacking_z_index() const
+ {
+-    if(has_transform() && css().get_position() == element_position_static && !is_flex_item() && !is_grid_item())
++    if(establishes_positioning_context() && css().get_position() == element_position_static && !is_flex_item() && !is_grid_item())
+     {
+         return 0;
+     }
+@@ -870,7 +893,7 @@ bool litehtml::render_item::is_viewport_fixed() const
+     }
+     for(auto ancestor = parent(); ancestor; ancestor = ancestor->parent())
+     {
+-        if(ancestor->has_transform())
++        if(ancestor->establishes_positioning_context())
+         {
+             return false;
+         }
+@@ -948,7 +971,7 @@ void litehtml::render_item::render_positioned_children(render_item&
+             {
+                 for(auto ancestor = el->parent(); ancestor; ancestor = ancestor->parent())
+                 {
+-                    if(ancestor->has_transform())
++                    if(ancestor->establishes_positioning_context())
+                     {
+                         block = ancestor.get();
+                         break;
+@@ -971,7 +994,7 @@ void litehtml::render_item::render_positioned_children(render_item&
+             el->m_stacking_context.reset();
+         }
+ 
+-        el->render_positioned_children(el_position == element_position_static && !el->has_transform() ? containing_block
++        el->render_positioned_children(el_position == element_position_static && !el->establishes_positioning_context() ? containing_block
+                                                                                                       : *el,
+                                        creates_context ? el : stacking_parent, view_port, rt);
+         m_has_stacked_descendants |= stacked || el->m_has_stacked_descendants;
+@@ -984,7 +1007,7 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+     containing_block_context containing_block_size;
+     position                 containing_block;
+     std::optional<position>  grid_area;
+-    if(viewport_fixed || (is_root() && !src_el()->is_positioned() && !has_transform()))
++    if(viewport_fixed || (is_root() && !src_el()->is_positioned() && !establishes_positioning_context()))
+     {
+         containing_block.width  = view_port.width;
+         containing_block.height = view_port.height;
+@@ -1584,7 +1607,7 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+ 
+ bool litehtml::render_item::creates_stacking_context() const
+ {
+-    if(is_root() || has_transform())
++    if(is_root() || establishes_positioning_context())
+     {
+         return true;
+     }
+@@ -1950,7 +1973,7 @@ const litehtml::clipping* litehtml::render_item::children_abs_clipping(const cli
+ {
+     // Positioned elements are containing blocks for absolutely positioned descendants, so the
+     // clipping chain restarts at them. In-flow (static/relative) elements inherit the chain.
+-    return src_el()->css().get_position() != element_position_static || has_transform() ? children_clipping
++    return src_el()->css().get_position() != element_position_static || establishes_positioning_context() ? children_clipping
+                                                                                         : abs_clipping;
+ }
+ 
+@@ -1983,7 +2006,7 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+     // Positioned elements are containing blocks for absolutely positioned descendants, so the
+     // clipping chain restarts at them. In-flow (static/relative) elements inherit the chain.
+     const clipping* child_abs_clipping   = children_abs_clipping(child_cur_clipping, abs_clipping);
+-    const clipping* child_fixed_clipping = has_transform() ? child_cur_clipping : fixed_clipping;
++    const clipping* child_fixed_clipping = establishes_positioning_context() ? child_cur_clipping : fixed_clipping;
+ 
+     for(const auto& el : m_children)
+     {
+@@ -2531,7 +2554,7 @@ bool litehtml::render_item::is_point_visible(pixel_t doc_x, pixel_t doc_y, pixel
+     for(auto cur = parent(); cur; cur = cur->parent())
+     {
+         const auto cur_position = cur->css().get_position();
+-        if(cur->has_transform() || (self_position != element_position_fixed && cur_position != element_position_static))
++        if(cur->establishes_positioning_context() || (self_position != element_position_fixed && cur_position != element_position_static))
+         {
+             apply = true;
+         }
+@@ -2960,6 +2983,12 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+         ret.height = {height, containing_block_context::cbc_value_type_absolute};
+     }
+ 
++    if(css().contains_size(false) && ret.height.type == containing_block_context::cbc_value_type_auto &&
++       !src_el()->is_replaced() && !css().get_height().is_calculated_size())
++    {
++        ret.height = {css().intrinsic_fallback().height + box_sizing_height(), containing_block_context::cbc_value_type_absolute};
++    }
++
+     // Fix box sizing
+     if(ret.width.type != containing_block_context::cbc_value_type_auto)
+     {
+@@ -3022,7 +3051,7 @@ std::tuple<litehtml::pixel_t, litehtml::pixel_t> litehtml::render_item::element_
+         cur_el    = cur_el->parent();
+     }
+ 
+-    if(el->is_viewport_fixed() || (is_root() && !src_el()->is_positioned() && !has_transform()))
++    if(el->is_viewport_fixed() || (is_root() && !src_el()->is_positioned() && !establishes_positioning_context()))
+     {
+         offset_x += this_el->m_pos.x;
+         offset_y += this_el->m_pos.y;
+diff --git a/src/style.cpp b/src/style.cpp
+index bc02067..26ec773 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1311,6 +1311,8 @@ namespace litehtml
+             const auto& key = _s(name);
+             if(key == "overflow-inline") name = _overflow_x_;
+             else if(key == "overflow-block") name = _overflow_y_;
++            else if(key == "contain-intrinsic-inline-size") name = _id("contain-intrinsic-width");
++            else if(key == "contain-intrinsic-block-size") name = _id("contain-intrinsic-height");
+         }
+ 
+         const auto alias = logical_property_alias(name);
+@@ -1393,6 +1395,89 @@ namespace litehtml
+         if(name > _text_shadow_)
+         {
+             const auto& key = _s(name);
++            if(is_one_of(key, "contain-intrinsic-width", "contain-intrinsic-height", "contain-intrinsic-size"))
++            {
++                const bool pair = key == "contain-intrinsic-size";
++                const auto x = pair ? _id("contain-intrinsic-width") : name;
++                const auto y = _id("contain-intrinsic-height");
++                if(vars != var_check::none)
++                {
++                    property_value pending(value, important, true);
++                    if(pair) pending.m_var_shorthand = name;
++                    add_parsed_property(x, pending);
++                    if(pair) add_parsed_property(y, pending);
++                    return;
++                }
++                if(value.size() == 1 && value.front().ident() == "inherit")
++                {
++                    inherit_property(x, important);
++                    if(pair) inherit_property(y, important);
++                    return;
++                }
++                // Each axis has its own optional auto prefix. It uses the fallback
++                // whenever no previous content-visibility:auto size was recorded.
++                size_t i = 0;
++                const auto axis = [&](css_length& length) {
++                    if(i < value.size() && value[i].ident() == "auto") ++i;
++                    if(i == value.size()) return false;
++                    const auto& token = value[i++];
++                    if(token.ident() == "none" || (value.size() == 1 && is_one_of(token.ident(), "initial", "unset")))
++                    {
++                        length.predef(0);
++                        return true;
++                    }
++                    return length.from_token(token, f_length | f_positive);
++                };
++                css_length first, second;
++                if(!axis(first)) return;
++                if(i == value.size()) second = first;
++                else if(!pair || !axis(second) || i != value.size()) return;
++                add_parsed_property(x, property_value(first, important));
++                if(pair) add_parsed_property(y, property_value(second, important));
++                return;
++            }
++            if(vars == var_check::none && is_one_of(key, "contain", "content-visibility", "min-intrinsic-sizing"))
++            {
++                const auto one = value.size() == 1 ? value.front().ident() : std::string();
++                if(one == "inherit") return inherit_property(name, important);
++                int flags = 0;
++                if(!is_one_of(one, "initial", "unset"))
++                {
++                    if(key == "content-visibility")
++                    {
++                        if(one == "hidden") flags = content_hidden;
++                        else if(one == "auto") flags = content_auto;
++                        else if(one != "visible") return;
++                    } else if(key == "contain" && is_one_of(one, "strict", "content", "none"))
++                    {
++                        if(one == "strict") flags = contain_strict;
++                        else if(one == "content") flags = contain_content;
++                    } else if(!(key == "min-intrinsic-sizing" && one == "legacy"))
++                    {
++                        for(const auto& token : value)
++                        {
++                            const auto word = token.ident();
++                            int bit = 0;
++                            if(key == "contain")
++                            {
++                                if(word == "size") bit = contain_size;
++                                if(word == "inline-size") bit = contain_inline_size;
++                                if(word == "layout") bit = contain_layout;
++                                if(word == "paint") bit = contain_paint;
++                                if(word == "style") bit = contain_style;
++                            } else
++                            {
++                                if(word == "zero-if-scroll") bit = zero_if_scroll;
++                                if(word == "zero-if-extrinsic") bit = zero_if_extrinsic;
++                            }
++                            if(!bit || (flags & bit)) return;
++                            flags |= bit;
++                        }
++                    }
++                }
++                add_parsed_property(name, property_value(flags, important));
++                return;
++            }
+             if(is_one_of(key, "size", "min-size", "max-size"))
+             {
+                 const auto x = key == "size" ? _width_ : key == "min-size" ? _min_width_ : _max_width_;

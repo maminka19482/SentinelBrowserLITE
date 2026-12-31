@@ -1,0 +1,134 @@
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -35280,6 +35280,21 @@
+     return pos;
+ }
+ 
++/* Between instructions the input still owns the unvisited suffix, while
++   emitted instructions own all surviving atoms of the prefix. Release the
++   suffix in its original format and leave only the output for the normal
++   function destructor. Never allocate or copy more bytecode on failure. */
++static int abort_bytecode_pass(JSFunctionDef *s, DynBuf *out, int pos, bool short_ops)
++{
++    if ((size_t)pos < s->byte_code.size)
++        free_bytecode_atoms(s->ctx->rt, s->byte_code.buf + pos,
++                            s->byte_code.size - pos, false);
++    dbuf_free(&s->byte_code);
++    s->byte_code = *out;
++    s->use_short_opcodes = short_ops;
++    return -1;
++}
++
+ /* convert global variable accesses to local variables or closure
+    variables when necessary */
+ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
+@@ -35300,6 +35315,8 @@
+         JSGlobalVar *hf = &s->global_vars[i];
+         int flags;
+ 
++        if (unlikely(js_poll_interrupts(ctx)))
++            return abort_bytecode_pass(s, &bc_out, 0, false);
+         /* check if global variable (XXX: simplify) */
+         for(idx = 0; idx < s->closure_var_count; idx++) {
+             JSClosureVar *cv = &s->closure_var[idx];
+@@ -35336,6 +35353,8 @@
+     line_num = 0; /* avoid warning */
+     col_num = 0;
+     for (pos = 0; pos < bc_len; pos = pos_next) {
++        if (unlikely(js_poll_interrupts(ctx)))
++            goto fail;
+         op = bc_buf[pos];
+         len = opcode_info[op].size;
+         pos_next = pos + len;
+@@ -35684,17 +35703,7 @@
+     }
+     return 0;
+  fail:
+-    /* continue the copy to keep the atom refcounts consistent */
+-    /* XXX: find a better solution ? */
+-    for (; pos < bc_len; pos = pos_next) {
+-        op = bc_buf[pos];
+-        len = opcode_info[op].size;
+-        pos_next = pos + len;
+-        dbuf_put(&bc_out, bc_buf + pos, len);
+-    }
+-    dbuf_free(&s->byte_code);
+-    s->byte_code = bc_out;
+-    return -1;
++    return abort_bytecode_pass(s, &bc_out, pos, false);
+ }
+ 
+ /* the pc2line table gives a line number for each PC value */
+@@ -35719,7 +35728,7 @@
+     s->col_number_last = col_num;
+ }
+ 
+-static void compute_pc2line_info(JSFunctionDef *s)
++static __exception int compute_pc2line_info(JSFunctionDef *s)
+ {
+     if (s->source_loc_slots) {
+         int last_line_num = s->line_num;
+@@ -35734,6 +35743,8 @@
+             int col_num = s->source_loc_slots[i].col_num;
+             int diff_pc, diff_line, diff_col;
+ 
++            if (unlikely(js_poll_interrupts(s->ctx)))
++                return -1;
+             if (line_num < 0)
+                 continue;
+ 
+@@ -35764,6 +35775,7 @@
+             last_col_num = col_num;
+         }
+     }
++    return 0;
+ }
+ 
+ static bool code_has_label(CodeContext *s, int pos, int label)
+@@ -36072,6 +36084,8 @@
+ 
+     for (pos = 0; pos < bc_len; pos = pos_next) {
+         int val;
++        if (unlikely(js_poll_interrupts(ctx)))
++            return abort_bytecode_pass(s, &bc_out, pos, true);
+         op = bc_buf[pos];
+         len = opcode_info[op].size;
+         pos_next = pos + len;
+@@ -36758,7 +36772,8 @@
+     js_free(ctx, s->label_slots);
+     s->label_slots = NULL;
+     /* XXX: should delay until copying to runtime bytecode function */
+-    compute_pc2line_info(s);
++    if (compute_pc2line_info(s))
++        return abort_bytecode_pass(s, &bc_out, bc_len, true);
+     js_free(ctx, s->source_loc_slots);
+     s->source_loc_slots = NULL;
+     /* set the new byte code */
+@@ -36858,6 +36873,8 @@
+         goto fail;
+ 
+     while (s->pc_stack_len > 0) {
++        if (unlikely(js_poll_interrupts(ctx)))
++            goto fail;
+         pos = s->pc_stack[--s->pc_stack_len];
+         stack_len = s->stack_level_tab[pos];
+         catch_pos = s->catch_pos_tab[pos];
+@@ -37034,6 +37051,8 @@
+        variables. */
+ 
+     for(i = 0; i < fd->global_var_count; i++) {
++        if (unlikely(js_poll_interrupts(ctx)))
++            return -1;
+         hf = &fd->global_vars[i];
+         if (add_closure_var(ctx, fd, JS_CLOSURE_MODULE_DECL, i, hf->var_name, hf->is_const,
+                             hf->is_lexical, JS_VAR_NORMAL) < 0)
+@@ -37043,6 +37062,8 @@
+     index_declarations(fd, true);
+     /* resolve the variable names of the local exports */
+     for(i = 0; i < m->export_entries_count; i++) {
++        if (unlikely(js_poll_interrupts(ctx)))
++            return -1;
+         me = &m->export_entries[i];
+         if (me->export_type == JS_EXPORT_TYPE_LOCAL) {
+             idx = find_closure_var(ctx, fd, me->local_name);

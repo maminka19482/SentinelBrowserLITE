@@ -1,4 +1,5 @@
 #include "browser.h"
+#include "load_profile.h"
 #include <dwmapi.h>
 #include <windowsx.h>
 
@@ -87,7 +88,7 @@ void Browser::create_controls() {
     SetWindowSubclass(address_,control_proc,1,reinterpret_cast<DWORD_PTR>(this));
     button(Go,L"Go"); button(ReadPage,L"Reader"); button(Bookmark,L"Add bookmark"); button(Menu,L"Menu");
     button(ShowBookmarks,L"Bookmarks"); button(ShowHistory,L"History"); button(OpenFile,L"Open HTML");
-    page_ = CreateWindowExW(0,L"SentinelReader",L"Reading area",WS_CHILD|WS_TABSTOP|WS_CLIPSIBLINGS,
+    page_ = CreateWindowExW(0,L"SentinelReader",L"Reading area",WS_CHILD|WS_TABSTOP|WS_CLIPSIBLINGS|WS_CLIPCHILDREN,
         0,0,1,1,window_,nullptr,GetModuleHandleW(nullptr),this);
 }
 
@@ -130,7 +131,7 @@ Text Browser::caption(const Tab& t) const {
     if (t.notice.starts_with(L"Reader unavailable")) return L"Reader unavailable";
     Text name = t.title.empty() ? t.url.substr(0,180) : t.title;
     if (t.reader) return L"Reader: " + name;
-    if (t.loading) return L"Loading…";
+    if (t.loading && (!t.web || !t.web->started || t.title.empty())) return L"Loading…";
     return name.empty() ? L"New tab" : name;
 }
 
@@ -236,10 +237,13 @@ void Browser::layout() {
         view->resize(r.right,r.bottom);
         update_scrollbar();
     } else ShowScrollBar(page_,SB_VERT,FALSE);
-    if (!home) InvalidateRect(page_,nullptr,FALSE);
+    if (!home) {
+        load_profile::mark("layout_invalidate");
+        InvalidateRect(page_,nullptr,FALSE);
+    }
     InvalidateRect(window_,nullptr,FALSE);
     laying_out_=false;
-    queue_images(*t);
+    queue_layout_resources(*t);
     queue_resize();
 }
 
@@ -390,6 +394,7 @@ void Browser::show_menu(int action) {
         if (t.web && loader_) {
             const auto site = SiteFilter::host(t.url);
             if (!site.empty()) addItem(BlockSite,loader_->enabled(site) ? L"Allow ads and trackers on this site" : L"Block ads and trackers on this site",!t.loading);
+            addItem(ClearSiteData,L"Clear site &data…",!t.loading && web_address(t.url).has_value());
         }
         line();
         int scale=t.reader ? t.reader_scale : t.zoom;

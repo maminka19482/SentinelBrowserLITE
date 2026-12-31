@@ -1,0 +1,145 @@
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index 2552c59..3eced97 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -730,22 +730,21 @@ namespace litehtml
+     // NOTE: This grammar allows pseudo-classes to go before #id and .class and [attr].
+     // Whitespace is forbidden:
+     // * Between any of the top-level components of a <compound-selector>
+-    css_element_selector::ptr parse_compound_selector(const css_token_vector& tokens, int& index, selector_context ctx)
++    static bool parse_compound_selector(const css_token_vector& tokens, int& index, selector_context ctx,
++                                        css_element_selector& selector)
+     {
+-        auto selector = std::make_shared<css_element_selector>();
+-
+         // <type-selector>?
+         wq_name wq_name    = parse_type_selector(tokens, index);
+         // No namespace bindings are available. Never silently match a
+         // qualified selector as though its prefix had been omitted.
+-        if(!wq_name.prefix.empty() && wq_name.prefix != "*") return nullptr;
+-        selector->m_prefix = _id(wq_name.prefix);
+-        selector->m_tag    = _id(wq_name.name);
++        if(!wq_name.prefix.empty() && wq_name.prefix != "*") return false;
++        selector.m_prefix = _id(wq_name.prefix);
++        selector.m_tag    = _id(wq_name.name);
+ 
+         // <subclass-selector>*
+         while(css_attribute_selector sel = parse_subclass_selector(tokens, index, ctx))
+         {
+-            selector->m_attrs.push_back(sel);
++            selector.m_attrs.push_back(std::move(sel));
+         }
+ 
+         // [ <pseudo-element-selector> <pseudo-class-selector>* ]*
+@@ -758,38 +757,38 @@ namespace litehtml
+                 break;
+             }
+             const auto& name = _s(sel.name);
+-            if(ctx.query && is_one_of(name, "backdrop", "file-selector-button")) return nullptr;
++            if(ctx.query && is_one_of(name, "backdrop", "file-selector-button")) return false;
+             const bool affix = is_one_of(name, "prefix", "suffix");
+             const bool typographic = affix || is_one_of(name, "first-line", "first-letter");
+-            if(affix && _s(previous_pseudo) != "first-letter") return nullptr;
++            if(affix && _s(previous_pseudo) != "first-letter") return false;
+             if(previous_pseudo != empty_id && !affix)
+             {
+                 // Only generated list items may have a nested marker.
+                 if(name != "marker" || !is_one_of(previous_pseudo, _before_, _after_) ||
+-                   selector->m_attrs.back().type != select_pseudo_element) return nullptr;
++                   selector.m_attrs.back().type != select_pseudo_element) return false;
+             }
+             previous_pseudo = sel.name;
+-            selector->m_attrs.push_back(sel);
++            selector.m_attrs.push_back(std::move(sel));
+             if(typographic || name == "marker") continue; // these pseudo-elements have no independent UI states
+ 
+             while((sel = parse_pseudo_class(tokens, index, ctx)))
+             {
+-                selector->m_attrs.push_back(sel);
++                selector.m_attrs.push_back(std::move(sel));
+             }
+         }
+ 
+         // [..]!  "must produce at least one value"  https://www.w3.org/TR/css-values-4/#mult-req
+-        if(selector->m_tag == empty_id && selector->m_attrs.empty())
++        if(selector.m_tag == empty_id && selector.m_attrs.empty())
+         {
+-            return nullptr;
++            return false;
+         }
+ 
+-        if(selector->m_tag == empty_id)
++        if(selector.m_tag == empty_id)
+         {
+-            selector->m_tag = star_id;
++            selector.m_tag = star_id;
+         }
+ 
+-        return selector;
++        return true;
+     }
+ 
+     // <combinator> = '>' | '+' | '~' | [ '|' '|' ]
+@@ -829,14 +828,8 @@ namespace litehtml
+     {
+         int index = 0;
+         skip_whitespace(tokens, index);
+-        auto sel = parse_compound_selector(tokens, index, ctx);
+-        if(!sel)
+-        {
+-            return nullptr;
+-        }
+-
+-        auto selector     = std::make_shared<css_selector>();
+-        selector->m_right = *sel;
++        auto selector = std::make_shared<css_selector>();
++        if(!parse_compound_selector(tokens, index, ctx, selector->m_right)) return nullptr;
+ 
+         // NOTE: all the whitespace is handled by parse_combinator, that's why skip_whitespace is never called in the
+         // loop NOTE: parse_complex_selector is different from most other parse_xxx functions in that it's required
+@@ -863,17 +856,11 @@ namespace litehtml
+ 
+             // otherwise: index is not at the end, combinator is good and tokens[index] is not whitespace
+             // it means if parse_compound_selector fails it's an error
+-            sel = parse_compound_selector(tokens, index, ctx);
+-            if(!sel)
+-            {
+-                return nullptr;
+-            }
+-
+-            auto new_selector          = std::make_shared<css_selector>();
+-            new_selector->m_left       = selector;
+-            new_selector->m_right      = *sel;
++            auto new_selector = std::make_shared<css_selector>();
++            if(!parse_compound_selector(tokens, index, ctx, new_selector->m_right)) return nullptr;
++            new_selector->m_left       = std::move(selector);
+             new_selector->m_combinator = static_cast<css_combinator>(combinator);
+-            selector                   = new_selector;
++            selector                   = std::move(new_selector);
+         }
+     }
+ 
+diff --git a/src/document.cpp b/src/document.cpp
+index 5bf56ca..3aa7060 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -268,6 +268,7 @@ namespace litehtml
+                 }
+                 m_styles.parse_css_stylesheet(css.text, css.baseurl, shared_from_this(), media);
+             }
++            pass.finish_parsing();
+             css_text::vector().swap(m_css);
+             // Sort css selectors using CSS rules.
+             m_styles.sort_selectors();
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index c1a7001..84cd587 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -641,6 +641,7 @@ namespace litehtml
+         if(declarations->empty()) return true;
+         for(const auto& sel : list)
+         {
++            if(doc->sharing) doc->sharing->share_branches(*sel);
+             sel->m_style       = declarations;
+             sel->m_media_query = media;
+             sel->m_container_query = m_current_query;

@@ -1,0 +1,579 @@
+diff --git a/include/litehtml/css_length.h b/include/litehtml/css_length.h
+index cee2146..fe8d25e 100644
+--- a/include/litehtml/css_length.h
++++ b/include/litehtml/css_length.h
+@@ -13,6 +13,7 @@ namespace litehtml
+     struct css_math_expression;
+     // Parse a CSS resolution and return its canonical value in dppx.
+     bool parse_resolution(const css_token& token, float& resolution);
++    bool parse_calculated_angle(const css_token& token, float& degrees, bool percents_allowed);
+     // from_token options (flags)
+     enum
+     {
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index ffacc09..97e25f1 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -97,6 +97,8 @@ namespace litehtml
+         bool                          m_focus_visible     = false;
+         bool                          m_redraw_requested  = false;
+         uint64_t                      m_layout_generation = 0;
++        uint64_t                      m_random_seed = 0;
++        uint32_t                      m_next_random_element = 0;
+ 
+         // Cached state of the last render. The intrinsic sizes depend only on the computed styles,
+         // the text, the font metrics and the dimensions of the loaded images, not on the render
+@@ -138,6 +140,8 @@ namespace litehtml
+       public:
+         document(document_container* objContainer);
+         virtual ~document();
++        uint64_t css_random_seed();
++        uint32_t next_random_element() { return ++m_next_random_element; }
+ 
+         document_container* container() const
+         {
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 62e8800..2f1a477 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -25,6 +25,7 @@ namespace litehtml
+       protected:
+         string_id              m_tag = empty_id;
+         string_id              m_id  = empty_id;
++        mutable uint32_t       m_random_id = 0;
+         string_vector          m_str_classes;
+         std::vector<string_id> m_classes;
+         style                  m_style;
+@@ -44,6 +45,7 @@ namespace litehtml
+ 
+       public:
+         explicit html_tag(const std::shared_ptr<document>& doc);
++        uint32_t css_random_id() const;
+         // constructor for anonymous wrapper boxes
+         explicit html_tag(const std::shared_ptr<element>& parent, const std::string& style = "display: block");
+ 
+diff --git a/src/css_length.cpp b/src/css_length.cpp
+index 7d0c29f..d1b9b49 100644
+--- a/src/css_length.cpp
++++ b/src/css_length.cpp
+@@ -36,7 +36,7 @@ namespace litehtml
+             modulo, remainder,
+             sine, cosine, tangent, arcsine, arccosine, arctangent, arctangent2,
+             power, square_root, hypotenuse, logarithm, exponential, signum,
+-            calc_mix, mix,
++            calc_mix, mix, random_value,
+         };
+         struct function_type
+         {
+@@ -53,7 +53,7 @@ namespace litehtml
+             {"acos", arccosine, 1, 1}, {"atan", arctangent, 1, 1}, {"atan2", arctangent2, 2, 2},
+             {"pow", power, 2, 2}, {"sqrt", square_root, 1, 1}, {"hypot", hypotenuse, 1, 0},
+             {"log", logarithm, 1, 2}, {"exp", exponential, 1, 1}, {"sign", signum, 1, 1},
+-            {"calc-mix", calc_mix, 3, 3}, {"mix", mix, 3, 3},
++            {"calc-mix", calc_mix, 3, 3}, {"mix", mix, 3, 3}, {"random", random_value, 2, 3},
+         };
+         operation                                               op               = literal;
+         double                                                  value            = 0;
+@@ -109,6 +109,12 @@ namespace litehtml
+                     break;
+                 }
+             }
++            if(op == random_value)
++            {
++                std::ostringstream text;
++                text << "fixed " << std::setprecision(std::numeric_limits<double>::max_digits10) << value << ", ";
++                result += text.str();
++            }
+             const char* separator = op == sum          ? " + "
+                                     : op == difference ? " - "
+                                     : op == product    ? " * "
+@@ -197,6 +203,23 @@ namespace litehtml
+                 if(op == round_to_zero) return toward_zero;
+                 return std::abs(rem) > step / 2 || rem == step / 2 ? other : toward_zero;
+             }
++            case random_value:
++            {
++                const double high = second();
++                const double step = args.size() < 3 ? 0.0 : args[2]->evaluate(basis);
++                if(std::isnan(high) || std::isnan(step)) return std::numeric_limits<double>::quiet_NaN();
++                if(!std::isfinite(result) || high <= result) return result;
++                const double span = high - result;
++                if(!std::isfinite(span)) return std::numeric_limits<double>::quiet_NaN();
++                if(std::isinf(step)) return result;
++                if(step <= 0 || !std::isfinite(span / step)) return result + value * span;
++                const double epsilon = std::max(step / 1000, std::numeric_limits<double>::denorm_min());
++                double last = std::floor(span / step);
++                if(std::abs(span - (last + 1) * step) <= epsilon) ++last;
++                const double index = std::min(last, std::floor(value * (last + 1)));
++                if(index == last && std::abs(span - last * step) <= epsilon) return high;
++                return result + index * step;
++            }
+             case calc_mix: case mix:
+             {
+                 const double a = second(), b = args[2]->evaluate(basis);
+@@ -524,6 +547,19 @@ namespace litehtml
+                     parser.whitespace();
+                     return true;
+                 };
++                if(fn->op == math::random_value)
++                {
++                    // Deferred random keys have a fixed base by computed-value time.
++                    // Store the sample separately from the typed arguments so any
++                    // relative units and percentages still resolve during layout.
++                    if(ident() != "fixed") return nullptr;
++                    ++parser.index;
++                    parser.whitespace();
++                    if(parser.index == token.value.size()) return nullptr;
++                    const auto& base = token.value[parser.index++];
++                    if(base.type != NUMBER || !(base.n.number >= 0 && base.n.number <= 1) || !comma()) return nullptr;
++                    node->value = std::min(static_cast<double>(base.n.number), std::nextafter(1.0, 0.0));
++                }
+                 if(fn->op == math::round_nearest)
+                 {
+                     const auto strategy = ident();
+@@ -731,6 +767,16 @@ namespace litehtml
+         }
+     }
+ 
++    bool parse_calculated_angle(const css_token& token, float& degrees, bool percents_allowed)
++    {
++        const auto expr = math_parser::function(token, percents_allowed ? f_percentage : 0);
++        if(!expr || expr->needs_conversion) return false;
++        if(expr->type == angle_type) degrees = static_cast<float>(expr->evaluate(0) * 180 / pi);
++        else if(percents_allowed && expr->type == percent_type) degrees = static_cast<float>(expr->evaluate(0) * 360);
++        else return false;
++        return std::isfinite(degrees);
++    }
++
+     bool parse_resolution(const css_token& token, float& resolution)
+     {
+         if(token.type != DIMENSION && token.type != CV_FUNCTION) return false;
+diff --git a/src/gradient.cpp b/src/gradient.cpp
+index 287c96b..34ccc22 100644
+--- a/src/gradient.cpp
++++ b/src/gradient.cpp
+@@ -412,6 +412,8 @@ namespace litehtml
+     // https://drafts.csswg.org/css-values-4/#angles
+     bool parse_angle(const css_token& tok, float& angle, bool percents_allowed)
+     {
++        if(tok.type == CV_FUNCTION) return parse_calculated_angle(tok, angle, percents_allowed);
++
+         // The unit identifier may be omitted if the <angle> is zero.
+         // https://drafts.csswg.org/css-images-3/#linear-gradient-syntax
+         if(tok.type == NUMBER && pixel_t(tok.n.number) == 0_px)
+diff --git a/src/style.cpp b/src/style.cpp
+index 40af9cf..b5120c1 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -3,6 +3,7 @@
+ #include "html.h"
+ #include "style.h"
+ #include "css_parser.h"
++#include <random>
+ #include "internal.h"
+ #include <algorithm>
+ #include <cmath>
+@@ -621,42 +622,177 @@ namespace litehtml
+         return true;
+     }
+ 
+-    static bool tree_function(const css_token& tok)
++    // CSS Values 5 random values stay stable across restyles. A single document
++    // seed and a lazy serial per element avoid allocating a cache of CSS keys.
++    uint64_t document::css_random_seed()
+     {
+-        return tok.type == CV_FUNCTION && (equal_i(tok.name(), "sibling-count") || equal_i(tok.name(), "sibling-index"));
++        if(!m_random_seed)
++        {
++            std::random_device entropy;
++            m_random_seed = (uint64_t(entropy()) << 32) | entropy() | 1;
++        }
++        return m_random_seed;
+     }
+ 
+-    // A tree function has a known numeric type even before we have an element.
+-    // Check the enclosing property against that type before deferring evaluation.
+-    static void tree_values(css_token_vector& tokens, const html_tag* el)
++    uint32_t html_tag::css_random_id() const
+     {
+-        for(auto& tok : tokens)
++        if(!m_random_id) m_random_id = get_document()->next_random_element();
++        return m_random_id;
++    }
++
++    struct random_key
++    {
++        std::string name;
++        std::string scope;
++        bool element_scope = false;
++        float fixed = -1;
++
++        bool parse(const css_token_vector& args, size_t end)
++        {
++            if(!end) return false;
++            if(args[0].ident() == "fixed")
++            {
++                css_length value;
++                if(end != 2 || !value.from_token(args[1], f_number)) return false;
++                fixed = value.val();
++                return fixed >= 0 && fixed <= 1;
++            }
++            bool automatic = false, shared = false;
++            for(size_t i = 0; i < end; ++i)
++            {
++                const auto& t = args[i];
++                if(t.type != IDENT) return false;
++                const auto id = t.ident();
++                if(id == "auto" && !automatic) automatic = true;
++                else if(id == "element-shared" && !shared) shared = true; // earlier draft syntax
++                else if(id == "element-scoped" && !element_scope) element_scope = true;
++                else if(is_variable_unit(t.name()) && name.empty()) name = t.name();
++                else if(scope.empty() && is_one_of(id, "property-scoped", "property-index-scoped")) scope = id;
++                else if(scope.empty() && t.name().compare(0, 3, "ua-") == 0) scope = t.name();
++                else return false;
++            }
++            if(automatic && (!scope.empty() || !name.empty() || element_scope)) return false;
++            if(shared && (element_scope || !scope.empty())) return false;
++            if(automatic || (shared && name.empty()))
++            {
++                element_scope = !shared;
++                scope = "property-index-scoped";
++            }
++            return true;
++        }
++
++        float sample(const html_tag* el, string_id property, size_t index) const
+         {
+-            if(!tree_function(tok))
++            if(fixed >= 0) return std::min(fixed, std::nextafter(1.f, 0.f));
++            if(!el) return 0.5f; // Type checking has no element or side effects.
++            auto label = scope;
++            if(is_one_of(scope, "property-scoped", "property-index-scoped"))
+             {
+-                if(!tok.value.empty()) tree_values(tok.value, el);
+-                continue;
++                label = "ua-" + _s(property);
++                if(scope == "property-index-scoped") label += '-' + std::to_string(index);
+             }
+-            const element* subject = el;
+-            if(subject && is_one_of(subject->tag(), __tag_before_, __tag_after_)) subject = subject->parent().get();
+-            const auto parent = subject ? subject->parent() : nullptr;
+-            int count = 1;
+-            if(parent)
+-            {
+-                count = 0;
+-                const bool index = equal_i(tok.name(), "sibling-index");
+-                for(const auto& node : parent->children())
++            // SplitMix64 finalizer, used only for CSS layout randomness.
++            const auto mix = [](uint64_t bits) {
++                bits = (bits ^ (bits >> 30)) * 0xbf58476d1ce4e5b9ULL;
++                bits = (bits ^ (bits >> 27)) * 0x94d049bb133111ebULL;
++                return bits ^ (bits >> 31);
++            };
++            auto seed = el->get_document()->css_random_seed();
++            seed = mix(seed ^ std::hash<std::string>{}(name));
++            seed = mix(seed ^ std::hash<std::string>{}(label));
++            seed = mix(seed ^ (element_scope ? el->css_random_id() : 0));
++            return static_cast<float>(seed >> 40) / 16777216.f;
++        }
++    };
++
++    static bool fixed_random(const css_token_vector& args)
++    {
++        return args.size() >= 3 && args[0].ident() == "fixed" && args[1].type == NUMBER && args[2].type == COMMA;
++    }
++
++    static bool resolve_random(css_token_vector& args, const html_tag* el, string_id property, size_t index)
++    {
++        if(args.empty()) return false;
++        if(fixed_random(args)) return true;
++        random_key key;
++        if(args[0].type == IDENT && !is_one_of(args[0].ident(), "infinity", "-infinity", "nan", "pi", "e"))
++        {
++            size_t end = 0;
++            while(end < args.size() && args[end].type != COMMA) ++end;
++            if(end == args.size() || !key.parse(args, end)) return false;
++            args.erase(args.begin(), args.begin() + end + 1);
++        } else
++        {
++            key.element_scope = true;
++            key.scope = "property-index-scoped";
++        }
++        const float sample = key.sample(el, property, index);
++        css_token keyword(IDENT, "fixed"), factor(NUMBER, sample, css_number_number), comma(COMMA);
++        keyword.repr = "fixed";
++        keyword.whitespace_after = factor.whitespace_before = true;
++        factor.repr = std::to_string(sample);
++        comma.repr = ",";
++        args.insert(args.begin(), {keyword, factor, comma});
++        return true;
++    }
++
++    static bool tree_function(const css_token& tok)
++    {
++        return tok.type == CV_FUNCTION && (equal_i(tok.name(), "sibling-count") || equal_i(tok.name(), "sibling-index"));
++    }
++
++    struct substitution_state
++    {
++        string_id property;
++        size_t next_index = 0;
++        bool numeric = true;
++        int siblings = 0;
++        int index = 1;
++
++        bool resolve_tree(css_token& tok, const html_tag* el)
++        {
++            if(!tok.value.empty()) return false;
++            // Retrieve both numbers in one walk and reuse them for nested functions
++            // and custom property references in the same declaration.
++            if(!siblings)
++            {
++                const element* subject = el;
++                if(subject && is_one_of(subject->tag(), __tag_before_, __tag_after_)) subject = subject->parent().get();
++                const auto parent = subject ? subject->parent() : nullptr;
++                if(parent)
+                 {
+-                    if(node->is_text() || node->is_comment() || is_one_of(node->tag(), __tag_before_, __tag_after_)) continue;
+-                    ++count;
+-                    if(index && node.get() == subject) break;
++                    for(const auto& node : parent->children())
++                    {
++                        if(node->is_text() || node->is_comment() || is_one_of(node->tag(), __tag_before_, __tag_after_))
++                            continue;
++                        ++siblings;
++                        if(node.get() == subject) index = siblings;
++                    }
+                 }
++                if(!siblings) siblings = 1;
+             }
++            const auto count = equal_i(tok.name(), "sibling-index") ? index : siblings;
+             tok.type = NUMBER;
+             tok.n = {static_cast<float>(count), css_number_integer};
+             tok.str().clear();
+             tok.repr = std::to_string(count);
++            return true;
++        }
++    };
++
++    // Type check the enclosing property before deferring element-specific numbers.
++    static bool numeric_preview(css_token_vector& tokens)
++    {
++        for(auto& tok : tokens)
++        {
++            if(tree_function(tok))
++            {
++                if(!substitution_state{empty_id}.resolve_tree(tok, nullptr)) return false;
++            } else if(!tok.value.empty() && !numeric_preview(tok.value)) return false;
++            if(tok.type == CV_FUNCTION && equal_i(tok.name(), "random") &&
++               !resolve_random(tok.value, nullptr, empty_id, 0)) return false;
+         }
++        return true;
+     }
+ 
+     // The same parser checks branch syntax when a declaration is read and
+@@ -666,10 +802,11 @@ namespace litehtml
+         const html_tag* element;
+         std::set<string_id>& used;
+         size_t& budget;
++        substitution_state& state;
+     };
+ 
+     static bool subst_var(css_token_vector& tokens, string_id property, const html_tag* el,
+-                          std::set<string_id>& used_vars, int depth, size_t& budget);
++                          std::set<string_id>& used_vars, int depth, size_t& budget, substitution_state& state);
+ 
+     static std::optional<bool> test_condition(const css_token_vector& args, size_t begin, size_t end,
+                                               bool style_query, condition_context* context, int depth)
+@@ -684,7 +821,7 @@ namespace litehtml
+             css_token_vector actual;
+             if(!context->used.insert(name).second) return std::nullopt;
+             const bool available = context->element->get_custom_property(name, actual) &&
+-                subst_var(actual, name, context->element, context->used, depth + 1, context->budget);
++                subst_var(actual, name, context->element, context->used, depth + 1, context->budget, context->state);
+             context->used.erase(name);
+             if(!available || actual.empty()) return false;
+             return get_repr(actual, 0, -1, true) == get_repr(args, static_cast<int>(begin + 2),
+@@ -888,7 +1025,7 @@ namespace litehtml
+         return false;
+     }
+ 
+-    var_check check_var_functions(const css_token_vector& tokens, int depth = 0)
++    var_check check_var_functions(const css_token_vector& tokens, bool custom, int depth = 0)
+     {
+         if(depth > 128)
+         {
+@@ -901,6 +1038,23 @@ namespace litehtml
+             if(tok.type == CV_FUNCTION && equal_i(tok.name(), "env"))
+             {
+                 found = var_check::environment;
++            } else if(tok.type == CV_FUNCTION && equal_i(tok.name(), "random-item"))
++            {
++                const auto& args = tok.value;
++                const auto separator = choice_separator(args);
++                size_t end = 0;
++                while(end < args.size() && args[end].type != separator) ++end;
++                if(!end || end == args.size()) return var_check::invalid;
++                if(!random_key().parse(args, end) &&
++                   std::none_of(args.begin(), args.begin() + end, [](const auto& t) {
++                       return t.type == CV_FUNCTION && is_one_of(lowcase(t.name()), "var", "attr", "env", "if", "inherit", "random-item");
++                   }))
++                    return var_check::invalid;
++                for(const auto& t : args) if(is_one_of(t.type, BANG, BAD_URL, BAD_STRING)) return var_check::invalid;
++                if(found != var_check::environment) found = var_check::valid;
++            } else if(!custom && tok.type == CV_FUNCTION && equal_i(tok.name(), "random") && !fixed_random(tok.value))
++            {
++                if(found == var_check::none) found = var_check::numeric;
+             } else if(tree_function(tok))
+             {
+                 if(!tok.value.empty()) return var_check::invalid;
+@@ -927,7 +1081,7 @@ namespace litehtml
+             }
+             if(!tok.value.empty())
+             {
+-                const auto nested = check_var_functions(tok.value, depth + 1);
++                const auto nested = check_var_functions(tok.value, custom, depth + 1);
+                 if(nested == var_check::invalid)
+                 {
+                     return var_check::invalid;
+@@ -1113,12 +1267,12 @@ namespace litehtml
+     void style::add_property(string_id name, const css_token_vector& value, const std::string& baseurl, bool important,
+                              document_container* container)
+     {
+-        auto vars = check_var_functions(value);
++        auto vars = check_var_functions(value, name > _text_shadow_ && is_variable_unit(_s(name)));
+         if(vars == var_check::invalid) return;
+         if(vars == var_check::numeric)
+         {
+             auto example = value;
+-            tree_values(example, nullptr);
++            if(!numeric_preview(example)) return;
+             style parsed;
+             parsed.add_property(name, example, baseurl, important, container);
+             if(parsed.empty()) return;
+@@ -4531,7 +4685,7 @@ namespace litehtml
+     // Repeated references in independent operands are allowed; depth and aggregate token
+     // budget bound recursive expansion so exponential chains fail instead of hanging.
+     static bool subst_var(css_token_vector& tokens, string_id property, const html_tag* el,
+-                          std::set<string_id>& used_vars, int depth, size_t& budget)
++                          std::set<string_id>& used_vars, int depth, size_t& budget, substitution_state& state)
+     {
+         if(depth > max_var_depth || tokens.size() > budget)
+         {
+@@ -4541,11 +4695,46 @@ namespace litehtml
+         for(int i = 0; i < static_cast<int>(tokens.size()); i++)
+         {
+             auto& tok = tokens[i];
+-            if(tok.type == CV_FUNCTION && (equal_i(tok.name(), "if") || equal_i(tok.name(), "attr")))
++            if(tree_function(tok))
++            {
++                if(!state.resolve_tree(tok, el)) return false;
++                continue;
++            }
++            const bool numeric = tok.type == CV_FUNCTION && equal_i(tok.name(), "random") && state.numeric;
++            const bool choice = tok.type == CV_FUNCTION && equal_i(tok.name(), "random-item");
++            const size_t ordinal = numeric || choice ? ++state.next_index : 0;
++            if(choice || (tok.type == CV_FUNCTION && (equal_i(tok.name(), "if") || equal_i(tok.name(), "attr"))))
+             {
+                 css_token_vector selected;
+                 const bool attribute = equal_i(tok.name(), "attr");
+-                if(attribute)
++                if(choice)
++                {
++                    const auto& args = tok.value;
++                    const auto separator = choice_separator(args);
++                    size_t pos = 0, count = 0;
++                    for(size_t j = 0; j < args.size(); ++j)
++                    {
++                        if(args[j].type != separator) continue;
++                        if(!count) pos = j;
++                        ++count;
++                    }
++                    if(!count || !pos) return false;
++                    css_token_vector first(args.begin(), args.begin() + pos);
++                    if(!subst_var(first, property, el, used_vars, depth + 1, budget, state)) return false;
++                    random_key key;
++                    if(!key.parse(first, first.size())) return false;
++                    size_t selected_index = static_cast<size_t>(double(key.sample(el, state.property, ordinal)) * count);
++                    size_t start = ++pos;
++                    for(; pos < args.size(); ++pos)
++                    {
++                        if(args[pos].type != separator) continue;
++                        if(!selected_index) break;
++                        --selected_index;
++                        start = pos + 1;
++                    }
++                    if(pos == start + 1 && args[start].type == CURLY_BLOCK) selected = args[start].value;
++                    else selected.assign(args.begin() + start, args.begin() + pos);
++                } else if(attribute)
+                 {
+                     attribute_reference ref;
+                     const auto& args = tok.value;
+@@ -4561,10 +4750,10 @@ namespace litehtml
+                     }
+                 } else
+                 {
+-                    condition_context context{el, used_vars, budget};
++                    condition_context context{el, used_vars, budget, state};
+                     if(!conditional_value(tok.value, &context, &selected, depth)) return false;
+                 }
+-                if(!subst_var(selected, property, el, used_vars, depth + 1, budget)) return false;
++                if(!subst_var(selected, property, el, used_vars, depth + 1, budget, state)) return false;
+                 if(attribute) for(auto& token : selected) token.from_attribute = true;
+                 if(!selected.empty())
+                 {
+@@ -4588,7 +4777,7 @@ namespace litehtml
+                     auto candidate = end == start + 1 && args[start].type == CURLY_BLOCK ? args[start].value :
+                         css_token_vector(args.begin() + start, args.begin() + end);
+                     start = end + 1;
+-                    if(!subst_var(candidate, property, el, used_vars, depth + 1, budget)) continue;
++                    if(!subst_var(candidate, property, el, used_vars, depth + 1, budget, state)) continue;
+                     style parsed;
+                     parsed.add_property(property, candidate, "", false, el->get_document()->container());
+                     if(parsed.empty()) continue;
+@@ -4631,7 +4820,7 @@ namespace litehtml
+                 if(available && !inherited)
+                 {
+                     used_vars.insert(name);
+-                    available = subst_var(value, name, el, used_vars, depth + 1, budget);
++                    available = subst_var(value, name, el, used_vars, depth + 1, budget, state);
+                     used_vars.erase(name);
+                     // A typed reference can only be checked once its own var() calls have resolved.
+                     if(const auto* registration = el->get_document()->registration(name))
+@@ -4649,7 +4838,7 @@ namespace litehtml
+                     budget -= args.size() - 1;
+                     remove(args, 0, 2);
+                     value = std::move(args);
+-                    if(!subst_var(value, property, el, used_vars, depth + 1, budget))
++                    if(!subst_var(value, property, el, used_vars, depth + 1, budget, state))
+                     {
+                         return false;
+                     }
+@@ -4669,10 +4858,11 @@ namespace litehtml
+                 i += static_cast<int>(value.size()) - 1;
+                 continue;
+             }
+-            if(tok.is_component_value() && !subst_var(tok.value, property, el, used_vars, depth + 1, budget))
++            if(tok.is_component_value() && !subst_var(tok.value, property, el, used_vars, depth + 1, budget, state))
+             {
+                 return false;
+             }
++            if(numeric && !resolve_random(tok.value, el, state.property, ordinal)) return false;
+         }
+         return true;
+     }
+@@ -4681,8 +4871,12 @@ namespace litehtml
+     {
+         std::set<string_id> used_vars = {name};
+         size_t              budget    = max_var_budget;
+-        tree_values(tokens, el);
+-        return subst_var(tokens, name, el, used_vars, 0, budget) && !attribute_url(tokens);
++        // Untyped custom properties preserve random() until they are substituted
++        // into a typed property. random-item() selects before inheritance.
++        substitution_state state{name};
++        state.numeric = !is_variable_unit(_s(name)) || el->get_document()->registration(name);
++        return subst_var(tokens, name, el, used_vars, 0, budget, state) &&
++               !attribute_url(tokens);
+     }
+ 
+     void style::subst_vars(const html_tag* el)

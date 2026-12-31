@@ -1,0 +1,52 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index a6a04ec..b7152a4 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -77,6 +77,9 @@ namespace litehtml
+         std::weak_ptr<element>        m_focused_element;
+         media_query_list_list::vector m_media_lists;
+         media_features                m_media;
++        // Computed lengths keep pixels. Remember which dimensions those pixels depend on.
++        mutable bool                  m_uses_viewport_width  = false;
++        mutable bool                  m_uses_viewport_height = false;
+         std::string                   m_lang;
+         std::string                   m_culture;
+         std::string                   m_text;
+diff --git a/src/document.cpp b/src/document.cpp
+index 58aefce..039a089 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -886,15 +886,19 @@ namespace litehtml
+             break;
+ 
+         case css_units_vw:
++            m_uses_viewport_width = true;
+             ret = pixel_t(m_media.width.value() * val.val() / 100.0f);
+             break;
+         case css_units_vh:
++            m_uses_viewport_height = true;
+             ret = pixel_t(m_media.height.value() * val.val() / 100.0f);
+             break;
+         case css_units_vmin:
++            m_uses_viewport_width = m_uses_viewport_height = true;
+             ret = pixel_t(std::min(m_media.height.value(), m_media.width.value()) * val.val() / 100.0f);
+             break;
+         case css_units_vmax:
++            m_uses_viewport_width = m_uses_viewport_height = true;
+             ret = pixel_t(std::max(m_media.height.value(), m_media.width.value()) * val.val() / 100.0f);
+             break;
+         case css_units_rem:
+@@ -2358,9 +2362,12 @@ namespace litehtml
+ 
+     bool document::media_changed()
+     {
++        const auto width = m_media.width, height = m_media.height;
+         container()->get_media_features(m_media);
+-        if(update_media_lists(m_media))
++        if(update_media_lists(m_media) || (m_uses_viewport_width && width != m_media.width) ||
++           (m_uses_viewport_height && height != m_media.height))
+         {
++            m_uses_viewport_width = m_uses_viewport_height = false;
+             rebuild_selection_style();
+             m_root->refresh_styles();
+             m_root->compute_styles();

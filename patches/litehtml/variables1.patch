@@ -1,0 +1,356 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 9ba1e15..2d402ba 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -517,46 +517,80 @@ namespace litehtml
+         }
+     }
+ 
+-    bool has_var(const css_token_vector& tokens)
++    // var( <custom-property-name> , <declaration-value>? )
++    bool check_var_syntax(const css_token_vector& args)
+     {
+-        for(auto& tok : tokens)
++        if(args.empty() || args[0].type != IDENT)
+         {
+-            if(tok.type == CV_FUNCTION && lowcase(tok.name()) == "var")
+-            {
+-                return true;
+-            }
+-            if(tok.is_component_value() && has_var(tok.value))
+-            {
+-                return true;
+-            }
++            return false;
+         }
+-        return false;
++
++        const std::string& name = args[0].name();
++        if(name.substr(0, 2) != "--" || name.size() <= 2)
++        {
++            return false;
++        }
++
++        if(args.size() > 1 && args[1].ch != ',')
++        {
++            return false;
++        }
++        if(args.size() > 2 && !is_declaration_value(args, 2))
++        {
++            return false;
++        }
++
++        return true;
+     }
+ 
+-    // env() substitution is bounded in both depth and token count so nested or
+-    // malformed fallbacks cannot expand without limit.
+-    constexpr int max_env_depth = 16;
++    // Resolve env() before deferring var() to computed-value time. Ordinary declarations
++    // need just one traversal, with no token copies.
++    enum class var_check
++    {
++        none,
++        valid,
++        environment,
++        invalid,
++    };
+ 
+-    static bool has_env(const css_token_vector& tokens, int depth = 0)
++    var_check check_var_functions(const css_token_vector& tokens, int depth = 0)
+     {
+         if(depth > 128)
+         {
+-            return false;
++            return var_check::invalid;
+         }
++        auto found = var_check::none;
+         for(const auto& tok : tokens)
+         {
++            if(!tok.is_component_value()) continue;
+             if(tok.type == CV_FUNCTION && equal_i(tok.name(), "env"))
+             {
+-                return true;
++                found = var_check::environment;
++            } else if(tok.type == CV_FUNCTION && equal_i(tok.name(), "var"))
++            {
++                if(!check_var_syntax(tok.value))
++                {
++                    return var_check::invalid;
++                }
++                if(found == var_check::none) found = var_check::valid;
+             }
+-            if(tok.is_component_value() && has_env(tok.value, depth + 1))
++            if(!tok.value.empty())
+             {
+-                return true;
++                const auto nested = check_var_functions(tok.value, depth + 1);
++                if(nested == var_check::invalid)
++                {
++                    return var_check::invalid;
++                }
++                if(nested == var_check::environment || found == var_check::none) found = nested;
+             }
+         }
+-        return false;
++        return found;
+     }
+ 
++    // env() substitution is bounded in both depth and token count so nested or
++    // malformed fallbacks cannot expand without limit.
++    constexpr int max_env_depth = 16;
++
+     static bool is_zero_inset(const std::string& name)
+     {
+         return name == "safe-area-inset-top" || name == "safe-area-inset-right" ||
+@@ -728,7 +762,9 @@ namespace litehtml
+     void style::add_property(string_id name, const css_token_vector& value, const std::string& baseurl, bool important,
+                              document_container* container)
+     {
+-        if(has_env(value))
++        const auto vars = check_var_functions(value);
++        if(vars == var_check::invalid) return;
++        if(vars == var_check::environment)
+         {
+             if(value.size() > max_env_budget) return;
+             auto resolved = value;
+@@ -750,7 +786,7 @@ namespace litehtml
+         const auto alias = logical_property_alias(name);
+         if(alias != name && logical_inline_for_physical(alias, css_direction_ltr) == name)
+         {
+-            if(is_one_of(name, _border_inline_start_, _border_inline_end_) && has_var(value))
++            if(is_one_of(name, _border_inline_start_, _border_inline_end_) && vars != var_check::none)
+             {
+                 property_value pending(value, important, true);
+                 pending.m_var_shorthand = name;
+@@ -776,7 +812,7 @@ namespace litehtml
+             const auto add_side = [&](string_id side, const css_token_vector& val) {
+                 if(pair->whole_value)
+                 {
+-                    if(has_var(value))
++                    if(vars != var_check::none)
+                     {
+                         // A border shorthand expands to several longhands; store the pending value for each.
+                         property_value pending(value, important, true);
+@@ -789,7 +825,7 @@ namespace litehtml
+                     {
+                         add_property(side, value, baseurl, important, container);
+                     }
+-                } else if(has_var(val))
++                } else if(vars != var_check::none)
+                 {
+                     property_value pending(val, important, true);
+                     pending.m_var_shorthand = name;
+@@ -800,7 +836,7 @@ namespace litehtml
+                 }
+             };
+ 
+-            if(pair->whole_value || has_var(value))
++            if(pair->whole_value || vars != var_check::none)
+             {
+                 // A var() may expand to two values, so keep the whole list on both sides and split it
+                 // after substitution.
+@@ -831,7 +867,7 @@ namespace litehtml
+             {
+                 const auto align = key == "place-items" ? _align_items_ : key == "place-self" ? _align_self_ : _align_content_;
+                 const auto justify = key == "place-items" ? _justify_items_ : key == "place-self" ? _justify_self_ : _justify_content_;
+-                if(has_var(value))
++                if(vars == var_check::valid)
+                 {
+                     property_value pending(value, important, true);
+                     pending.m_var_shorthand = name;
+@@ -883,7 +919,7 @@ namespace litehtml
+             }
+         }
+ 
+-        if(has_var(value))
++        if(vars != var_check::none)
+         {
+             if(is_one_of(name, _grid_, _grid_template_, _grid_area_, _grid_column_, _grid_row_, _gap_, _columns_,
+                          _column_rule_, _overflow_))
+@@ -3888,44 +3924,83 @@ namespace litehtml
+         return dummy;
+     }
+ 
+-    // var( <custom-property-name> , <declaration-value>? )
+-    bool check_var_syntax(const css_token_vector& args)
++    constexpr int    max_var_depth  = 16;
++    constexpr size_t max_var_budget = 4096;
++
++    bool collect_var_names(const css_token_vector& tokens, std::vector<string_id>& names, size_t& budget, int depth = 0)
+     {
+-        if(args.empty())
++        if(depth > max_var_depth || tokens.size() > budget)
+         {
+             return false;
+         }
+-
+-        std::string name = args[0].ident();
+-        if(name.substr(0, 2) != "--" || name.size() <= 2)
++        budget -= tokens.size();
++        for(const auto& tok : tokens)
+         {
+-            return false;
++            if(tok.type == CV_FUNCTION && equal_i(tok.name(), "var"))
++            {
++                names.push_back(_id(tok.value.front().name()));
++            }
++            if(tok.is_component_value() && !collect_var_names(tok.value, names, budget, depth + 1))
++            {
++                return false;
++            }
+         }
++        return true;
++    }
+ 
+-        if(args.size() > 1 && args[1].ch != ',')
++    // A custom property is guaranteed-invalid if its dependency graph, including var() functions
++    // in unused fallbacks, has a cycle back to it.
++    bool in_var_cycle(string_id start, string_id current, const style& declarations, std::set<string_id>& visited,
++                      int depth, size_t& budget)
++    {
++        if(depth > max_var_depth || budget == 0)
+         {
+-            return false;
++            return true;
+         }
+-        if(args.size() > 2 && !is_declaration_value(args, 2))
++        const auto* prop = declarations.find_property(current);
++        if(!prop || !prop->m_has_var)
+         {
+             return false;
+         }
+-
+-        return true;
++        std::vector<string_id> deps;
++        if(!collect_var_names(prop->get<css_token_vector>(), deps, budget))
++        {
++            return true;
++        }
++        for(auto dep : deps)
++        {
++            if(budget == 0)
++            {
++                return true;
++            }
++            --budget;
++            if(dep == start || (visited.insert(dep).second &&
++                                in_var_cycle(start, dep, declarations, visited, depth + 1, budget)))
++            {
++                return true;
++            }
++        }
++        return false;
+     }
+ 
+     // https://drafts.csswg.org/css-variables/#using-variables
+     // var( <custom-property-name> , <declaration-value>? )
+-    // The active dependency path detects cycles without rejecting repeated
+-    // references to the same variable in independent calculation operands.
+-    bool subst_var(css_token_vector& tokens, const html_tag* el, std::set<string_id>& used_vars)
++    // Repeated references in independent operands are allowed; depth and aggregate token
++    // budget bound recursive expansion so exponential chains fail instead of hanging.
++    bool subst_var(css_token_vector& tokens, const html_tag* el, std::set<string_id>& used_vars, int depth,
++                   size_t& budget)
+     {
++        if(depth > max_var_depth || tokens.size() > budget)
++        {
++            return false;
++        }
++        budget -= tokens.size();
+         for(int i = 0; i < static_cast<int>(tokens.size()); i++)
+         {
+             auto& tok = tokens[i];
+-            if(tok.type == CV_FUNCTION && lowcase(tok.name()) == "var")
++            if(tok.type == CV_FUNCTION && equal_i(tok.name(), "var"))
+             {
+-                auto args = tok.value; // copy is intentional
++                auto args = std::move(tok.value);
+                 remove_whitespace(args);
+                 if(!check_var_syntax(args))
+                 {
+@@ -3942,28 +4017,34 @@ namespace litehtml
+                 if(available)
+                 {
+                     used_vars.insert(name);
+-                    available = subst_var(value, el, used_vars);
++                    available = subst_var(value, el, used_vars, depth + 1, budget);
+                     used_vars.erase(name);
+                 }
+                 if(!available)
+                 {
+-                    if(args.size() == 1)
++                    if(args.size() == 1 || budget < args.size() - 1)
+                     {
+-                        return false; // default value not provided
++                        return false; // default value not provided or budget exhausted
+                     }
++                    budget -= args.size() - 1;
+                     remove(args, 0, 2);
+                     value = std::move(args);
+-                    if(!subst_var(value, el, used_vars))
++                    if(!subst_var(value, el, used_vars, depth + 1, budget))
+                     {
+                         return false;
+                     }
+                 }
++                if(budget < value.size() + 1)
++                {
++                    return false;
++                }
++                budget -= value.size() + 1;
+                 remove(tokens, i);
+                 insert(tokens, i, value);
+                 i += static_cast<int>(value.size()) - 1;
+                 continue;
+             }
+-            if(tok.is_component_value() && !subst_var(tok.value, el, used_vars))
++            if(tok.is_component_value() && !subst_var(tok.value, el, used_vars, depth + 1, budget))
+             {
+                 return false;
+             }
+@@ -3974,13 +4055,13 @@ namespace litehtml
+     bool subst_vars_(string_id name, css_token_vector& tokens, const html_tag* el)
+     {
+         std::set<string_id> used_vars = {name};
+-        return subst_var(tokens, el, used_vars);
++        size_t              budget    = max_var_budget;
++        return subst_var(tokens, el, used_vars, 0, budget);
+     }
+ 
+     void style::subst_vars(const html_tag* el)
+     {
+         std::vector<string_id> var_names;
+-        var_names.reserve(m_properties.size());
+         for(const auto& property : m_properties)
+         {
+             if(property.second.m_has_var)
+@@ -4010,6 +4091,28 @@ namespace litehtml
+             }
+         };
+ 
++        // Detect all cycle members before replacing any of them: resolving one member
++        // first could make another appear valid through its internal fallback.
++        std::vector<string_id> cyclic;
++        for(const auto name : var_names)
++        {
++            if(_s(name).compare(0, 2, "--") != 0)
++            {
++                continue;
++            }
++            std::set<string_id> visited = {name};
++            size_t budget = max_var_budget;
++            if(in_var_cycle(name, name, *this, visited, 0, budget))
++            {
++                cyclic.push_back(name);
++            }
++        }
++        for(const auto name : cyclic)
++        {
++            const auto& pending = m_properties.at(name);
++            merge(name, property_value(invalid(), pending.m_important), pending);
++        }
++
+         for(const auto& name : var_names)
+         {
+             auto prop = m_properties.find(name);

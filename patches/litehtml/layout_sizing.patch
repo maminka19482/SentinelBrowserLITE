@@ -1,0 +1,880 @@
+diff --git a/src/css_grid.cpp b/src/css_grid.cpp
+index 154f8fe..41d714f 100644
+--- a/src/css_grid.cpp
++++ b/src/css_grid.cpp
+@@ -161,16 +161,6 @@ namespace litehtml
+                     line_names.emplace_back();
+                     previous_names = false;
+                 }
+-                if(repeat_kind != grid_repeat_kind::fixed)
+-                {
+-                    for(const auto& track : repeated)
+-                    {
+-                        if(track.min.type != grid_breadth_type::length && track.max.type != grid_breadth_type::length)
+-                        {
+-                            return false;
+-                        }
+-                    }
+-                }
+                 return tracks.append(std::move(repeated), count, std::move(line_names), repeat_kind);
+             }
+             grid_track_size track;
+@@ -299,6 +289,17 @@ namespace litehtml
+         {
+             return false;
+         }
++        if(has_auto_repeat)
++        {
++            // Every track in an auto-track-list must be a fixed-size, including
++            // other repeat() groups and tracks outside the auto-repeat itself.
++            bool valid = true;
++            parsed.for_each_definition([&](const grid_track_size& track) {
++                if(track.min.type != grid_breadth_type::length && track.max.type != grid_breadth_type::length)
++                    valid = false;
++            });
++            if(!valid) return false;
++        }
+         tracks = std::move(parsed);
+         return true;
+     }
+@@ -405,7 +406,8 @@ namespace litehtml
+                 double pattern_size = 0;
+                 for(const auto& track : auto_segment->pattern)
+                 {
+-                    pattern_size += track_fixed_size(track, available, definite).value();
++                    // Use a 1px floor to keep zero-sized repetitions finite (Grid 7.2.3.2).
++                    pattern_size += std::max(1_px, track_fixed_size(track, available, definite)).value();
+                 }
+                 const double per_repetition =
+                     pattern_size + static_cast<double>(auto_segment->pattern.size()) * gap.value();
+@@ -414,8 +416,9 @@ namespace litehtml
+                     count = max_grid_tracks;
+                 } else
+                 {
++                    // N occupied tracks consume N-1 gutters, including the fixed tracks.
+                     const double numerator = available.value() + gap.value() - fixed_size -
+-                                             (static_cast<double>(fixed_tracks) - 1) * gap.value();
++                                             static_cast<double>(fixed_tracks) * gap.value();
+                     const auto   quotient  = static_cast<long long>(std::floor(numerator / per_repetition));
+                     count                  = quotient < 1 ? 1 : static_cast<size_t>(quotient);
+                     if(count > max_grid_tracks)
+@@ -582,7 +585,8 @@ namespace litehtml
+                 return false;
+             }
+         }
+-        if((!has_number && name.empty()) || (has_number && number == 0) || (has_span && number < 0))
++        if((!has_number && name.empty()) || (has_number && number == 0) || (has_span && number < 0) ||
++           (has_span && tokens.front().ident() != "span" && tokens.back().ident() != "span"))
+         {
+             return false;
+         }
+diff --git a/src/flex_item.cpp b/src/flex_item.cpp
+index 2cd0d5c..62b7c12 100644
+--- a/src/flex_item.cpp
++++ b/src/flex_item.cpp
+@@ -301,15 +301,15 @@ void litehtml::flex_item_row_direction::direction_specific_init(const litehtml::
+         case flex_basis_auto:
+             base_size = width_value(width) + el->render_offset_width();
+             break;
+-        case flex_basis_fit_content:
+         case flex_basis_content:
+-            base_size = std::min(el->get_intrinsic_max_size().width, self_size.render_width.value);
+-            break;
++        case flex_basis_fit_content:
+         case flex_basis_min_content:
+-            base_size = el->get_intrinsic_min_size().width;
+-            break;
+         case flex_basis_max_content:
+-            base_size = el->get_intrinsic_max_size().width;
++            // Determine the base before applying min/max constraints (Flexbox 9.2).
++            // Only fit-content takes the available inline size as a limit.
++            base_size = width_value(css_length::predef_value(predef == flex_basis_content ? flex_basis_max_content
++                                                                                         : predef)) +
++                        el->render_offset_width();
+             break;
+         default:
+             base_size = min_size;
+@@ -326,7 +326,11 @@ void litehtml::flex_item_row_direction::direction_specific_init(const litehtml::
+         base_size = el->css().get_flex_basis().calc_percent(self_size.render_width) + el->render_offset_width();
+     }
+ 
+-    scaled_flex_shrink_factor = (base_size - el->render_offset_width()) * pixel_t(shrink);
++    // A border-box basis still distributes negative space by its inner size.
++    base_size = std::max(base_size, el->content_offset_width());
++    min_size = std::max(min_size, el->content_offset_width());
++    if(!max_size.is_default() && pixel_t(max_size) < min_size) max_size = min_size;
++    scaled_flex_shrink_factor = (base_size - el->content_offset_width()) * pixel_t(shrink);
+ }
+ 
+ void litehtml::flex_item_row_direction::apply_main_auto_margins()
+diff --git a/src/render_flex.cpp b/src/render_flex.cpp
+index 8ffd0dc..07f3f16 100644
+--- a/src/render_flex.cpp
++++ b/src/render_flex.cpp
+@@ -8,11 +8,6 @@ namespace
+ {
+     using litehtml::operator""_px;
+ 
+-    bool may_have_gap(const litehtml::css_length& gap)
+-    {
+-        return gap.calc_percent(0_px) != 0_px || gap.has_nonzero_percentage();
+-    }
+-
+     litehtml::pixel_t static_main_position(litehtml::flex_justify_content justify, litehtml::pixel_t free_space,
+                                            bool reverse, bool logical_reverse, bool is_row)
+     {
+@@ -704,7 +699,7 @@ void litehtml::render_item_flex::calc_intrinsic_size()
+ {
+     bool is_row_direction = is_one_of(css().get_flex_direction(), flex_direction_row, flex_direction_row_reverse);
+     const auto& main_gap  = is_row_direction ? css().get_column_gap() : css().get_row_gap();
+-    bool   wraps = may_have_gap(main_gap) && css().get_flex_wrap() != flex_wrap_nowrap &&
++    bool   wraps = css().get_flex_wrap() != flex_wrap_nowrap &&
+                    (is_row_direction || !css().get_height().is_predefined() || !css().get_max_height().is_predefined());
+     size_t item_count = 0;
+ 
+@@ -769,6 +764,28 @@ void litehtml::render_item_flex::calc_intrinsic_size()
+                 child_max.width = std::max(child_max.width, el->get_intrinsic_min_size().width);
+             }
+         }
++        if(is_row_direction && !basis.is_predefined() && !basis.has_percentage() && !intrinsic_width)
++        {
++            // A non-growing item cannot contribute more than its flex base to the
++            // max-content width. A non-shrinking item needs its base on a single line.
++            auto size = std::max(basis.calc_percent(0_px), el->box_sizing_width()) + el->render_offset_width();
++            if(!el->css().get_max_width().is_predefined() && !el->css().get_max_width().has_percentage())
++                size = std::min(size, el->css().get_max_width().calc_percent(0_px) + el->render_offset_width());
++            if(!el->css().get_min_width().is_predefined() && !el->css().get_min_width().has_percentage())
++                size = std::max(size, el->css().get_min_width().calc_percent(0_px) + el->render_offset_width());
++            else if(el->css().get_min_width().is_auto_or_none() && !is_scrollable_overflow(el->css().get_overflow_x()))
++                size = std::max(size, std::min(child_min.width, el->get_intrinsic_min_size().width));
++            if(el->css().get_flex_grow() == 0)
++            {
++                child_max.width = std::min(child_max.width, size);
++                child_min.width = std::min(child_min.width, size);
++            }
++            if(!wraps && el->css().get_flex_shrink() == 0)
++            {
++                child_min.width = std::max(child_min.width, size);
++                child_max.width = std::max(child_max.width, size);
++            }
++        }
+         if(!el->css().get_height().is_predefined())
+         {
+             child_min.height = child_max.height =
+diff --git a/src/render_grid.cpp b/src/render_grid.cpp
+index 5d32d0e..26e90a3 100644
+--- a/src/render_grid.cpp
++++ b/src/render_grid.cpp
+@@ -71,8 +71,15 @@ namespace litehtml
+             grid_track_size definition;
+             pixel_t         size;
+             pixel_t         target;
++            bool            collapsed = false;
+         };
+ 
++        int visible_tracks(const std::vector<track_state>& tracks)
++        {
++            return static_cast<int>(std::count_if(tracks.begin(), tracks.end(),
++                                                  [](const auto& track) { return !track.collapsed; }));
++        }
++
+         pixel_t breadth_length(const grid_breadth& breadth, pixel_t available, bool definite)
+         {
+             if((breadth.type != grid_breadth_type::length && breadth.type != grid_breadth_type::fit_content) ||
+@@ -110,13 +117,12 @@ namespace litehtml
+ 
+         void add_contribution(std::vector<track_state>& tracks, int first, int last, pixel_t contribution, pixel_t gap,
+                               pixel_t available, bool definite, bool max_content_only = false,
+-                              bool max_intrinsic = false, bool skip_automatic_minimum = false)
++                              bool skip_automatic_minimum = false)
+         {
+             const auto eligible = [&](const grid_track_size& definition) {
+                 const auto type = definition.min.type;
+                 return (type != grid_breadth_type::length || (definition.min.length.has_percentage() && !definite)) &&
+                        (!max_content_only || type == grid_breadth_type::max_content) &&
+-                       (!max_intrinsic || definition.max.type != grid_breadth_type::min_content) &&
+                        (!skip_automatic_minimum || type != grid_breadth_type::automatic);
+             };
+             for(int iteration = first; iteration < last; ++iteration)
+@@ -128,8 +134,7 @@ namespace litehtml
+                     auto& track  = tracks[static_cast<size_t>(index)];
+                     current     += track.size;
+                     bool capped  = track.definition.min.type == grid_breadth_type::automatic &&
+-                                   (track.definition.max.type == grid_breadth_type::length ||
+-                                    (max_intrinsic && track.definition.max.type == grid_breadth_type::fit_content)) &&
++                                   track.definition.max.type == grid_breadth_type::length &&
+                                    (!track.definition.max.length.has_percentage() || definite) &&
+                                    track.size >= breadth_length(track.definition.max, available, definite);
+                     if(eligible(track.definition) && !capped)
+@@ -151,8 +156,7 @@ namespace litehtml
+                         continue;
+                     }
+                     if(type == grid_breadth_type::automatic &&
+-                       (track.definition.max.type == grid_breadth_type::length ||
+-                        (max_intrinsic && track.definition.max.type == grid_breadth_type::fit_content)) &&
++                       track.definition.max.type == grid_breadth_type::length &&
+                        (!track.definition.max.length.has_percentage() || definite))
+                     {
+                         auto limit = breadth_length(track.definition.max, available, definite);
+@@ -165,6 +169,58 @@ namespace litehtml
+             }
+         }
+ 
++        // Grid 6.6 and 12.5 distinguish a grid item's minimum contribution from
++        // its min-content contribution. Explicit intrinsic tracks still need the
++        // latter, even when a scroll container has a zero automatic minimum.
++        void add_minimum(std::vector<track_state>& tracks, int first, int last, const render_item& item,
++                         pixel_t intrinsic, pixel_t gap, pixel_t available, bool definite, bool horizontal,
++                         bool spans_fraction)
++        {
++            const auto& style = item.css();
++            const auto& preferred = horizontal ? style.get_width() : style.get_height();
++            const auto& minimum = horizontal ? style.get_min_width() : style.get_min_height();
++            auto least = intrinsic;
++            if((preferred.is_auto_or_none() || preferred.has_percentage() || preferred.is_stretch_sizing()) &&
++               !is_one_of(style.get_display(), display_table, display_inline_table))
++            {
++                const auto outside = horizontal ? item.content_offset_width() : item.content_offset_height();
++                const auto inside = horizontal ? item.box_sizing_width() : item.box_sizing_height();
++                if(!minimum.is_predefined())
++                {
++                    // Percentages depending on this area are cyclic during intrinsic sizing.
++                    least = std::min(intrinsic, outside + std::max(0_px, minimum.calc_percent(0_px) - inside));
++                } else if(minimum.is_auto_or_none())
++                {
++                    const bool scroll = is_scrollable_overflow(horizontal ? style.get_overflow_x() : style.get_overflow_y());
++                    if(scroll || spans_fraction) least = outside;
++                }
++            }
++            if(last - first > 1 && !spans_fraction && least > 0_px)
++            {
++                for(int pass = first; pass < last; ++pass)
++                {
++                    int count = 0;
++                    auto remaining = least - gap * (last - first - 1);
++                    for(int index = first; index < last; ++index)
++                    {
++                        const auto& track = tracks[static_cast<size_t>(index)];
++                        remaining -= track.size;
++                        if(track.definition.min.type == grid_breadth_type::automatic && track.target > track.size) ++count;
++                    }
++                    if(count == 0 || remaining <= 0_px) break;
++                    for(int index = first; index < last; ++index)
++                    {
++                        auto& track = tracks[static_cast<size_t>(index)];
++                        if(track.definition.min.type == grid_breadth_type::automatic && track.target > track.size)
++                            track.size = std::min(track.target, track.size + remaining / count);
++                    }
++                }
++            }
++            add_contribution(tracks, first, last, least, gap, available, definite);
++            if(intrinsic > least && !spans_fraction)
++                add_contribution(tracks, first, last, intrinsic, gap, available, definite, false, true);
++        }
++
+         void add_max_contribution(std::vector<track_state>& tracks, int first, int last, pixel_t contribution,
+                                   pixel_t gap, pixel_t available, bool definite, bool max_content_only)
+         {
+@@ -214,8 +270,65 @@ namespace litehtml
+             }
+         }
+ 
++        struct track_contribution
++        {
++            const render_item* item;
++            int first, last;
++            pixel_t minimum, maximum;
++        };
++
++        bool crosses_fraction(const std::vector<track_state>& tracks, const track_contribution& entry)
++        {
++            return std::any_of(tracks.begin() + entry.first, tracks.begin() + entry.last, [](const auto& track) {
++                return track.definition.max.type == grid_breadth_type::fraction;
++            });
++        }
++
++        void size_intrinsic_tracks(std::vector<track_state>& tracks, std::vector<track_contribution>& items,
++                                   pixel_t gap, pixel_t available, bool definite, bool horizontal)
++        {
++            // Grid 12.5 sizes single-track items first, then increasing spans.
++            // A wider item may use up the growth limits of shorter spans before
++            // the tracks grow beyond them. A flexible span grows its fr tracks.
++            const auto shorter = [](const auto& a, const auto& b) { return a.last - a.first < b.last - b.first; };
++            if(!std::is_sorted(items.begin(), items.end(), shorter)) std::stable_sort(items.begin(), items.end(), shorter);
++            for(const auto& entry : items)
++            {
++                const auto first = entry.first, last = entry.last;
++                const bool spans_fraction = last - first > 1 && crosses_fraction(tracks, entry);
++                add_minimum(tracks, first, last, *entry.item, entry.minimum, gap, available, definite, horizontal,
++                            spans_fraction);
++                if(spans_fraction) continue;
++                add_contribution(tracks, first, last, entry.maximum, gap, available, definite, true);
++                add_max_contribution(tracks, first, last, entry.minimum, gap, available, definite, false);
++                add_max_contribution(tracks, first, last, entry.maximum, gap, available, definite, true);
++            }
++        }
++
++        // Grid 12.7 uses the item's max-content size as the space to fill for
++        // each flexible span when the grid's own size is indefinite.
++        pixel_t intrinsic_fraction(const std::vector<track_state>& tracks, const std::vector<track_contribution>& items,
++                                   pixel_t gap)
++        {
++            pixel_t fraction = 0_px;
++            for(const auto& entry : items)
++            {
++                auto space = entry.maximum - gap * (entry.last - entry.first - 1);
++                float factors = 0;
++                for(int index = entry.first; index < entry.last; ++index)
++                {
++                    const auto& track = tracks[static_cast<size_t>(index)];
++                    if(track.definition.max.type == grid_breadth_type::fraction)
++                        factors += track.definition.max.fraction;
++                    else space -= std::max(track.size, track.target);
++                }
++                if(factors > 0) fraction = std::max(fraction, space / std::max(1.0f, factors));
++            }
++            return fraction;
++        }
++
+         void finish_tracks(std::vector<track_state>& tracks, pixel_t available, pixel_t gap, bool definite,
+-                           bool stretch)
++                           bool stretch, pixel_t intrinsic_fraction = 0_px)
+         {
+             if(tracks.empty())
+             {
+@@ -223,7 +336,7 @@ namespace litehtml
+             }
+             if(!definite)
+             {
+-                float fraction_size = 0;
++                float fraction_size = intrinsic_fraction.value();
+                 for(auto& track : tracks)
+                 {
+                     track.size = std::max(track.size, track.target);
+@@ -234,7 +347,7 @@ namespace litehtml
+                     } else if(track.definition.max.type == grid_breadth_type::fraction &&
+                               track.definition.max.fraction > 0)
+                     {
+-                        fraction_size = std::max(fraction_size, track.size.value() / track.definition.max.fraction);
++                        fraction_size = std::max(fraction_size, track.size.value() / std::max(1.0f, track.definition.max.fraction));
+                     }
+                 }
+                 for(auto& track : tracks)
+@@ -246,7 +359,7 @@ namespace litehtml
+                 }
+                 return;
+             }
+-            auto                 space     = std::max(0_px, available - gap * static_cast<int>(tracks.size() - 1));
++            auto                 space     = std::max(0_px, available - gap * std::max(0, visible_tracks(tracks) - 1));
+             pixel_t              remaining = space;
+             std::vector<pixel_t> limits;
+             for(const auto& track : tracks)
+@@ -312,17 +425,15 @@ namespace litehtml
+ 
+         pixel_t track_extent(const std::vector<track_state>& tracks, int first, int last, pixel_t gap)
+         {
+-            pixel_t extent = gap * std::max(0, last - first - 1);
++            int visible = 0;
++            pixel_t extent = 0_px;
+             for(int index = first; index < last; ++index)
+             {
+-                extent += tracks[static_cast<size_t>(index)].size;
++                const auto& track = tracks[static_cast<size_t>(index)];
++                extent += track.size;
++                if(!track.collapsed) ++visible;
+             }
+-            return extent;
+-        }
+-
+-        pixel_t track_position(const std::vector<track_state>& tracks, int index, pixel_t gap)
+-        {
+-            return track_extent(tracks, 0, index, gap) + (index > 0 ? gap : 0_px);
++            return extent + gap * std::max(0, visible - 1);
+         }
+ 
+         std::pair<pixel_t, pixel_t> align_tracks(pixel_t free_space, size_t count, pixel_t gap, int alignment)
+@@ -389,6 +500,7 @@ namespace litehtml
+                     tracks[static_cast<size_t>(track_index)].definition = zero_track;
+                     tracks[static_cast<size_t>(track_index)].size       = 0_px;
+                     tracks[static_cast<size_t>(track_index)].target     = 0_px;
++                    tracks[static_cast<size_t>(track_index)].collapsed  = true;
+                 }
+             }
+         }
+@@ -460,82 +572,19 @@ namespace litehtml
+             trim_grid_edges(children, areas, bounds, css());
+             auto min_tracks = make_tracks(css().get_grid_template_columns(), css().get_grid_auto_column_pattern(),
+                                           bounds.column_start, bounds.column_end, 0_px, false);
+-            auto max_tracks = min_tracks;
+-            // Percentages resolve against zero for intrinsic contributions.
+             const auto gap = css().get_column_gap().calc_percent(0_px);
++            std::vector<track_contribution> columns;
++            columns.reserve(children.size());
+             for(size_t index = 0; index < children.size(); ++index)
+             {
+-                int first = areas[index].column_start - bounds.column_start;
+-                int last  = areas[index].column_end - bounds.column_start;
+-                add_contribution(min_tracks, first, last, children[index]->get_intrinsic_min_size().width, gap, 0_px,
+-                                 false);
+-                add_contribution(min_tracks, first, last, children[index]->get_intrinsic_max_size().width, gap, 0_px,
+-                                 false, true);
+-                add_contribution(max_tracks, first, last, children[index]->get_intrinsic_min_size().width, gap, 0_px,
+-                                 false);
+-                add_contribution(max_tracks, first, last, children[index]->get_intrinsic_max_size().width, gap, 0_px,
+-                                 false, false, true);
+-            }
+-            for(size_t index = 0; index < children.size(); ++index)
+-            {
+-                int first = areas[index].column_start - bounds.column_start;
+-                int last  = areas[index].column_end - bounds.column_start;
+-                add_max_contribution(max_tracks, first, last, children[index]->get_intrinsic_min_size().width, gap,
+-                                     0_px, false, false);
+-                add_max_contribution(max_tracks, first, last, children[index]->get_intrinsic_max_size().width, gap,
+-                                     0_px, false, true);
+-            }
+-            // CSS Grid 12.7: flexible tracks are not sized from the raw intrinsic contributions. When the
+-            // free space is indefinite, the used flex fraction is the maximum of the "find the size of an fr"
+-            // results for every item crossing a flexible track, with the item's max-content contribution as
+-            // the space to fill.
+-            std::vector<pixel_t> flex_fraction(max_tracks.size(), 0_px);
+-            for(size_t index = 0; index < children.size(); ++index)
+-            {
+-                const int first      = areas[index].column_start - bounds.column_start;
+-                const int last       = areas[index].column_end - bounds.column_start;
+-                float     factor_sum = 0;
+-                // The space to fill is the item's max-content contribution; the base sizes of the
+-                // non-flexible tracks and the gaps between the spanned tracks are taken out of it.
+-                pixel_t inflexible = gap * std::max(0, last - first - 1);
+-                for(int track = first; track < last; ++track)
+-                {
+-                    const auto& definition = max_tracks[static_cast<size_t>(track)].definition;
+-                    if(definition.max.type == grid_breadth_type::fraction)
+-                    {
+-                        factor_sum += definition.max.fraction;
+-                    } else
+-                    {
+-                        inflexible += max_tracks[static_cast<size_t>(track)].size;
+-                    }
+-                }
+-                if(factor_sum <= 0)
+-                {
+-                    continue;
+-                }
+-                // "find the size of an fr": a flex factor sum below 1 is treated as 1.
+-                const auto space = std::max(0_px, children[index]->get_intrinsic_max_size().width - inflexible);
+-                const auto fr    = space / std::max(1.0f, factor_sum);
+-                for(int track = first; track < last; ++track)
+-                {
+-                    const auto& definition = max_tracks[static_cast<size_t>(track)].definition;
+-                    if(definition.max.type == grid_breadth_type::fraction)
+-                    {
+-                        auto& fraction = flex_fraction[static_cast<size_t>(track)];
+-                        fraction       = std::max(fraction, fr);
+-                    }
+-                }
++                const auto& item = children[index];
++                columns.push_back({item.get(), areas[index].column_start - bounds.column_start,
++                                   areas[index].column_end - bounds.column_start, item->get_intrinsic_min_size().width,
++                                   item->get_intrinsic_max_size().width});
+             }
+-            for(size_t index = 0; index < max_tracks.size(); ++index)
+-            {
+-                const auto& definition = max_tracks[index].definition;
+-                if(definition.max.type == grid_breadth_type::fraction)
+-                {
+-                    max_tracks[index].target =
+-                        std::max(max_tracks[index].target, flex_fraction[index] * definition.max.fraction);
+-                }
+-            }
+-            finish_tracks(max_tracks, 0_px, gap, false, false);
++            size_intrinsic_tracks(min_tracks, columns, gap, 0_px, false, true);
++            auto max_tracks = min_tracks;
++            finish_tracks(max_tracks, 0_px, gap, false, false, intrinsic_fraction(max_tracks, columns, gap));
+             m_intrinsic_min_size.width = track_extent(min_tracks, 0, static_cast<int>(min_tracks.size()), gap);
+             m_intrinsic_max_size.width = track_extent(max_tracks, 0, static_cast<int>(max_tracks.size()), gap);
+         }
+@@ -579,17 +628,6 @@ namespace litehtml
+         bool       definite_height = self_size.height.type != containing_block_context::cbc_value_type_auto &&
+                                      self_size.height.type != containing_block_context::cbc_value_type_none;
+         pixel_t    height = definite_height ? std::max(0_px, self_size.height.value - box_sizing_height()) : 0_px;
+-        // An auto height is still clamped by min-height before align-content/align-items are applied, so the
+-        // space added by min-height has to be distributed over the rows. Otherwise align-items: center/end
+-        // inside a min-height grid container behaves like start. The height stays indefinite: min-height is
+-        // not a percentage base for row gaps and percentage sized rows.
+-        pixel_t stretch_height = height;
+-        bool    stretch_rows   = definite_height;
+-        if(!definite_height && self_size.min_height.type == containing_block_context::cbc_value_type_absolute)
+-        {
+-            stretch_height = std::max(height, self_size.min_height.value);
+-            stretch_rows   = true;
+-        }
+         const bool intrinsic_height_constraint =
+             css().get_min_height().is_intrinsic_sizing() || css().get_max_height().is_intrinsic_sizing();
+         if(definite_height && intrinsic_height_constraint &&
+@@ -690,13 +728,8 @@ namespace litehtml
+         }
+         collapse_empty_tracks(columns, column_repeat, areas, bounds.column_start, true);
+         collapse_empty_tracks(rows, row_repeat, areas, bounds.row_start, false);
+-        struct column_contribution
+-        {
+-            std::shared_ptr<render_item> item;
+-            int                          first;
+-            int                          last;
+-        };
+-        std::vector<column_contribution> column_items;
++        std::vector<track_contribution> column_items;
++        column_items.reserve(children.size());
+         std::function<void(const std::shared_ptr<render_item>&, int, int, int, const grid_track_list&, int, bool)>
+             collect_column_items;
+         collect_column_items = [&](const std::shared_ptr<render_item>& item, int first, int last, int row_span,
+@@ -746,7 +779,8 @@ namespace litehtml
+                     return;
+                 }
+             }
+-            column_items.push_back({item, first, last});
++            column_items.push_back({item.get(), first, last, item->get_intrinsic_min_size().width,
++                                    item->get_intrinsic_max_size().width});
+         };
+         if(!subgrid_columns)
+         {
+@@ -758,24 +792,7 @@ namespace litehtml
+                                      -bounds.column_start, false);
+             }
+         }
+-        for(const auto& contribution : column_items)
+-        {
+-            int first = contribution.first;
+-            int last  = contribution.last;
+-            add_contribution(columns, first, last, contribution.item->get_intrinsic_min_size().width, column_gap, width,
+-                             true);
+-            add_contribution(columns, first, last, contribution.item->get_intrinsic_max_size().width, column_gap, width,
+-                             true, true);
+-        }
+-        for(const auto& contribution : column_items)
+-        {
+-            int first = contribution.first;
+-            int last  = contribution.last;
+-            add_max_contribution(columns, first, last, contribution.item->get_intrinsic_min_size().width, column_gap,
+-                                 width, true, false);
+-            add_max_contribution(columns, first, last, contribution.item->get_intrinsic_max_size().width, column_gap,
+-                                 width, true, true);
+-        }
++        size_intrinsic_tracks(columns, column_items, column_gap, width, true, true);
+         auto justify = css().get_flex_justify_content();
+         if(!subgrid_columns)
+         {
+@@ -816,8 +833,34 @@ namespace litehtml
+                                  false);
+             });
+         };
+-        std::function<void(const std::shared_ptr<render_item>&, int, int, pixel_t)> add_row_item;
+-        add_row_item = [&](const std::shared_ptr<render_item>& item, int first, int last, pixel_t automatic_minimum) {
++        // Use the same inline size when measuring a row and placing its items.
++        // A non-stretched box may wrap at its own fit-content width.
++        auto size_inline = [&](const std::shared_ptr<render_item>& item, pixel_t area, containing_block_context& context) {
++            const auto& style = item->css();
++            if(!item->is_subgrid(true) && (item->src_el()->is_replaced() || !style.get_width().is_auto_or_none())) return;
++            auto align = style.get_grid_justify_self();
++            if(align == flex_align_items_auto) align = css().get_grid_justify_items();
++            const auto& margins = style.get_margins();
++            const bool automatic = (margins.left.is_predefined() && !item->trimmed(trim_left)) ||
++                                   (margins.right.is_predefined() && !item->trimmed(trim_right));
++            const bool stretch = !automatic && is_one_of(align, flex_align_items_normal, flex_align_items_stretch);
++            const bool table = is_one_of(style.get_display(), display_table, display_inline_table);
++            const bool force = table || item->src_el()->tag() == _button_ ||
++                               (style.get_aspect_ratio() > 0 && align == flex_align_items_stretch);
++            if(!item->is_subgrid(true))
++            {
++                if(stretch && !force) return;
++                if(!stretch) area = std::max(item->get_intrinsic_min_size().width,
++                                             std::min(area, item->get_intrinsic_max_size().width));
++            }
++            context.width.value = std::max(0_px, area - item->render_offset_width());
++            context.render_width.value = context.width.value;
++            context.size_mode |= containing_block_context::size_mode_exact_width;
++        };
++        std::vector<track_contribution> row_items;
++        row_items.reserve(children.size());
++        std::function<void(const std::shared_ptr<render_item>&, int, int)> add_row_item;
++        add_row_item = [&](const std::shared_ptr<render_item>& item, int first, int last) {
+             if(const auto* nested_areas = item->subgrid_row_areas())
+             {
+                 size_t nested_index = 0;
+@@ -832,39 +875,14 @@ namespace litehtml
+                         break;
+                     }
+                     const auto& nested_area = (*nested_areas)[nested_index++];
+-                    add_row_item(child, first + nested_area.row_start, first + nested_area.row_end, 0_px);
++                    add_row_item(child, first + nested_area.row_start, first + nested_area.row_end);
+                 }
+                 if(nested_index == nested_areas->size())
+                 {
+                     return;
+                 }
+             }
+-            const auto  contribution = std::max(item->height(), automatic_minimum);
+-            const auto& item_css     = item->css();
+-            // An auto-height item with a definite min-height contributes that as its minimum; its content only
+-            // counts towards the track's max-content size.
+-            const auto& min_height  = item_css.get_min_height();
+-            const bool  own_minimum = !min_height.is_auto_or_none() && !min_height.has_percentage() &&
+-                                     !min_height.is_intrinsic_sizing() && item_css.get_height().is_auto_or_none() &&
+-                                     !is_one_of(item_css.get_display(), display_table, display_inline_table);
+-            if(own_minimum && contribution > item->content_offset_height())
+-            {
+-                const auto least = std::max(0_px, pixel_t(min_height.val()) - item->box_sizing_height()) +
+-                                   item->content_offset_height();
+-                add_contribution(rows, first, last, std::min(least, contribution), row_gap, height, definite_height);
+-                add_contribution(rows, first, last, contribution, row_gap, height, definite_height, false, false, true);
+-            } else if(is_scrollable_overflow(item_css.get_overflow_y()) && item_css.get_height().is_auto_or_none() &&
+-                      item_css.get_min_height().is_auto_or_none() &&
+-                      !is_one_of(item_css.get_display(), display_table, display_inline_table))
+-            {
+-                // The automatic minimum does not include scrollable content, but intrinsic tracks still see it.
+-                add_contribution(rows, first, last, item->content_offset_height(), row_gap, height, definite_height);
+-                add_contribution(rows, first, last, contribution, row_gap, height, definite_height, false, false, true);
+-            } else
+-            {
+-                add_contribution(rows, first, last, contribution, row_gap, height, definite_height);
+-            }
+-            add_max_contribution(rows, first, last, contribution, row_gap, height, definite_height, false);
++            row_items.push_back({item.get(), first, last, item->height(), item->height()});
+         };
+         for(size_t index = 0; index < children.size(); ++index)
+         {
+@@ -872,46 +890,57 @@ namespace litehtml
+             int  last       = areas[index].column_end - bounds.column_start;
+             auto area_width = track_extent(columns, first, last, column_gap);
+             set_child_axes(index);
+-            pixel_t automatic_minimum = 0_px;
+-            if(intrinsic_height_constraint && children[index]->css().get_height().has_percentage() &&
+-               children[index]->css().get_min_height().is_auto_or_none() &&
+-               !is_scrollable_overflow(children[index]->css().get_overflow_y()))
+-            {
+-                formatting_context measure_ctx = *fmt_ctx;
+-                children[index]->render(
+-                    0_px, 0_px, self_size.new_width(area_width, containing_block_context::size_mode_ignore_css_height),
+-                    &measure_ctx);
+-                automatic_minimum = children[index]->height();
+-            }
+-            children[index]->render(0_px, 0_px, self_size.new_width(area_width), fmt_ctx);
++            // During track sizing a percentage height depends on the as-yet
++            // unknown grid area. Resolve it only on the final placement pass.
++            auto measurement = self_size.new_width(area_width);
++            measurement.height.type = containing_block_context::cbc_value_type_auto;
++            children[index]->calc_outlines(area_width);
++            size_inline(children[index], area_width, measurement);
++            children[index]->render(0_px, 0_px, measurement, fmt_ctx);
+             if(!subgrid_rows)
+-            {
+                 add_row_item(children[index], areas[index].row_start - bounds.row_start,
+-                             areas[index].row_end - bounds.row_start, automatic_minimum);
+-            }
++                             areas[index].row_end - bounds.row_start);
+         }
+         auto align = css().get_flex_align_content();
+         if(!subgrid_rows)
+         {
+-            if(stretch_rows && !definite_height)
++            size_intrinsic_tracks(rows, row_items, row_gap, height, definite_height, false);
++            const bool stretch = is_one_of(align, flex_align_content_normal, flex_align_content_stretch);
++            if(definite_height)
++                finish_tracks(rows, height, row_gap, true, stretch);
++            else
+             {
+-                // An auto height with a definite min-height is sized by its content: the min-height is a
+-                // minimum, not the available space for intrinsic track sizing. Scroll containers have a
+-                // zero automatic minimum, so their base size can stay below the growth limit and the
+-                // content row would collapse when the min-height is used as the available space.
+-                for(auto& track : rows)
++                const auto fraction = intrinsic_fraction(rows, row_items, row_gap);
++                const bool resolve_again = std::any_of(rows.begin(), rows.end(), [](const auto& track) {
++                    return track.definition.max.type == grid_breadth_type::fraction ||
++                           track.definition.min.length.has_percentage() || track.definition.max.length.has_percentage();
++                });
++                std::vector<track_state> bases;
++                if(resolve_again) bases = rows;
++                finish_tracks(rows, 0_px, row_gap, false, false, fraction);
++                height = track_extent(rows, 0, static_cast<int>(rows.size()), row_gap);
++                const auto natural = height;
++                if(self_size.max_height.type == containing_block_context::cbc_value_type_absolute)
++                    height = std::min(height, std::max(0_px, self_size.max_height.value - box_sizing_height()));
++                if(self_size.min_height.type == containing_block_context::cbc_value_type_absolute)
++                    height = std::max(height, self_size.min_height.value - box_sizing_height());
++                row_gap = css().get_row_gap().calc_percent(height);
++                // Once the content box is definite, resolve percentage rows and
++                // distribute fr units using that box, preserving the computed height.
++                if(resolve_again)
+                 {
+-                    track.size = std::max(track.size, track.target);
++                    rows = std::move(bases);
++                    for(auto& track : rows)
++                    {
++                        if(track.definition.min.type == grid_breadth_type::length &&
++                           track.definition.min.length.has_percentage())
++                            track.size = breadth_length(track.definition.min, height, true);
++                    }
+                 }
++                if(resolve_again || height > natural) finish_tracks(rows, height, row_gap, true, stretch);
+             }
+-            finish_tracks(rows, stretch_height, row_gap, stretch_rows,
+-                          is_one_of(align, flex_align_content_normal, flex_align_content_stretch));
+-        }
+-        const auto intrinsic_height = track_extent(rows, 0, static_cast<int>(rows.size()), row_gap);
+-        if(!definite_height && css().get_row_gap().has_percentage())
+-        {
+-            row_gap = css().get_row_gap().calc_percent(intrinsic_height);
+         }
++        const auto intrinsic_height = subgrid_rows ? track_extent(rows, 0, static_cast<int>(rows.size()), row_gap) : height;
+         int justify_mode = 0;
+         if(is_one_of(justify, flex_justify_content_end, flex_justify_content_flex_end) ||
+            (justify == flex_justify_content_right && !rtl) || (justify == flex_justify_content_left && rtl))
+@@ -949,11 +978,10 @@ namespace litehtml
+         }
+         const auto column_alignment = align_tracks(
+             subgrid_columns ? 0_px : width - track_extent(columns, 0, static_cast<int>(columns.size()), column_gap),
+-            columns.size(), column_gap, justify_mode);
++            visible_tracks(columns), column_gap, justify_mode);
+         const auto row_alignment = align_tracks(
+-            definite_height && !subgrid_rows ? height - track_extent(rows, 0, static_cast<int>(rows.size()), row_gap)
+-                                             : 0_px,
+-            rows.size(), row_gap, align_mode);
++            subgrid_rows ? 0_px : height - track_extent(rows, 0, static_cast<int>(rows.size()), row_gap),
++            visible_tracks(rows), row_gap, align_mode);
+         column_gap               = column_alignment.second;
+         row_gap                  = row_alignment.second;
+         auto positioned_geometry = [](const std::vector<track_state>& tracks, grid_track_list names,
+@@ -965,11 +993,17 @@ namespace litehtml
+             axis.starts.resize(tracks.size() + 1, offset);
+             axis.ends.resize(tracks.size() + 1, offset);
+             auto cursor = offset;
++            bool has_track = false;
+             for(size_t index = 0; index < tracks.size(); ++index)
+             {
++                if(!tracks[index].collapsed)
++                {
++                    if(has_track) cursor += gap;
++                    has_track = true;
++                }
+                 axis.starts[index]   = cursor;
+-                axis.ends[index + 1] = cursor + tracks[index].size;
+-                cursor               = axis.ends[index + 1] + gap;
++                cursor              += tracks[index].size;
++                axis.ends[index + 1] = cursor;
+             }
+             axis.starts.back() = axis.ends.back();
+             return axis;
+@@ -982,11 +1016,15 @@ namespace litehtml
+         {
+             int  col            = areas[index].column_start - bounds.column_start;
+             int  row            = areas[index].row_start - bounds.row_start;
+-            auto area_width     = track_extent(columns, col, areas[index].column_end - bounds.column_start, column_gap);
+-            auto area_height    = track_extent(rows, row, areas[index].row_end - bounds.row_start, row_gap);
+-            auto inline_start   = column_alignment.first + track_position(columns, col, column_gap);
+-            auto left           = rtl ? width - inline_start - area_width : inline_start;
+-            auto top            = row_alignment.first + track_position(rows, row, row_gap);
++            // Reuse the line positions for in-flow items as well. This also
++            // accounts for gaps adjacent to collapsed auto-fit tracks.
++            const auto inline_start = m_positioned_columns->starts[static_cast<size_t>(col)];
++            const auto top          = m_positioned_rows->starts[static_cast<size_t>(row)];
++            const auto column_end   = static_cast<size_t>(areas[index].column_end - bounds.column_start);
++            const auto row_end      = static_cast<size_t>(areas[index].row_end - bounds.row_start);
++            const auto area_width   = m_positioned_columns->ends[column_end] - inline_start;
++            const auto area_height  = m_positioned_rows->ends[row_end] - top;
++            const auto left         = rtl ? width - inline_start - area_width : inline_start;
+             auto context        = self_size.new_width_height(area_width, area_height);
+             context.height.type = containing_block_context::cbc_value_type_absolute;
+             const bool child_subgrid_columns = children[index]->is_subgrid(true);
+@@ -1009,42 +1047,15 @@ namespace litehtml
+             {
+                 vertical = flex_align_items_stretch;
+             }
+-            bool        stretch_width  = is_one_of(horizontal, flex_align_items_normal, flex_align_items_stretch);
+             bool        stretch_height = is_one_of(vertical, flex_align_items_normal, flex_align_items_stretch);
+             const auto& margins        = children[index]->css().get_margins();
+             const bool  auto_left      = margins.left.is_predefined() && !children[index]->trimmed(trim_left);
+             const bool  auto_right     = margins.right.is_predefined() && !children[index]->trimmed(trim_right);
+             const bool  auto_top       = margins.top.is_predefined() && !children[index]->trimmed(trim_top);
+             const bool  auto_bottom    = margins.bottom.is_predefined() && !children[index]->trimmed(trim_bottom);
+-            stretch_width              = stretch_width && !auto_left && !auto_right;
+             stretch_height             = stretch_height && !auto_top && !auto_bottom;
+             children[index]->calc_outlines(area_width);
+-            if(child_subgrid_columns)
+-            {
+-                context.width.value         = std::max(0_px, area_width - children[index]->content_offset_width() +
+-                                                                 children[index]->box_sizing_width());
+-                context.render_width.value  = context.width.value;
+-                context.size_mode          |= containing_block_context::size_mode_exact_width;
+-            }
+-            const bool auto_width = children[index]->css().get_width().is_auto_or_none();
+-            const bool is_table = is_one_of(children[index]->css().get_display(), display_table, display_inline_table);
+-            if(!stretch_width && auto_width && !children[index]->src_el()->is_replaced())
+-            {
+-                auto natural                = std::min(area_width, children[index]->get_intrinsic_max_size().width);
+-                natural                     = std::max(natural, children[index]->get_intrinsic_min_size().width);
+-                context.width.value         = std::max(0_px, natural - children[index]->content_offset_width() +
+-                                                                 children[index]->box_sizing_width());
+-                context.render_width.value  = context.width.value;
+-                context.size_mode          |= containing_block_context::size_mode_exact_width;
+-            } else if(stretch_width && (is_table || children[index]->src_el()->tag() == _button_) && auto_width &&
+-                      !children[index]->src_el()->is_replaced())
+-            {
+-                // Tables and buttons shrink to fit an auto width, so stretch them explicitly.
+-                context.width.value         = std::max(0_px, area_width - children[index]->content_offset_width() +
+-                                                                 children[index]->box_sizing_width());
+-                context.render_width.value  = context.width.value;
+-                context.size_mode          |= containing_block_context::size_mode_exact_width;
+-            }
++            size_inline(children[index], area_width, context);
+             if((child_subgrid_rows || (stretch_height && children[index]->css().get_height().is_auto_or_none())) &&
+                !children[index]->src_el()->is_replaced())
+             {
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index a66b8e2..9681c6e 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -328,12 +328,31 @@ void litehtml::render_item::update_intrinsic_size()
+                     m_intrinsic_min_size.width = m_intrinsic_max_size.width;
+                 }
+             }
+-        } else if(!width.is_intrinsic_sizing() && is_scrollable_overflow(css().get_overflow_x()) &&
++        } else if(!is_grid_item() && !width.is_intrinsic_sizing() && is_scrollable_overflow(css().get_overflow_x()) &&
+                   !is_one_of(css().get_display(), display_table_cell, display_table))
+         {
+             m_intrinsic_min_size.width = content_offset_width();
+         }
+ 
++        // A definite block size transfers through the aspect ratio into the
++        // inline contributions of a non-replaced grid item (Sizing 4, section 4).
++        if(is_grid_item() && !src_el()->is_replaced() && width.is_auto_or_none() && css().get_aspect_ratio() > 0 &&
++           !css().get_height().is_predefined() && !css().get_height().has_percentage())
++        {
++            auto height = css().get_height().calc_percent(0_px);
++            if(!css().get_max_height().is_predefined() && !css().get_max_height().has_percentage())
++                height = std::min(height, css().get_max_height().calc_percent(0_px));
++            if(!css().get_min_height().is_predefined() && !css().get_min_height().has_percentage())
++                height = std::max(height, css().get_min_height().calc_percent(0_px));
++            const auto transferred = std::clamp(std::max(height, box_sizing_height()) * css().get_aspect_ratio(),
++                                                box_sizing_width(), pixel_t(css_length::max_math_pixels)) +
++                                     render_offset_width();
++            if(css().get_min_width().is_auto_or_none() && !is_scrollable_overflow(css().get_overflow_x()))
++                m_intrinsic_min_size.width = std::max(m_intrinsic_min_size.width, transferred);
++            else m_intrinsic_min_size.width = transferred;
++            m_intrinsic_max_size.width = m_intrinsic_min_size.width;
++        }
++
+         if(!css().get_height().is_predefined() && !css().get_height().has_percentage())
+         {
+             auto h =
+@@ -2991,7 +3010,10 @@ litehtml::containing_block_context litehtml::render_item::calculate_containing_b
+         auto basis = ret.height.value;
+         if(ret.max_height.type != containing_block_context::cbc_value_type_none) basis = std::min(basis, ret.max_height.value);
+         if(ret.min_height.type != containing_block_context::cbc_value_type_none) basis = std::max(basis, ret.min_height.value);
+-        const auto width = std::clamp(basis * ratio, box_sizing_width(), pixel_t(css_length::max_math_pixels));
++        auto width = std::clamp(basis * ratio, box_sizing_width(), pixel_t(css_length::max_math_pixels));
++        if(is_grid_item() && !css().get_height().is_auto_or_none() && css().get_min_width().is_auto_or_none() &&
++           !is_scrollable_overflow(css().get_overflow_x()))
++            width = std::max(width, get_intrinsic_min_size().width - render_offset_width());
+         ret.width = ret.render_width = {width, containing_block_context::cbc_value_type_absolute};
+     }
+     ret.unclamped_render_width = ret.render_width.value;

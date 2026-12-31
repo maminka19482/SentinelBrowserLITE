@@ -1,0 +1,199 @@
+diff --git a/src/el_before_after.cpp b/src/el_before_after.cpp
+index 5942c4f..92d8a3c 100644
+--- a/src/el_before_after.cpp
++++ b/src/el_before_after.cpp
+@@ -1,4 +1,5 @@
+ #include "html.h"
++#include "css_parser.h"
+ #include "el_before_after.h"
+ #include "el_text.h"
+ #include "el_space.h"
+@@ -28,6 +29,7 @@ void litehtml::el_before_after_base::add_style(const style& style)
+         // (including counter() and attr()) must be generated here to preserve the counter order.
+         m_quotes_resolved = false;
+         m_quote_spans.clear();
++        m_attrs.erase("alt");
+         if(!content_property.get<std::string>().empty())
+         {
+             int quote_depth = 0;
+@@ -191,63 +193,32 @@ void litehtml::el_before_after_base::parse_content(const std::string& content, i
+         advance_quote_depth(action, quote_depth);
+     };
+ 
+-    std::string            fnc;
+-    std::string::size_type i = 0;
+-    while(i < content.length() && i != std::string::npos)
++    // Reuse the CSS tokenizer so escaped strings, URLs and nested functions stay intact.
++    const auto tokens = normalize(content, f_componentize | f_remove_whitespace);
++    for(auto it = tokens.begin(); it != tokens.end(); ++it)
+     {
+-        const char chr = content.at(i);
+-        if(chr == '"' || chr == '\'')
++        if(it->ch == '/')
+         {
+-            fnc.clear();
+-            i++;
+-            std::string::size_type pos = content.find(chr, i);
+-            std::string            txt;
+-            if(pos == std::string::npos)
++            if(it + 1 != tokens.end() && (it + 1)->type == STRING)
+             {
+-                txt = content.substr(i);
+-                i   = std::string::npos;
+-            } else
+-            {
+-                txt = content.substr(i, pos - i);
+-                i   = pos + 1;
++                set_attr("alt", (it + 1)->str().c_str());
+             }
+-            add_text(txt);
+-        } else if(chr == '(')
++            break;
++        }
++        if(it->type == STRING)
+         {
+-            i++;
+-            litehtml::trim(fnc);
+-            litehtml::lcase(fnc);
+-            std::string::size_type pos = content.find(')', i);
+-            std::string            params;
+-            if(pos == std::string::npos)
+-            {
+-                params = content.substr(i);
+-                i      = std::string::npos;
+-            } else
+-            {
+-                params = content.substr(i, pos - i);
+-                i      = pos + 1;
+-            }
+-            add_function(fnc, params);
+-            fnc.clear();
+-        } else if(std::isspace(static_cast<unsigned char>(chr)))
++            add_text(it->str());
++        } else if(it->type == IDENT)
+         {
+-            if(!fnc.empty())
+-            {
+-                add_keyword(fnc);
+-                fnc.clear();
+-            }
+-            i++;
+-        } else
++            add_keyword(it->name());
++        } else if(it->type == URL)
+         {
+-            fnc += chr;
+-            i++;
++            add_function("url", it->str());
++        } else if(it->type == CV_FUNCTION)
++        {
++            add_function(lowcase(it->name()), get_repr(it->value, 0, -1, true));
+         }
+     }
+-    if(!fnc.empty())
+-    {
+-        add_keyword(fnc);
+-    }
+ }
+ 
+ void litehtml::el_before_after_base::advance_quote_depth(quote_action action, int& depth)
+@@ -276,7 +247,6 @@ void litehtml::el_before_after_base::add_text(const std::string& txt)
+ void litehtml::el_before_after_base::append_text(elements_list& children, const std::string& txt)
+ {
+     std::string word;
+-    std::string esc;
+ 
+     const auto append = [&](const element::ptr& el) {
+         el->parent(shared_from_this());
+@@ -285,43 +255,21 @@ void litehtml::el_before_after_base::append_text(elements_list& children, const
+ 
+     for(auto chr : txt)
+     {
+-        if(chr == '\\' || (!esc.empty() && esc.length() < 5 &&
+-                           ((chr >= '0' && chr <= '9') || (chr >= 'A' && chr <= 'Z') || (chr >= 'a' && chr <= 'z'))))
++        if(isspace(static_cast<unsigned char>(chr)))
+         {
+-            if(!esc.empty() && chr == '\\')
++            if(!word.empty())
+             {
+-                word += convert_escape(esc.c_str() + 1);
+-                esc.clear();
++                append(std::make_shared<el_text>(word.c_str(), get_document()));
++                word.clear();
+             }
+-            esc += chr;
++            word += chr;
++            append(std::make_shared<el_space>(word.c_str(), get_document()));
++            word.clear();
+         } else
+         {
+-            if(!esc.empty())
+-            {
+-                word += convert_escape(esc.c_str() + 1);
+-                esc.clear();
+-            }
+-            if(isspace(static_cast<unsigned char>(chr)))
+-            {
+-                if(!word.empty())
+-                {
+-                    append(std::make_shared<el_text>(word.c_str(), get_document()));
+-                    word.clear();
+-                }
+-                word += chr;
+-                append(std::make_shared<el_space>(word.c_str(), get_document()));
+-                word.clear();
+-            } else
+-            {
+-                word += chr;
+-            }
++            word += chr;
+         }
+     }
+-
+-    if(!esc.empty())
+-    {
+-        word += convert_escape(esc.c_str() + 1);
+-    }
+     if(!word.empty())
+     {
+         append(std::make_shared<el_text>(word.c_str(), get_document()));
+diff --git a/src/style.cpp b/src/style.cpp
+index 9ba1e15..cee9d7b 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1858,9 +1858,32 @@ namespace litehtml
+             }
+ 
+         case _content_:
+-            // TODO: parse it properly here
+-            str = get_repr(value, 0, -1, true);
+-            add_parsed_property(name, property_value(str, important));
++            {
++                // https://drafts.csswg.org/css-content-3/#propdef-content
++                // content: normal | none | [ <content-replacement> | <content-list> ] [ / <string> ]?
++                // `value` has all whitespace tokens removed.
++                auto slash = std::find_if(value.begin(), value.end(),
++                                          [](const css_token& tok) { return tok.ch == '/'; });
++                if(slash != value.end())
++                {
++                    if(slash == value.begin() || value.end() - slash != 2 ||
++                       (slash + 1)->type != STRING)
++                    {
++                        break; // invalid alternative text: keep the previous valid declaration
++                    }
++                    if(!std::all_of(value.begin(), slash, [](const css_token& tok) {
++                        return tok.type == STRING || tok.type == URL ||
++                               is_one_of(tok.ident(), "open-quote", "close-quote", "no-open-quote", "no-close-quote") ||
++                               (tok.type == CV_FUNCTION && !tok.value.empty() &&
++                                is_one_of(lowcase(tok.name()), "attr", "counter", "counters", "url"));
++                    }))
++                    {
++                        break;
++                    }
++                }
++                str = get_repr(value, 0, -1, true);
++                add_parsed_property(name, property_value(str, important));
++            }
+             break;
+ 
+         case _quotes_:

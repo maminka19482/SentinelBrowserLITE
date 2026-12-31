@@ -1,0 +1,177 @@
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -22243,6 +22243,11 @@
+     int using_scope_level; /* scope level for OP_dispose_scope (-1 if none) */
+ } BlockEnv;
+ 
++typedef struct JSDeclIndex {
++    uint32_t mask;
++    int slots[];
++} JSDeclIndex;
++
+ typedef struct JSGlobalVar {
+     int cpool_idx; /* if >= 0, index in the constant pool for hoisted
+                       function defintion*/
+@@ -22371,6 +22376,7 @@
+     int global_var_count;
+     int global_var_size;
+     JSGlobalVar *global_vars;
++    JSDeclIndex *declarations; /* globals during parsing, then module bindings */
+ 
+     DynBuf byte_code;
+     int last_opcode_pos; /* -1 if no last opcode */
+@@ -24368,9 +24374,58 @@
+ }
+ 
+ 
++/* Keep the first occurrence, just like the linear searches. Only large
++   scripts allocate this scratch index. Store indices, never pointers into
++   the growable declaration arrays. Module bindings include the imports. */
++static int *declaration_slot(JSFunctionDef *fd, JSAtom name, bool module)
++{
++    JSDeclIndex *index = fd->declarations;
++    uint32_t h = hash32(name), step = 1;
++    for (;;) {
++        int *slot = &index->slots[h & index->mask];
++        if (*slot < 0 || (module ? fd->closure_var[*slot].var_name :
++                          fd->global_vars[*slot].var_name) == name)
++            return slot;
++        h += step++;
++    }
++}
++
++static void index_declarations(JSFunctionDef *fd, bool module)
++{
++    int count = module ? fd->closure_var_count : fd->global_var_count;
++    int i = count - 1;
++    JSDeclIndex *index = fd->declarations;
++    if (count < 64 || (!index && !module && count != 64))
++        return;
++    if (module || !index || (uint32_t)count * 4 > (index->mask + 1) * 3) {
++        uint32_t capacity = 1u << (32 - clz32(count + count / 3));
++        index = js_realloc_rt(fd->ctx->rt, index, sizeof(*index) + capacity * sizeof(int));
++        if (!index) {
++            /* The index is optional under memory pressure. */
++            js_free(fd->ctx, fd->declarations);
++            fd->declarations = NULL;
++            return;
++        }
++        fd->declarations = index;
++        index->mask = capacity - 1;
++        memset(index->slots, 0xff, capacity * sizeof(int));
++        i = 0;
++    }
++    for (; i < count; i++) {
++        JSAtom name = module ? fd->closure_var[i].var_name : fd->global_vars[i].var_name;
++        int *slot = declaration_slot(fd, name, module);
++        if (*slot < 0)
++            *slot = i;
++    }
++}
++
+ static JSGlobalVar *find_global_var(JSFunctionDef *fd, JSAtom name)
+ {
+     int i;
++    if (fd->declarations) {
++        i = *declaration_slot(fd, name, false);
++        return i < 0 ? NULL : &fd->global_vars[i];
++    }
+     for(i = 0; i < fd->global_var_count; i++) {
+         JSGlobalVar *hf = &fd->global_vars[i];
+         if (hf->var_name == name)
+@@ -24600,6 +24655,7 @@
+     hf->is_const = false;
+     hf->scope_level = s->scope_level;
+     hf->var_name = JS_DupAtom(ctx, name);
++    index_declarations(s, false);
+     return hf;
+ }
+ 
+@@ -33204,6 +33260,7 @@
+         JS_FreeAtom(ctx, fd->global_vars[i].var_name);
+     }
+     js_free(ctx, fd->global_vars);
++    js_free(ctx, fd->declarations);
+ 
+     for(i = 0; i < fd->closure_var_count; i++) {
+         JSClosureVar *cv = &fd->closure_var[i];
+@@ -33748,6 +33805,8 @@
+                             JSAtom var_name)
+ {
+     int i;
++    if (s->module && s->declarations)
++        return *declaration_slot(s, var_name, true);
+     for(i = 0; i < s->closure_var_count; i++) {
+         JSClosureVar *cv = &s->closure_var[i];
+         if (cv->var_name == var_name)
+@@ -34241,8 +34300,9 @@
+     if (!fd)
+         fd = s;
+     if (var_idx < 0 && fd->is_eval) {
+-        int idx1;
+-        for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
++        /* A module has no enclosing with or non-strict eval environment. */
++        int idx1 = fd->module && fd->declarations ? find_closure_var(ctx, fd, var_name) : 0;
++        for (; idx1 >= 0 && idx1 < fd->closure_var_count; idx1++) {
+             JSClosureVar *cv = &fd->closure_var[idx1];
+             if (var_name == cv->var_name) {
+                 if (fd != s) {
+@@ -35061,7 +35121,12 @@
+            enclosing variables */
+         /* If the outer function has a variable environment,
+            create a property for the variable there */
+-        for(idx = 0; idx < s->closure_var_count; idx++) {
++        if (s->module) {
++            idx = find_closure_var(ctx, s, hf->var_name);
++            assert(idx >= 0);
++            has_closure = 2;
++            force_init = false;
++        } else for(idx = 0; idx < s->closure_var_count; idx++) {
+             JSClosureVar *cv = &s->closure_var[idx];
+             if (cv->var_name == hf->var_name) {
+                 has_closure = 2;
+@@ -35230,9 +35295,8 @@
+     cc.bc_len = bc_len = s->byte_code.size;
+     js_dbuf_init(ctx, &bc_out);
+ 
+-    /* first pass for runtime checks (must be done before the
+-       variables are created) */
+-    for(i = 0; i < s->global_var_count; i++) {
++    /* Modules already have a closure binding for every declaration. */
++    for(i = 0; !s->module && i < s->global_var_count; i++) {
+         JSGlobalVar *hf = &s->global_vars[i];
+         int flags;
+ 
+@@ -36976,6 +37040,7 @@
+             return -1;
+     }
+ 
++    index_declarations(fd, true);
+     /* resolve the variable names of the local exports */
+     for(i = 0; i < m->export_entries_count; i++) {
+         me = &m->export_entries[i];
+@@ -37083,6 +37148,12 @@
+         add_eval_variables(ctx, fd);
+ #endif // QJS_DISABLE_PARSER
+ 
++    /* Parsing no longer searches global_vars. Reuse its index for the
++       complete module closure, or release it before compiling children. */
++    if (!fd->module && fd->declarations) {
++        js_free(ctx, fd->declarations);
++        fd->declarations = NULL;
++    }
+     /* add the module global variables in the closure */
+     if (fd->module) {
+         if (add_module_variables(ctx, fd))
+@@ -37121,6 +37192,10 @@
+ 
+     if (resolve_variables(ctx, fd))
+         goto fail;
++    if (fd->declarations) {
++        js_free(ctx, fd->declarations);
++        fd->declarations = NULL;
++    }
+ 
+     /* Discovery needs syntax and binding checks, including private names
+        in nested functions. No child bytecode or debug tables survive it. */

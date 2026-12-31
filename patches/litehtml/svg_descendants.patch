@@ -1,0 +1,12 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -235,6 +235,8 @@ namespace litehtml
+         // Set when a style declares a named anchor. Documents without anchors skip the index pass.
+         bool has_named_anchors = false;
+         const style* position_try(string_id name) const { return m_styles.position_try(name); }
++        // Reuse parsed author rules when styling passive inline SVG descendants.
++        const css_selector::vector& author_selectors() const { return m_styles.selectors(); }
+         const registered_property* registration(string_id name) const { return m_styles.registration(name); }
+         bool    on_mouse_over(pixel_t x, pixel_t y, pixel_t client_x, pixel_t client_y, mouse_modifiers modifiers,
+                               const std::function<void(const position&)>& redraw_box);

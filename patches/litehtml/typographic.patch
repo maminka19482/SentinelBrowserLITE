@@ -1,0 +1,479 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index c259e03..76c4511 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -192,6 +192,8 @@ namespace litehtml
+         {
+             if(m_query_targets.empty() || m_query_targets.back().lock() != el) m_query_targets.emplace_back(el);
+         }
++        bool has_text_pseudos = false;
++        bool has_marker_pseudos = false;
+         void note_layout_features(const css_properties& style);
+         // True when some render item carries a css transform or may be a viewport fixed box.
+         bool layout_has_transforms() const
+diff --git a/include/litehtml/el_before_after.h b/include/litehtml/el_before_after.h
+index a040629..ac1ef66 100644
+--- a/include/litehtml/el_before_after.h
++++ b/include/litehtml/el_before_after.h
+@@ -18,6 +18,7 @@ namespace litehtml
+         bool resolve_quotes(int& quote_depth) override;
+ 
+       private:
++        friend struct marker_context;
+         enum class quote_action
+         {
+             open,
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 3ad7e7e..a88ca46 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -58,6 +58,8 @@ namespace litehtml
+         friend class el_table;
+         friend class table_grid;
+         friend class line_box;
++        friend struct text_pseudo_context;
++        friend struct marker_context;
+ 
+       public:
+         using ptr = std::shared_ptr<html_tag>;
+@@ -81,6 +83,7 @@ namespace litehtml
+             cascaded_style hints;
+             size_t hints_position = 0;
+             cascaded_style selection;
++            std::shared_ptr<struct text_pseudo_styles> typography;
+             selector_matches selection_rules;
+             std::vector<string_id> other_pseudos;
+         };
+@@ -226,6 +229,7 @@ namespace litehtml
+         // Matches a ::selection rule against this element and adds its allowed declarations.
+         // Returns whether the rule matched.
+         bool apply_selection_rule(const css_selector& selector);
++        void apply_text_rule(const css_selector& selector);
+ 
+         // Adds a presentational-hint declaration. Hints are applied after the UA rules and before the
+         // author rules, both on the first style computation and on refresh_styles().
+diff --git a/include/litehtml/render_inline_context.h b/include/litehtml/render_inline_context.h
+index fa83a78..9adcc39 100644
+--- a/include/litehtml/render_inline_context.h
++++ b/include/litehtml/render_inline_context.h
+@@ -40,6 +40,7 @@ namespace litehtml
+         template <class Callback> void for_each_inline_impl(Callback&& callback, bool const_process) const;
+ 
+         friend struct clamp_layout;
++        friend struct text_pseudo_context;
+         pixel_t m_marker_offset = -1_px;
+         pixel_t m_marker_width = 0_px;
+         void draw_block_ellipsis(uint_ptr hdc, const position& origin, const clipping* clip) const override;
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 9915888..91490ec 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -811,6 +811,11 @@ namespace litehtml
+             return m_element->css();
+         }
+ 
++        // Fragment-specific metrics without changing the originating text
++        // node's shared style when a word straddles a typographic pseudo.
++        virtual const css_properties& run_css() const { return css(); }
++        virtual bool is_text_fragment() const { return false; }
++
+         void add_child(const std::shared_ptr<render_item>& ri)
+         {
+             m_children.push_back(ri);
+diff --git a/include/litehtml/render_text.h b/include/litehtml/render_text.h
+index 45359ea..d50d18a 100644
+--- a/include/litehtml/render_text.h
++++ b/include/litehtml/render_text.h
+@@ -30,7 +30,7 @@ namespace litehtml
+         // Text occupies m_pos directly. Its parent inline owns the per-line rectangles.
+         pixel_t get_first_baseline() override
+         {
+-            const auto& fm = css().get_font_metrics();
++            const auto& fm = run_css().get_font_metrics();
+             return fm.height - fm.base_line();
+         }
+         pixel_t get_last_baseline() override { return get_first_baseline(); }
+@@ -48,6 +48,10 @@ namespace litehtml
+       public:
+         std::string value;
+         unsigned start, end;
++        bool is_text_fragment() const override { return true; }
++        unsigned char pseudo_flags = 0;
++        std::shared_ptr<const css_properties> formatting;
++        const css_properties& run_css() const override { return formatting ? *formatting : css(); }
+         render_text_part(const std::shared_ptr<element>& source, std::string part, unsigned first, unsigned last) :
+             render_text(source), value(std::move(part)), start(first), end(last) {}
+     };
+diff --git a/include/litehtml/types.h b/include/litehtml/types.h
+index db7e378..12db7da 100644
+--- a/include/litehtml/types.h
++++ b/include/litehtml/types.h
+@@ -512,6 +512,7 @@ namespace litehtml
+         select_match_with_before      = 0x10,
+         select_match_with_after       = 0x20,
+         select_match_with_placeholder = 0x40,
++        select_match_with_text        = 0x80,
+     };
+ 
+     template <class T> class def_value
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index 05dc706..8d5c38b 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -674,15 +674,14 @@ namespace litehtml
+     }
+ 
+     // simple = non-functional (without parentheses)
+-    // Only ::before and ::after generate a box, see html_tag::select. The rest are parsed and never
+-    // match, so that a rule like `.btn, ::file-selector-button { ... }` keeps its other selectors
+-    // instead of being dropped because of one selector the engine cannot render.
++    // Keep known but unimplemented pseudo-elements in selector lists so they
++    // do not drop other selectors. Feature queries use the stricter check below.
+     bool is_supported_simple_pseudo_element(const std::string& name)
+     {
+         return is_one_of(
+             lowcase(name),
+             // Typographic Pseudo-elements  https://www.w3.org/TR/css-pseudo-4/#typographic-pseudos
+-            "first-line", "first-letter",
++            "first-line", "first-letter", "prefix", "suffix",
+             // Highlight Pseudo-elements  https://www.w3.org/TR/css-pseudo-4/#highlight-pseudos
+             "selection", "view-transition",
+             // Tree-Abiding Pseudo-elements  https://www.w3.org/TR/css-pseudo-4/#treelike
+@@ -784,9 +783,26 @@ namespace litehtml
+             {
+                 break;
+             }
+-            if(ctx.query && is_one_of(_s(sel.name), "first-line", "first-letter", "marker", "backdrop",
+-                                      "file-selector-button")) return nullptr;
++            const auto& name = _s(sel.name);
++            if(ctx.query && is_one_of(name, "backdrop", "file-selector-button")) return nullptr;
++            if(name == "marker")
++            {
++                // Only generated list items may have a nested marker.
++                for(const auto& attr : selector->m_attrs)
++                    if(attr.type == select_pseudo_element &&
++                       (&attr != &selector->m_attrs.back() || !is_one_of(attr.name, _before_, _after_)))
++                        return nullptr;
++            } else if(!selector->m_attrs.empty() && selector->m_attrs.back().type == select_pseudo_element &&
++                      _s(selector->m_attrs.back().name) == "marker") return nullptr;
++            const bool affix = is_one_of(name, "prefix", "suffix");
++            const bool typographic = affix || is_one_of(name, "first-line", "first-letter");
++            if(affix && (selector->m_attrs.empty() || selector->m_attrs.back().type != select_pseudo_element ||
++                         _s(selector->m_attrs.back().name) != "first-letter")) return nullptr;
++            if(!affix && !selector->m_attrs.empty() && selector->m_attrs.back().type == select_pseudo_element &&
++               (typographic || is_one_of(_s(selector->m_attrs.back().name), "first-line", "first-letter", "prefix", "suffix")))
++                return nullptr;
+             selector->m_attrs.push_back(sel);
++            if(typographic || name == "marker") continue; // these pseudo-elements have no independent UI states
+ 
+             while((sel = parse_pseudo_class(tokens, index, ctx)))
+             {
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index f241190..791e958 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -396,8 +396,9 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+     pos.y        += y;
+     pos.round();
+ 
++    const auto& styled = part && part->formatting ? *part->formatting : el_parent->css();
+     position paint_box  = pos;
+-    paint_box          += el_parent->css().text_shadow_extents();
++    paint_box          += styled.text_shadow_extents();
+     if(!paint_box.does_intersect(clip))
+     {
+         return;
+@@ -405,6 +406,13 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+ 
+     document::ptr doc = get_document();
+ 
++    if(part && part->formatting && styled.get_bg().m_color.alpha)
++    {
++        background_layer layer;
++        layer.border_box = layer.clip_box = layer.origin_box = pos;
++        layer.repeat = background_repeat_no_repeat;
++        doc->container()->draw_solid_fill(hdc, layer, styled.get_bg().m_color, clip_chain);
++    }
+     const bool selected = doc->is_selected(this);
+ 
+     selection_style_values sel;
+@@ -413,7 +421,7 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+         sel = resolve_selection_style(el_parent, doc->get_selection_style());
+     }
+ 
+-    const web_color normal_color = el_parent->css().get_color();
++    const web_color normal_color = styled.get_color();
+     web_color       color        = normal_color;
+     if(sel.color)
+     {
+@@ -430,7 +438,7 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+         }
+ 
+         position      highlight   = pos;
+-        const pixel_t line_height = el_parent->css().line_height().computed_value;
++        const pixel_t line_height = styled.line_height().computed_value;
+         if(line_height > highlight.height)
+         {
+             const pixel_t extra  = line_height - highlight.height;
+@@ -448,18 +456,18 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+ 
+     const bool has_decoration = sel.decoration_line && *sel.decoration_line != text_decoration_line_none;
+ 
+-    if(is_white_space() && !m_draw_spaces && !(selected && has_decoration) && !(effect && effect->replace))
++    if(is_white_space() && !styled.get_font_metrics().draw_spaces && !(selected && has_decoration) && !(effect && effect->replace))
+     {
+         return;
+     }
+ 
+-    uint_ptr font = el_parent->css().get_font();
++    uint_ptr font = styled.get_font();
+     if(!font)
+     {
+         return;
+     }
+ 
+-    const auto& normal = el_parent->css().get_font_description();
++    const auto& normal = styled.get_font_description();
+     std::optional<font_description> highlight_font;
+     if(has_decoration)
+     {
+@@ -483,7 +491,7 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+         }
+     }
+ 
+-    const auto& text_shadows = el_parent->css().get_text_shadows();
++    const auto& text_shadows = styled.get_text_shadows();
+     if(!text_shadows.empty())
+     {
+         // CSS Text Decor 3: paint shadows back-to-front (last in list underneath first).
+diff --git a/src/element.cpp b/src/element.cpp
+index acbd5f9..f7dbc82 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -911,6 +911,10 @@ namespace litehtml
+             }
+             refresh_styles();
+             compute_styles();
++            // A pseudo's metrics and paint can change without touching the
++            // originating element's own layout signature.
++            const auto doc = get_document();
++            if(doc->has_text_pseudos || doc->has_marker_pseudos) update.layout_changed = true;
+ 
+             for(const auto& [el, display, skipped, pseudos] : old_displays)
+             {
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 14e7f14..a46dc28 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -15,6 +15,7 @@
+ #include "css_interaction.h"
+ #include "css_selectors.h"
+ #include "css_controls.h"
++#include "css_pseudos.h"
+ #include "internal.h"
+ #include "iterators.h"
+ #include "line_box.h"
+@@ -415,7 +416,14 @@ namespace litehtml
+                         us.m_used = true;
+                     };
+ 
+-                    if(apply & select_match_with_placeholder)
++                    if(apply & select_match_with_text)
++                    {
++                        if(!(apply & select_match_pseudo_class) || select(*sel, true))
++                        {
++                            apply_text_rule(*sel);
++                            us.m_used = true;
++                        }
++                    } else if(apply & select_match_with_placeholder)
+                     {
+                         if(!(apply & select_match_pseudo_class) || select(*sel, true))
+                         {
+@@ -478,12 +486,12 @@ namespace litehtml
+ 
+         draw_background(hdc, x, y, clip, clip_chain, ri);
+ 
+-        if(m_css->get_display() == display_list_item &&
+-           (m_css->get_list_style_type() != list_style_type_none || m_css->marker_size().width > 0_px))
++        if(m_css->get_display() == display_list_item && marker_context::advance(*this) > 0_px)
+         {
+             clipping marker_clipping;
+             clip_chain = ri->make_children_clipping(x, y, clip_chain, marker_clipping);
+-            draw_list_marker(hdc, pos, clip_chain, ri);
++            if(!marker_context::paint(*this, hdc, pos, clip_chain, *ri))
++                draw_list_marker(hdc, pos, clip_chain, ri);
+         }
+     }
+ 
+@@ -599,6 +607,7 @@ namespace litehtml
+         // Apply the final cascade once, in tree order, before generated children
+         // read the values. This includes inline and substituted declarations.
+         handle_counter_properties();
++        if(doc->has_marker_pseudos && css().get_display() == display_list_item) marker_context::compute(*this);
+         if(recursive)
+         {
+             bool trim = css().text().trim & text_layout::discard_inner;
+@@ -790,6 +799,10 @@ namespace litehtml
+                         return select_no_match;
+                     }
+                     res |= select_match_with_placeholder;
++                } else if(is_one_of(_s(attr.name), "first-line", "first-letter", "prefix", "suffix", "marker"))
++                {
++                    if(is_one_of(m_tag, __tag_before_, __tag_after_)) return select_no_match;
++                    res |= select_match_with_text;
+                 } else
+                 {
+                     return select_no_match;
+@@ -2287,7 +2300,7 @@ namespace litehtml
+                 if(!selector.m_container_query) continue;
+                 const auto& attrs = selector.m_right.m_attrs;
+                 const bool pseudo = std::any_of(attrs.begin(), attrs.end(), [](const auto& attr) {
+-                    return attr.type == select_pseudo_element && is_one_of(attr.name, _before_, _after_, _placeholder_);
++                    return attr.type == select_pseudo_element && attr.name != _selection_;
+                 });
+                 const bool matches = selector.is_media_valid() &&
+                     matches_container_query(*selector.m_container_query, *this, pseudo);
+@@ -2312,7 +2325,11 @@ namespace litehtml
+         }
+ 
+         m_style.clear();
+-        if(m_extra) m_extra->selection.clear();
++        if(m_extra)
++        {
++            m_extra->selection.clear();
++            m_extra->typography.reset();
++        }
+ 
+         // Presentational hints must be applied after the UA rules and before the author rules, the
+         // same position they had when parse_attributes() ran.
+@@ -2343,7 +2360,14 @@ namespace litehtml
+ 
+                 if(apply != select_no_match)
+                 {
+-                    if(apply & select_match_with_placeholder)
++                    if(apply & select_match_with_text)
++                    {
++                        if(!(apply & select_match_pseudo_class) || select(*usel.m_selector, true))
++                        {
++                            apply_text_rule(*usel.m_selector);
++                            used = true;
++                        }
++                    } else if(apply & select_match_with_placeholder)
+                     {
+                         if(!(apply & select_match_pseudo_class) || select(*usel.m_selector, true))
+                         {
+diff --git a/src/line_box.cpp b/src/line_box.cpp
+index a828e82..a353d44 100644
+--- a/src/line_box.cpp
++++ b/src/line_box.cpp
+@@ -520,9 +520,9 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+         pixel_t item_bottom = lbi.bottom();
+         if(is_break || (!lbi.get_el()->src_el()->is_inline_box() && !lbi.get_el()->src_el()->is_replaced()))
+         {
+-            const auto&   fm = is_break ? current_context.fm : lbi.get_el()->css().get_font_metrics();
+-            const pixel_t line_height =
+-                is_break ? current_context.line_height : lbi.get_el()->css().line_height().computed_value;
++            const auto& style = lbi.get_el()->run_css();
++            const auto& fm = is_break ? current_context.fm : style.get_font_metrics();
++            const pixel_t line_height = is_break ? current_context.line_height : style.line_height().computed_value;
+             const pixel_t half_leading = (line_height - fm.height) / 2_px;
+             // A break supplies its parent's text metrics only on an otherwise empty line.
+             item_top    = (is_break ? bl - fm.ascent : lbi.top()) - half_leading;
+@@ -661,7 +661,7 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+                       line_box_item::type_inline_end))
+         {
+             lbi.get_el()->apply_relative_shift(containing_block_size);
+-            has_decoration_edges |= lbi.get_el()->css().text().decoration_edges;
++            has_decoration_edges |= lbi.get_el()->run_css().text().decoration_edges;
+         }
+ 
+         // Calculate and push inline box into the render item element
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index df14849..93d9be5 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -2,6 +2,7 @@
+ #include "css_values.h"
+ #include "el_text.h"
+ #include "render_text.h"
++#include "css_pseudos.h"
+ #include <cmath>
+ #include "document.h"
+ #include "iterators.h"
+@@ -118,6 +119,7 @@ litehtml::pixel_t litehtml::render_item_inline_context::_render_content(pixel_t
+     m_marker_offset = -1_px;
+     m_max_line_width = 0;
+     m_wrap_width = preferred_wrap_width(self_size.render_width);
++    text_pseudo_context first(*this);
+ 
+     for_each_inline_impl(
+         [&](const std::shared_ptr<render_item>& el, iterator_item_type item_type) {
+@@ -126,7 +128,8 @@ litehtml::pixel_t litehtml::render_item_inline_context::_render_content(pixel_t
+             case iterator_item_type_child:
+                 {
+                     // place element into rendering flow
+-                    place_inline(line_box_item(el), self_size, fmt_ctx);
++                    if(!first.active() || !first.place(el, self_size, fmt_ctx))
++                        place_inline(line_box_item(el), self_size, fmt_ctx);
+                 }
+                 break;
+ 
+@@ -293,7 +296,9 @@ void litehtml::render_item_inline_context::fix_line_width(element_float flt, con
+             {
+                 if(src_el()->css().get_list_style_position() == list_style_position_inside)
+                 {
+-                    line_left += src_el()->css().marker_width();
++                    const auto advance = marker_context::advance(*src_el());
++                    if(advance > 0_px && marker_context::at_right(*src_el())) line_right -= advance;
++                    else line_left += advance;
+                 }
+ 
+             }
+@@ -347,11 +352,12 @@ litehtml::pixel_t litehtml::render_item_inline_context::new_box(const line_box_i
+ 
+     pixel_t first_line_margin = 0_px;
+     if(m_line_count == 0 && css().get_list_style_position() == list_style_position_inside)
+-        first_line_margin = css().marker_width();
++        first_line_margin = marker_context::advance(*src_el());
+     const pixel_t indent = line_indent(m_line_count, self_size);
+     const bool rtl = css().get_direction() == css_direction_rtl;
+-    const pixel_t extra_left = first_line_margin + css().text().line_padding + (rtl ? 0_px : indent);
+-    const pixel_t extra_right = pixel_t(css().text().line_padding) + (rtl ? indent : 0_px);
++    const bool right_marker = first_line_margin > 0_px && marker_context::at_right(*src_el());
++    const pixel_t extra_left = (right_marker ? 0_px : first_line_margin) + css().text().line_padding + (rtl ? 0_px : indent);
++    const pixel_t extra_right = (right_marker ? first_line_margin : 0_px) + css().text().line_padding + (rtl ? indent : 0_px);
+ 
+     formatting_context::el_position el_pos;
+     el_pos.container_width  = self_size.render_width;
+@@ -425,24 +431,18 @@ void litehtml::render_item_inline_context::place_inline(line_box_item item, cons
+             const auto& el = item.get_el();
+             if(el->src_el()->is_text()) static_cast<render_text&>(*el).overflow_paint.reset();
+             const auto& t = el->css().text();
+-            if(el->src_el()->is_text() && !el->src_el()->is_space() &&
+-               (t.overflow_wrap != text_layout::normal_wrap || t.word_break == text_layout::break_all ||
+-                t.line_break == text_layout::anywhere_line || css().text().justify == text_layout::inter_character))
++            const bool split = el->src_el()->is_text() && !el->src_el()->is_space() &&
++                (t.overflow_wrap != text_layout::normal_wrap || t.word_break == text_layout::break_all ||
++                 t.line_break == text_layout::anywhere_line || css().text().justify == text_layout::inter_character);
++            if(el->is_text_fragment())
+             {
+-                if(auto* part = dynamic_cast<render_text_part*>(el.get()))
+-                {
+-                    sz.width = part->pos().width;
+-                    sz.height = part->pos().height;
+-                } else
+-                {
+-                    el->src_el()->get_content_size(sz, self_size.render_width);
+-                    el->children().clear();
+-                    if(split_word(el, sz, self_size, fmt_ctx)) return;
+-                }
++                sz.width = el->pos().width;
++                sz.height = el->pos().height;
+             } else
+             {
+                 if(!el->children().empty() && el->src_el()->is_text()) el->children().clear();
+                 el->src_el()->get_content_size(sz, self_size.render_width);
++                if(split && split_word(el, sz, self_size, fmt_ctx)) return;
+             }
+             if(item.get_el()->src_el()->is_space() && static_cast<el_text&>(*item.get_el()->src_el()).is_tab() &&
+                sz.width > 0_px && m_line_count)

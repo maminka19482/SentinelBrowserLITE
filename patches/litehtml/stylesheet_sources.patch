@@ -1,0 +1,134 @@
+diff --git a/include/litehtml/css_parser.h b/include/litehtml/css_parser.h
+index 49700ea..593ee62 100644
+--- a/include/litehtml/css_parser.h
++++ b/include/litehtml/css_parser.h
+@@ -38,6 +38,7 @@ namespace litehtml
+         static css_parser borrow_stylesheet(std::string&&)       = delete;
+         static css_parser borrow_stylesheet(const std::string&&) = delete;
+         raw_rule::ptr consume_rule(bool top_level);
++        void skip_absent_rules(const class style_sharing& pass);
+         css_parser(const css_token_vector& tokens) :
+             m_tokens(tokens)
+         {
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 0558827..860327e 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -21,6 +21,8 @@ namespace litehtml
+         using vector = std::vector<css_text>;
+ 
+         std::string text;
++        const std::string* borrowed = nullptr;
++        const std::string& source() const { return borrowed ? *borrowed : text; }
+         std::string baseurl;
+         std::string media;
+         std::string url; // source URL of a linked stylesheet; empty for inline styles
+@@ -240,6 +242,11 @@ namespace litehtml
+         pixel_t content_height() const;
+         void    add_stylesheet(const char* str, const char* baseurl, const char* media, const char* url = nullptr);
+         void    add_stylesheet(std::string&& str, const char* baseurl, const char* media, const char* url = nullptr);
++        void    add_linked_stylesheet(const std::string& source, const char* baseurl, const char* media, const char* url)
++        {
++            m_css.emplace_back(nullptr, baseurl, media, url).borrowed = &source;
++        }
++        void    add_linked_stylesheet(const std::string&&, const char*, const char*, const char*) = delete;
+         // Set when a style declares a named anchor. Documents without anchors skip the index pass.
+         bool has_named_anchors = false;
+         const style* position_try(string_id name) const { return m_styles.position_try(name); }
+diff --git a/include/litehtml/document_container.h b/include/litehtml/document_container.h
+index b3b7b6d..284aa3f 100644
+--- a/include/litehtml/document_container.h
++++ b/include/litehtml/document_container.h
+@@ -156,6 +156,13 @@ namespace litehtml
+         virtual void set_cursor(const char* cursor)                                                   = 0;
+         virtual void transform_text(std::string& text, litehtml::text_transform tt)                   = 0;
+         virtual void import_css(std::string& text, const std::string& url, std::string& baseurl)      = 0;
++        // A cache may lend an immutable string until document finalization
++        // returns. Legacy containers use the caller-owned fallback buffer.
++        virtual const std::string* import_css_source(std::string& fallback, const std::string& url, std::string& baseurl)
++        {
++            import_css(fallback, url, baseurl);
++            return nullptr;
++        }
+         virtual void get_viewport(litehtml::position& viewport) const                                 = 0;
+         virtual litehtml::element::ptr create_element(const char* tag_name, const litehtml::string_map& attributes,
+                                                       const std::shared_ptr<litehtml::document>& doc) = 0;
+diff --git a/src/document.cpp b/src/document.cpp
+index 17e67d7..ade773c 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -104,7 +104,7 @@ namespace litehtml
+                     if(sheets[j].url == sheet.url && sheets[j].baseurl == sheet.baseurl &&
+                        sheets[j].media == sheet.media)
+                     {
+-                        skip[i] = !may_declare_layers(sheet.text);
++                        skip[i] = !may_declare_layers(sheet.source());
+                         break;
+                     }
+                 }
+@@ -266,7 +266,7 @@ namespace litehtml
+                     media        = std::make_shared<media_query_list_list>();
+                     media->add(mq_list);
+                 }
+-                m_styles.parse_css_stylesheet(css.text, css.baseurl, shared_from_this(), media);
++                m_styles.parse_css_stylesheet(css.source(), css.baseurl, shared_from_this(), media);
+             }
+             pass.finish_parsing();
+             css_text::vector().swap(m_css);
+diff --git a/src/el_link.cpp b/src/el_link.cpp
+index d573db0..ad26eaf 100644
+--- a/src/el_link.cpp
++++ b/src/el_link.cpp
+@@ -25,8 +25,12 @@ void litehtml::el_link::parse_attributes()
+         {
+             std::string css_text;
+             std::string css_baseurl;
+-            doc->container()->import_css(css_text, href, css_baseurl);
+-            if(!css_text.empty())
++            const auto* source = doc->container()->import_css_source(css_text, href, css_baseurl);
++            if(source && !source->empty())
++            {
++                doc->add_linked_stylesheet(*source, css_baseurl.c_str(), media, href);
++                processed = true;
++            } else if(!css_text.empty())
+             {
+                 doc->add_stylesheet(std::move(css_text), css_baseurl.c_str(), media, href);
+                 processed = true;
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 84cd587..22fcd72 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -225,7 +225,14 @@ namespace litehtml
+         // to its grammar or context, it's a parse error. Discard that rule.
+         auto it = rules.begin();
+         const auto next = [&]() -> raw_rule::ptr {
+-            if(stream) return stream->consume_rule(top_level);
++            if(stream)
++            {
++                // A valid style rule closes the @import prefix, even when
++                // its selector is absent. Parse until that decision is final.
++                if(!import_allowed && !m_nesting && doc && doc->sharing && doc->sharing->indexed())
++                    stream->skip_absent_rules(*doc->sharing);
++                return stream->consume_rule(top_level);
++            }
+             return it == rules.end() ? nullptr : *it++;
+         };
+         while(auto rule = next())
+@@ -577,7 +584,7 @@ namespace litehtml
+         }
+         std::string         css_text;
+         std::string         css_baseurl = baseurl;
+-        container->import_css(css_text, url, css_baseurl);
++        const auto* source = container->import_css_source(css_text, url, css_baseurl);
+ 
+         auto new_media = media;
+         auto mq_list   = parse_media_query_list(slice(tokens, index), doc);
+@@ -587,7 +594,7 @@ namespace litehtml
+             new_media->add(mq_list);
+         }
+ 
+-        parse_css_stylesheet(css_text, css_baseurl, doc, new_media, true, import_layer);
++        parse_css_stylesheet(source ? *source : css_text, css_baseurl, doc, new_media, true, import_layer);
+         return true;
+     }
+ 

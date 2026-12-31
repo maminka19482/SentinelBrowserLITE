@@ -1,0 +1,62 @@
+diff --git a/include/litehtml/document_container.h b/include/litehtml/document_container.h
+index 3460d07..b3b7b6d 100644
+--- a/include/litehtml/document_container.h
++++ b/include/litehtml/document_container.h
+@@ -71,6 +71,12 @@ namespace litehtml
+                                                     const litehtml::clipping* clip)                              = 0;
+         virtual litehtml::uint_ptr load_image(const std::string& src, const std::string& baseurl,
+                                               bool redraw_on_ready)                                              = 0;
++        // HTML replaced elements may retain a pending handle. A CSS image()
++        // fallback, on the other hand, needs zero while its URL is unavailable.
++        virtual litehtml::uint_ptr load_deferred_image(const std::string& src, const std::string& base, bool redraw_on_ready)
++        {
++            return load_image(src, base, redraw_on_ready);
++        }
+         virtual void               get_image_size(litehtml::uint_ptr image_id, litehtml::size& sz)               = 0;
+         virtual image_metadata get_image_metadata(litehtml::uint_ptr) { return {}; }
+         virtual void draw_image(litehtml::uint_ptr hdc, const background_layer& layer, litehtml::uint_ptr image_id,
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 3dd5656..c797a9d 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -898,7 +898,9 @@ void litehtml::css_properties::compute_background(const html_tag* el, const docu
+ 
+     for(auto& image : m_bg.m_image)
+     {
+-        compute_image(image, m_bg.m_baseurl, doc);
++        if(image.type == litehtml::image::type_url && !image.url.empty() && image.m_gradient.is_empty())
++            image.image_id = doc->container()->load_deferred_image(image.url, m_bg.m_baseurl, true);
++        else compute_image(image, m_bg.m_baseurl, doc);
+     }
+ }
+ 
+diff --git a/src/el_image.cpp b/src/el_image.cpp
+index d640228..ada606b 100644
+--- a/src/el_image.cpp
++++ b/src/el_image.cpp
+@@ -82,10 +82,10 @@ void litehtml::el_image::compute_styles(bool recursive)
+     {
+         if(!css().get_height().is_predefined() && !css().get_width().is_predefined())
+         {
+-            m_image_id = get_document()->container()->load_image(m_src, {}, true);
++            m_image_id = get_document()->container()->load_deferred_image(m_src, {}, true);
+         } else
+         {
+-            m_image_id = get_document()->container()->load_image(m_src, {}, false);
++            m_image_id = get_document()->container()->load_deferred_image(m_src, {}, false);
+         }
+     }
+ }
+diff --git a/src/el_input.cpp b/src/el_input.cpp
+index ee244e6..fb6a6f2 100644
+--- a/src/el_input.cpp
++++ b/src/el_input.cpp
+@@ -510,7 +510,7 @@ namespace litehtml
+         if(m_type == input_type::image && !m_src.empty())
+         {
+             const bool redraw_on_ready = !css().get_width().is_predefined() && !css().get_height().is_predefined();
+-            m_image_id                 = get_document()->container()->load_image(m_src, {}, redraw_on_ready);
++            m_image_id                 = get_document()->container()->load_deferred_image(m_src, {}, redraw_on_ready);
+         }
+     }
+ 

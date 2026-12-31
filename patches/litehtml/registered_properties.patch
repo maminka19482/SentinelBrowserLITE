@@ -1,0 +1,152 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index b7152a4..2ea1cda 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -178,6 +178,7 @@ namespace litehtml
+         pixel_t content_width() const;
+         pixel_t content_height() const;
+         void    add_stylesheet(const char* str, const char* baseurl, const char* media, const char* url = nullptr);
++        const registered_property* registration(string_id name) const { return m_styles.registration(name); }
+         bool    on_mouse_over(pixel_t x, pixel_t y, pixel_t client_x, pixel_t client_y, mouse_modifiers modifiers,
+                               const std::function<void(const position&)>& redraw_box);
+         // Compatibility overload: no keyboard modifiers are pressed.
+diff --git a/include/litehtml/stylesheet.h b/include/litehtml/stylesheet.h
+index aa5cd47..627d2ae 100644
+--- a/include/litehtml/stylesheet.h
++++ b/include/litehtml/stylesheet.h
+@@ -3,6 +3,7 @@
+ 
+ #include <cstdint>
+ #include <optional>
++#include <unordered_map>
+ #include <utility>
+ 
+ #include "css_selector.h"
+@@ -63,6 +64,20 @@ namespace litehtml
+         css_token        block;
+     };
+ 
++    // Parsed once per registration. Custom property names and literal alternatives are case sensitive.
++    struct registered_property
++    {
++        std::vector<std::string>   alternatives;
++        css_token_vector           initial;
++        bool                       inherits = false;
++        media_query_list_list::ptr media;
++
++        bool parse_syntax(const std::string& syntax);
++        bool matches(const css_token_vector& value) const;
++        bool fallback(const html_tag& element, string_id name, css_token_vector& result) const;
++    };
++    bool parse_registration(const raw_rule& rule, std::string& name, registered_property& property);
++
+     // https://drafts.csswg.org/css-cascade-5/#cascade-layers
+     // A node of the cascade layer tree of one stylesheet. Rules that are not inside any @layer rule belong to the
+     // implicit outer layer, which is the css::m_outer_layer node.
+@@ -87,12 +102,15 @@ namespace litehtml
+     class css
+     {
+         css_selector::vector m_selectors;
++        std::unordered_map<string_id, std::vector<registered_property>> m_registrations;
+         // Unlayered rules. Its children are the top-level cascade layers.
+         css_layer m_outer_layer;
+         // Origin scope of the declarations parsed by this stylesheet, see cascade_scope.
+         std::uint32_t m_cascade_scope = cascade_scope_author;
+ 
+       public:
++        const registered_property* registration(string_id name) const;
++
+         const css_selector::vector& selectors() const
+         {
+             return m_selectors;
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 009ee0b..eb05969 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -460,29 +460,40 @@ namespace litehtml
+ 
+     bool html_tag::get_custom_property(string_id name, css_token_vector& result) const
+     {
++        const auto doc = get_document();
++        const auto* registration = doc ? doc->registration(name) : nullptr;
+         if(const property_value* value = m_style.find_property(name))
+         {
+             if(value->is<invalid>())
+             {
+-                return false;
++                return registration && registration->fallback(*this, name, result);
+             }
+             if(value->is<css_token_vector>())
+             {
+                 const auto& tokens = value->get<css_token_vector>();
+                 // The guaranteed-invalid initial value blocks inheritance and selects var()'s fallback.
+-                if(tokens.size() == 1 && tokens[0].ident() == "initial")
++                const auto keyword = tokens.size() == 1 ? tokens[0].ident() : std::string();
++                if(keyword == "initial")
+                 {
+-                    return false;
++                    if(registration) result = registration->initial;
++                    return registration && !result.empty();
+                 }
++                if(registration && !value->m_has_var &&
++                   (is_one_of(keyword, "unset", "revert", "revert-layer") || !registration->matches(tokens)))
++                    return registration->fallback(*this, name, result);
+                 result = tokens;
+                 return true;
+             }
++        } else if(registration)
++        {
++            return registration->fallback(*this, name, result);
+         }
+         if(auto _parent = parent())
+         {
+             return _parent->get_custom_property(name, result);
+         }
+-        return false;
++        if(registration) result = registration->initial;
++        return registration && !result.empty();
+     }
+ 
+     css_quotes litehtml::html_tag::get_quotes() const
+diff --git a/src/style.cpp b/src/style.cpp
+index 1301a23..9fbccf9 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -4169,6 +4169,12 @@ namespace litehtml
+                     used_vars.insert(name);
+                     available = subst_var(value, el, used_vars, depth + 1, budget);
+                     used_vars.erase(name);
++                    // A typed reference can only be checked once its own var() calls have resolved.
++                    if(const auto* registration = el->get_document()->registration(name))
++                    {
++                        if(!available || !registration->matches(value))
++                            available = registration->fallback(*el, name, value);
++                    }
+                 }
+                 if(!available)
+                 {
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index a7fd672..24861d9 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -296,6 +296,20 @@ namespace litehtml
+                 }
+ 
+             default:
++                if(equal_i(rule->name, "property"))
++                {
++                    registered_property property;
++                    std::string name;
++                    if(parse_registration(*rule, name, property))
++                    {
++                        auto& entries = m_registrations[_id(name)];
++                        if(!media) entries.clear();
++                        property.media = media;
++                        entries.push_back(std::move(property));
++                        import_allowed = false;
++                    }
++                    break;
++                }
+                 css_parse_error("unrecognized rule @" + rule->name);
+             }
+         }

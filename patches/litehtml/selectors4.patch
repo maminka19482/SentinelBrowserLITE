@@ -1,0 +1,132 @@
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index d9e22db..3adf528 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -512,6 +512,10 @@ namespace litehtml
+             "disabled",
+             "enabled",
+             "placeholder-shown",
++            "required",
++            "optional",
++            "read-only",
++            "read-write",
+             // Tree-Structural pseudo-classes  https://www.w3.org/TR/selectors-4/#structural-pseudos
+             "root",
+             "empty",
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index d158dbf..009ee0b 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -17,6 +17,103 @@
+ 
+ namespace litehtml
+ {
++    namespace
++    {
++        std::string lowercase_attr(const char* value)
++        {
++            return value ? lowcase(std::string(value)) : std::string();
++        }
++
++        std::string input_type(const html_tag& el)
++        {
++            const std::string type = lowercase_attr(el.get_attr("type"));
++            return type.empty() ? std::string("text") : type;
++        }
++
++        bool supports_required(const html_tag& el)
++        {
++            if(el.tag() == _input_)
++            {
++                return !is_one_of(input_type(el), "hidden", "range", "color", "button", "submit", "reset", "image");
++            }
++            return is_one_of(el.tag(), _select_, _textarea_);
++        }
++
++        bool supports_readonly(const html_tag& el)
++        {
++            if(el.tag() == _input_)
++            {
++                return !is_one_of(input_type(el), "hidden", "range", "color", "button", "submit", "reset", "image",
++                                  "file", "checkbox", "radio");
++            }
++            return el.tag() == _textarea_;
++        }
++
++        // -1 = unspecified/inherit, 0 = false, 1 = true (empty, "true", "plaintext-only")
++        int contenteditable_state(const element& el)
++        {
++            const char* attr = el.get_attr("contenteditable");
++            if(!attr)
++            {
++                return -1;
++            }
++            const std::string value = lowcase(std::string(attr));
++            if(value.empty() || value == "true" || value == "plaintext-only")
++            {
++                return 1;
++            }
++            if(value == "false")
++            {
++                return 0;
++            }
++            return -1;
++        }
++
++        bool is_contenteditable(const element& el)
++        {
++            for(const element* cur = &el; cur; cur = cur->parent().get())
++            {
++                const int state = contenteditable_state(*cur);
++                if(state != -1)
++                {
++                    return state == 1;
++                }
++            }
++            return false;
++        }
++
++        // https://html.spec.whatwg.org/multipage/semantics-other.html#selector-read-only
++        bool is_read_write(const html_tag& el)
++        {
++            if(is_one_of(el.tag(), _input_, _textarea_))
++            {
++                return supports_readonly(el) && !el.is_disabled() && !el.get_attr("readonly");
++            }
++            return is_contenteditable(el);
++        }
++
++        int match_form_pseudoclass(const html_tag& el, const css_attribute_selector& sel)
++        {
++            const auto& name = _s(sel.name);
++            if(name == "required")
++            {
++                return supports_required(el) && el.get_attr("required") ? select_match : select_no_match;
++            }
++            if(name == "optional")
++            {
++                return supports_required(el) && !el.get_attr("required") ? select_match : select_no_match;
++            }
++            if(name == "read-only")
++            {
++                return !is_read_write(el) ? select_match : select_no_match;
++            }
++            if(name == "read-write")
++            {
++                return is_read_write(el) ? select_match : select_no_match;
++            }
++            return select_no_match;
++        }
++    }
+ 
+     litehtml::html_tag::html_tag(const std::shared_ptr<document>& doc) :
+         element(doc)
+@@ -876,7 +973,7 @@ namespace litehtml
+         default:
+             if(!(sel.name in m_pseudo_classes))
+             {
+-                return select_no_match;
++                return match_form_pseudoclass(*this, sel);
+             }
+             break;
+         }

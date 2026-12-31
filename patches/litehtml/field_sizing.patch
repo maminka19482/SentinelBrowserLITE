@@ -1,0 +1,420 @@
+diff --git a/include/litehtml/el_textarea.h b/include/litehtml/el_textarea.h
+index 6f9b255..79068a2 100644
+--- a/include/litehtml/el_textarea.h
++++ b/include/litehtml/el_textarea.h
+@@ -15,6 +15,7 @@ namespace litehtml
+       public:
+         explicit el_textarea(const document::ptr& doc);
+         control_state user_state;
++        pixel_t wrapped_height(pixel_t width, pixel_t line_height) const;
+         const std::string& field_value() const { return m_text.text; }
+ 
+         bool         is_replaced() const override;
+diff --git a/src/control_text_layout.cpp b/src/control_text_layout.cpp
+index eb978a1..c113d7e 100644
+--- a/src/control_text_layout.cpp
++++ b/src/control_text_layout.cpp
+@@ -2,6 +2,7 @@
+ #include "document.h"
+ #include "document_container.h"
+ #include <algorithm>
++#include <string_view>
+ 
+ namespace litehtml
+ {
+@@ -56,80 +57,69 @@ namespace litehtml
+             return doc.container()->text_width(text.substr(start, end - start).c_str(), font);
+         }
+ 
+-        std::vector<line> layout_lines(const document& doc, uint_ptr font, const std::string& text, pixel_t max_width)
++        // Find the longest fitting UTF-8 prefix without measuring each
++        // successive prefix of a long value. Always advance by one scalar.
++        static size_t fit_line(const document& doc, uint_ptr font, const std::string& text,
++                               size_t start, size_t end, pixel_t width)
+         {
+-            std::vector<line> lines;
+-            if(text.empty())
++            if(width <= 0_px) return end;
++            const auto boundary = [&](size_t pos) {
++                while(pos < end && (static_cast<unsigned char>(text[pos]) & 0xc0) == 0x80) ++pos;
++                return pos;
++            };
++            size_t lo = start;
++            size_t hi = boundary(std::min(start + 8, end));
++            while(measure(doc, font, text, start, hi) <= width)
+             {
+-                lines.push_back({0, 0, 0_px});
+-                return lines;
++                if(hi == end) return end;
++                lo = hi;
++                hi = boundary(std::min(end, hi + (hi - start)));
+             }
+-
+-            size_t paragraph_start = 0;
+-            while(paragraph_start <= text.size())
++            while(lo + 1 < hi)
+             {
+-                size_t paragraph_end = text.find('\n', paragraph_start);
+-                if(paragraph_end == std::string::npos)
+-                {
+-                    paragraph_end = text.size();
+-                }
+-
+-                if(paragraph_start == paragraph_end)
+-                {
+-                    lines.push_back({paragraph_start, paragraph_end, 0_px});
+-                } else
+-                {
+-                    size_t line_start = paragraph_start;
+-                    size_t last_break = std::string::npos;
+-                    size_t pos        = paragraph_start;
+-
+-                    while(pos < paragraph_end)
+-                    {
+-                        const size_t next = std::min(next_offset(text, pos), paragraph_end);
+-                        const char   ch   = text[pos];
+-                        if(ch == ' ' || ch == '\t' || ch == '-')
+-                        {
+-                            last_break = next;
+-                        }
+-
+-                        const pixel_t width = measure(doc, font, text, line_start, next);
+-                        if(max_width > 0_px && width > max_width && next > line_start)
+-                        {
+-                            size_t break_at =
+-                                (last_break != std::string::npos && last_break > line_start) ? last_break : next;
+-                            if(break_at <= line_start)
+-                            {
+-                                break_at = next;
+-                            }
+-                            lines.push_back({line_start, break_at, measure(doc, font, text, line_start, break_at)});
+-                            line_start = break_at;
+-                            last_break = std::string::npos;
+-                            pos        = break_at;
+-                            continue;
+-                        }
+-                        pos = next;
+-                    }
+-                    lines.push_back({line_start, paragraph_end, measure(doc, font, text, line_start, paragraph_end)});
+-                }
+-
+-                if(paragraph_end >= text.size())
+-                {
+-                    break;
+-                }
+-                paragraph_start = paragraph_end + 1;
+-                if(paragraph_start > text.size())
+-                {
+-                    break;
+-                }
++                size_t mid = boundary(lo + (hi - lo) / 2);
++                if(mid == hi) mid = prev_offset(text, hi);
++                if(mid <= lo) break;
++                if(measure(doc, font, text, start, mid) <= width) lo = mid;
++                else hi = mid;
+             }
++            if(lo == start) return std::min(end, next_offset(text, lo));
++            if(text[lo] == ' ' || text[lo] == '\t') return lo + 1;
++            const auto last = std::string_view(text.data() + start, lo - start).find_last_of(" \t-");
++            return last == std::string_view::npos ? lo : start + last + 1;
++        }
+ 
+-            if(lines.empty())
++        static size_t split_lines(const document& doc, uint_ptr font, const std::string& text, pixel_t width,
++                                  std::vector<line>* lines)
++        {
++            size_t count = 0;
++            for(size_t start = 0; ; )
+             {
+-                lines.push_back({0, 0, 0_px});
++                const auto end = std::min(text.find('\n', start), text.size());
++                do
++                {
++                    const auto stop = fit_line(doc, font, text, start, end, width);
++                    if(lines) lines->push_back({start, stop, measure(doc, font, text, start, stop)});
++                    ++count;
++                    start = stop;
++                } while(start < end);
++                if(end == text.size()) return count;
++                ++start;
+             }
++        }
++
++        std::vector<line> layout_lines(const document& doc, uint_ptr font, const std::string& text, pixel_t max_width)
++        {
++            std::vector<line> lines;
++            split_lines(doc, font, text, max_width, &lines);
+             return lines;
+         }
+ 
++        size_t wrapped_line_count(const document& doc, uint_ptr font, const std::string& text, pixel_t max_width)
++        {
++            return split_lines(doc, font, text, max_width, nullptr);
++        }
++
+         caret caret_position(const document& doc, uint_ptr font, const std::vector<line>& lines,
+                              const std::string& text, size_t caret)
+         {
+diff --git a/src/control_text_layout.h b/src/control_text_layout.h
+index 4a07639..463caf7 100644
+--- a/src/control_text_layout.h
++++ b/src/control_text_layout.h
+@@ -38,6 +38,8 @@ namespace litehtml
+         // only splits on explicit newlines.
+         std::vector<line> layout_lines(const document& doc, uint_ptr font, const std::string& text, pixel_t max_width);
+ 
++        size_t wrapped_line_count(const document& doc, uint_ptr font, const std::string& text, pixel_t max_width);
++
+         caret caret_position(const document& doc, uint_ptr font, const std::vector<line>& lines,
+                              const std::string& text, size_t caret);
+ 
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 9321cac..c49d7ef 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -5,6 +5,7 @@
+ #include "css_shapes.h"
+ #include "css_fonts.h"
+ #include "css_text.h"
++#include "css_controls.h"
+ #include <algorithm>
+ #include <cmath>
+ #include "document.h"
+@@ -254,6 +255,17 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     if(!doc->has_named_anchors && el->specified_property(anchor_name)) doc->has_named_anchors = true;
+     m_css_width  = el->get_property<css_length>(_width_, false, _auto, offset(m_css_width));
+     m_css_height = el->get_property<css_length>(_height_, false, _auto, offset(m_css_height));
++    if(is_one_of(el->tag(), _input_, _textarea_) && content_sized_field(el))
++    {
++        // Ignore size, rows, cols and the UA preferred sizes. Author sizes,
++        // logical dimensions and min/max constraints still apply.
++        const auto preferred = [&](string_id name) {
++            const auto* value = el->specified_property(name);
++            return !value || value->m_cascade_scope <= cascade_scope_presentational_hints;
++        };
++        if(preferred(_width_)) m_css_width = _auto;
++        if(preferred(_height_)) m_css_height = _auto;
++    }
+ 
+     m_css_min_width  = el->get_property<css_length>(_min_width_, false, _auto, offset(m_css_min_width));
+     m_css_min_height = el->get_property<css_length>(_min_height_, false, _auto, offset(m_css_min_height));
+diff --git a/src/document.cpp b/src/document.cpp
+index b3ce29d..d1e5a53 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -2028,6 +2028,7 @@ namespace litehtml
+         }
+ 
+         const bool styles_changed = el->update_focused(data);
++        if(content_sized_field(el.get())) ensure_layout();
+         if(styles_changed && redraw_box)
+         {
+             update_styles(redraw_box);
+diff --git a/src/el_form.cpp b/src/el_form.cpp
+index 52d3047..b0f89fc 100644
+--- a/src/el_form.cpp
++++ b/src/el_form.cpp
+@@ -75,6 +75,8 @@ namespace litehtml
+         {
+             el->reset();
+         }
++        // A reset can restore a different intrinsic field size.
++        get_document()->ensure_layout();
+         get_document()->request_redraw();
+     }
+ 
+diff --git a/src/el_input.cpp b/src/el_input.cpp
+index 250fe3a..c5a2bde 100644
+--- a/src/el_input.cpp
++++ b/src/el_input.cpp
+@@ -280,6 +280,7 @@ namespace litehtml
+ 
+     void el_input::notify_change()
+     {
++        if(content_sized_field(this)) get_document()->invalidate_layout_cache();
+         if(auto* container = get_document()->container())
+         {
+             container->on_change(shared_from_this(), get_attr("id"), get_control_data());
+@@ -377,6 +378,7 @@ namespace litehtml
+     void el_input::reset()
+     {
+         user_state = {};
++        if(content_sized_field(this)) get_document()->invalidate_layout_cache();
+         if(is_text_control())
+         {
+             m_value                = m_initial_value;
+@@ -563,6 +565,19 @@ namespace litehtml
+         case input_type::password:
+         case input_type::search:
+             {
++                if(content_sized_field(this))
++                {
++                    const bool placeholder = m_text.text.empty() && m_placeholder_el;
++                    const auto font = placeholder ? m_placeholder_el->css().get_font() : css().get_font();
++                    const auto& text = placeholder ? m_placeholder : m_text.text;
++                    const auto mask = !placeholder && m_type == input_type::password
++                        ? control_text::masked_text(text) : std::string{};
++                    const auto width = get_document()->container()->text_width(
++                        mask.empty() ? text.c_str() : mask.c_str(), font);
++                    sz.width = std::max(1_px, width + 1_px);
++                    sz.height = text_line_height(*this);
++                    break;
++                }
+                 int chars = 20;
+                 if(const char* attr = get_attr("size"))
+                 {
+diff --git a/src/el_select.cpp b/src/el_select.cpp
+index 844ffb7..337ad20 100644
+--- a/src/el_select.cpp
++++ b/src/el_select.cpp
+@@ -245,6 +245,7 @@ namespace litehtml
+ 
+     void el_select::notify_change()
+     {
++        if(content_sized_field(this)) get_document()->invalidate_layout_cache();
+         if(auto* container = get_document()->container())
+         {
+             container->on_change(shared_from_this(), get_attr("id"), select_data());
+@@ -564,6 +565,7 @@ namespace litehtml
+     void el_select::reset()
+     {
+         user_state = {};
++        if(content_sized_field(this)) get_document()->invalidate_layout_cache();
+         std::vector<element*> options;
+         collect_options(shared_from_this(), options);
+         for(auto* option : options)
+@@ -617,11 +619,15 @@ namespace litehtml
+                 max_width = (fm.ch_width > 0_px ? fm.ch_width : pixel_t(8)) * 4_px;
+             }
+             sz.width  = max_width + listbox_option_padding;
+-            sz.height = pixel_t(m_size) * select_row_height(*this);
++            const auto count = content_sized_field(this) ? std::max<int>(1, static_cast<int>(rows.size())) : m_size;
++            sz.height = pixel_t(count) * select_row_height(*this);
+             return;
+         }
+ 
+-        if(font)
++        if(font && content_sized_field(this))
++        {
++            max_width = std::max(1_px, get_document()->container()->text_width(selected_text().c_str(), font));
++        } else if(font)
+         {
+             for(const auto& group : select_data().groups)
+             {
+diff --git a/src/el_textarea.cpp b/src/el_textarea.cpp
+index 88422aa..96acd3c 100644
+--- a/src/el_textarea.cpp
++++ b/src/el_textarea.cpp
+@@ -157,6 +157,7 @@ namespace litehtml
+ 
+     void el_textarea::notify_change()
+     {
++        if(content_sized_field(this)) get_document()->invalidate_layout_cache();
+         if(auto* container = get_document()->container())
+         {
+             container->on_change(shared_from_this(), get_attr("id"), get_control_data());
+@@ -166,6 +167,7 @@ namespace litehtml
+     void el_textarea::reset()
+     {
+         user_state = {};
++        if(content_sized_field(this)) get_document()->invalidate_layout_cache();
+         m_text.text            = m_initial_text;
+         m_text.caret           = m_initial_text.size();
+         m_text.selection_start = m_text.selection_end = m_text.caret;
+@@ -202,6 +204,23 @@ namespace litehtml
+         const auto fm       = css().get_font_metrics();
+         const auto ch_width = fm.ch_width > 0_px ? fm.ch_width : pixel_t(8);
+         const auto line_h   = text_line_height(*this);
++        if(content_sized_field(this))
++        {
++            const auto& text = m_text.text.empty() ? m_placeholder : m_text.text;
++            const auto font = is_placeholder_shown() && m_placeholder_el ? m_placeholder_el->css().get_font() : css().get_font();
++            const auto doc = get_document();
++            sz.width = 1_px;
++            sz.height = 0_px;
++            for(size_t start = 0; ; )
++            {
++                const auto end = text.find('\n', start);
++                sz.width = std::max(sz.width, control_text::measure(*doc, font, text, start, end) + 1_px);
++                sz.height += line_h;
++                if(end == std::string::npos) break;
++                start = end + 1;
++            }
++            return;
++        }
+         int        cols     = 20;
+         int        rows     = 2;
+         if(const char* attr = get_attr("cols"))
+@@ -216,6 +235,14 @@ namespace litehtml
+         sz.height = pixel_t(rows) * line_h;
+     }
+ 
++    pixel_t el_textarea::wrapped_height(pixel_t width, pixel_t line_height) const
++    {
++        const auto& text = m_text.text.empty() ? m_placeholder : m_text.text;
++        const auto font = is_placeholder_shown() && m_placeholder_el ? m_placeholder_el->css().get_font() : css().get_font();
++        const auto count = control_text::wrapped_line_count(*get_document(), font, text, std::max(1_px, width));
++        return line_height * pixel_t(static_cast<int>(count));
++    }
++
+     void el_textarea::fill_rect(uint_ptr hdc, const position& pos, const web_color& color, const clipping* clip_chain)
+     {
+         background_layer layer;
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 9f93e3c..d95a4f5 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -2480,7 +2480,11 @@ namespace litehtml
+         data.hints.add_property(prop_name, tokens);
+         // Keep the hint in the current style as well; refresh_styles() rebuilds m_style and
+         // re-applies the hint at data.hints_position.
+-        m_style.add_property(prop_name, tokens);
++        auto& current = m_style.write();
++        const auto scope = current.m_cascade_scope;
++        current.m_cascade_scope = cascade_scope_presentational_hints;
++        current.add_property(prop_name, tokens);
++        current.m_cascade_scope = scope;
+     }
+ 
+     void html_tag::map_to_pixel_length_property(string_id prop_name, const std::string& attr_value)
+diff --git a/src/render_image.cpp b/src/render_image.cpp
+index 35d41bf..ac005ec 100644
+--- a/src/render_image.cpp
++++ b/src/render_image.cpp
+@@ -1,4 +1,5 @@
+ #include "render_image.h"
++#include "el_textarea.h"
+ #include "document.h"
+ #include "types.h"
+ #include <algorithm>
+@@ -25,6 +26,7 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
+     m_pos.width  = sz.width;
+     m_pos.height = sz.height;
+ 
++    const auto line_height = css().line_height().computed_value;
+     src_el()->css().line_height().computed_value = height();
+ 
+     const auto& width                  = css().get_width();
+@@ -251,6 +253,12 @@ litehtml::pixel_t litehtml::render_item_image::_render(pixel_t x, pixel_t y,
+     if(stretch_height)
+     {
+         m_pos.height = clamp_height(containing_block_size.height.value - bs_height);
++    } else if(height_is_auto && !css().contains_size(false) && m_pos.width < sz.width &&
++              src_el()->tag() == _textarea_ && content_sized_field(src_el().get()))
++    {
++        if(const auto* area = dynamic_cast<const el_textarea*>(src_el().get()))
++            m_pos.height = clamp_height(area->wrapped_height(m_pos.width,
++                line_height > 0_px ? line_height : css().get_font_metrics().height));
+     }
+ 
+     m_pos.x += content_offset_left();
+@@ -279,7 +287,8 @@ void litehtml::render_item_image::calc_intrinsic_size()
+     const auto& height          = css().get_height();
+     if((width.is_auto_or_none() || width.is_intrinsic_sizing() || css().get_min_width().is_intrinsic_sizing() ||
+         css().get_max_width().is_intrinsic_sizing()) &&
+-       sz.height != 0_px && !height.is_predefined() && !height.has_percentage())
++       sz.height != 0_px && !height.is_predefined() && !height.has_percentage() &&
++       (!content_sized_field(src_el().get()) || css().get_aspect_ratio() > 0))
+     {
+         const auto doc   = src_el()->get_document();
+         const auto bound = [&](const css_length& value) -> std::optional<pixel_t> {

@@ -194,7 +194,10 @@ void print_page(HWND owner, const std::string& markup, const PageData* data) {
     dialog.hwndOwner = owner;
     // Nothing is carried over from an earlier run: the dialog allocates its own
     // device mode below and everything is freed when this call returns.
-    dialog.Flags = PD_RETURNDC | PD_NOSELECTION | PD_NOPAGENUMS | PD_HIDEPRINTTOFILE;
+    // A hook keeps the dialog in process. The Windows 11 print proxy can
+    // re-enable the owner on Cancel while PrintDlgW still waits for it.
+    dialog.Flags = PD_RETURNDC | PD_NOSELECTION | PD_NOPAGENUMS | PD_HIDEPRINTTOFILE | PD_ENABLEPRINTHOOK;
+    dialog.lpfnPrintHook = [](HWND, UINT, WPARAM, LPARAM) -> UINT_PTR { return 0; };
 
     // One guard for the DC and the two global blocks PrintDlg owns, so a cancel,
     // an error and a completed job all clean up the same way.
@@ -224,7 +227,7 @@ void print_page(HWND owner, const std::string& markup, const PageData* data) {
 
     // A temporary Reader that lives for this job only: paper mode for plain
     // markup, page mode when the caller supplied the live page data.
-    Reader reader;
+    Reader reader(Reader::Media::Print);
     reader.resize(print_logical_width, page_height);
     const bool loaded = data ? reader.load_page(markup, *data, print_font_px)
                              : reader.load(markup, false, print_font_px);
@@ -233,8 +236,8 @@ void print_page(HWND owner, const std::string& markup, const PageData* data) {
         return;
     }
 
-    const PrintPagination pagination = paginate_pages(reader.height(), page_height);
-    if (pagination.pages <= 0) {
+    const auto pagination = reader.print_pages(print_max_pages);
+    if (pagination.sheets.empty()) {
         notify(owner, L"There is no page to print.", MB_ICONINFORMATION);
         return;
     }
@@ -262,12 +265,13 @@ void print_page(HWND owner, const std::string& markup, const PageData* data) {
     SetBrushOrgEx(printer, 0, 0, nullptr);
 
     bool ok = true;
-    for (int page = 0; page < pagination.pages && ok; ++page) {
+    for (const auto& sheet : pagination.sheets) {
+        if (!ok) break;
         if (StartPage(printer) <= 0) {
             ok = false;
             break;
         }
-        ok = reader.print_sheet(printer, page * page_height, draw_width, draw_height);
+        if (sheet.rows) ok = reader.print_sheet(printer, sheet.start, draw_width, draw_height, sheet.rows);
         if (EndPage(printer) <= 0) ok = false;
     }
 

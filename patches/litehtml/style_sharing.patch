@@ -1,0 +1,740 @@
+diff --git a/include/litehtml/css_selector.h b/include/litehtml/css_selector.h
+index c1ff386..e35390a 100644
+--- a/include/litehtml/css_selector.h
++++ b/include/litehtml/css_selector.h
+@@ -259,8 +259,7 @@ namespace litehtml
+     class used_selector
+     {
+       public:
+-        using ptr    = std::unique_ptr<used_selector>;
+-        using vector = std::vector<used_selector::ptr>;
++        using vector = std::vector<used_selector>;
+ 
+         css_selector::ptr m_selector;
+         bool              m_used;
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 97e25f1..8baf000 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -60,6 +60,9 @@ namespace litehtml
+         using ptr      = std::shared_ptr<document>;
+         using weak_ptr = std::weak_ptr<document>;
+ 
++        // Owned by the current style pass, never retained across a layout or event.
++        class style_sharing* sharing = nullptr;
++
+       private:
+         std::shared_ptr<element>      m_root;
+         std::shared_ptr<render_item>  m_root_render;
+diff --git a/include/litehtml/element.h b/include/litehtml/element.h
+index 78bb31f..63f5e87 100644
+--- a/include/litehtml/element.h
++++ b/include/litehtml/element.h
+@@ -40,12 +40,12 @@ namespace litehtml
+         std::weak_ptr<element>  m_parent;
+         std::weak_ptr<document> m_doc;
+         elements_list           m_children;
+-        // Computed styles. Owned by this element, except for text nodes, which all share one object per parent
+-        // (see m_text_css): their styles only depend on the parent chain, so siblings would hold identical copies.
++        // Identical cascades with identical inherited inputs may share their computed styles.
++        // Call writable_css() before applying an element-specific override.
+         std::shared_ptr<css_properties> m_css;
+         // Computed styles shared by this element's text children. Created on demand by el_text::compute_styles.
+         std::shared_ptr<css_properties>       m_text_css;
+-        std::list<std::weak_ptr<render_item>> m_renders;
++        std::vector<std::weak_ptr<render_item>> m_renders;
+         used_selector::vector                 m_used_styles;
+ 
+         virtual void select_all(const css_selector& selector, elements_list& res);
+@@ -62,6 +62,11 @@ namespace litehtml
+ 
+         const css_properties& css() const;
+         css_properties&       css();
++        css_properties&       writable_css()
++        {
++            if(m_css.use_count() != 1) m_css = std::make_shared<css_properties>(*m_css);
++            return *m_css;
++        }
+ 
+         bool     in_normal_flow() const;
+         bool     is_inline() const;     // returns true if element is inline
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 2f1a477..6f42a4c 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -12,6 +12,37 @@
+ namespace litehtml
+ {
+ 
++    // A rule chain is immutable once shared. Presentational hints, inline
++    // declarations and substitution detach before changing its contents.
++    class cascaded_style
++    {
++        style::ptr data;
++
++      public:
++        const style::ptr& storage() const { return data; }
++        void replace(const style::ptr& value) { data = value; }
++        const style& read() const
++        {
++            static const style empty;
++            return data ? *data : empty;
++        }
++        style& write()
++        {
++            if(!data) data = std::make_shared<style>();
++            else if(data.use_count() != 1) data = std::make_shared<style>(*data);
++            return *data;
++        }
++        void clear() { data.reset(); }
++        void combine(const style& other) { if(!other.empty()) write().combine(other); }
++        void subst_vars(const html_tag* el) { if(data && data->has_substitutions()) write().subst_vars(el); }
++        template<class... A> void add_property(A&&... args) { write().add_property(std::forward<A>(args)...); }
++        const property_value* find_property(string_id name, css_direction dir = css_direction_ltr) const
++        {
++            return data ? data->find_property(name, dir) : nullptr;
++        }
++        const property_value& get_property(string_id name) const { return read().get_property(name); }
++    };
++
+     class html_tag : public element
+     {
+         friend class elements_iterator;
+@@ -28,16 +59,16 @@ namespace litehtml
+         mutable uint32_t       m_random_id = 0;
+         string_vector          m_str_classes;
+         std::vector<string_id> m_classes;
+-        style                  m_style;
++        cascaded_style         m_style;
+         // Declarations produced by presentational attributes (width/height, size, rows/cols, ...).
+         // They are kept apart from m_style so refresh_styles() can re-apply them with the same
+         // priority they had when parse_attributes() ran: after the UA rules and before author rules.
+-        style                  m_attr_style;
++        cascaded_style         m_attr_style;
+         size_t                 m_attr_style_position = 0;
+         string_map             m_attrs;
+         std::vector<string_id> m_pseudo_classes;
+         // Declarations of the element-scoped ::selection rules that matched this element.
+-        style m_selection_style;
++        cascaded_style m_selection_style;
+         // Those rules, re-evaluated by refresh_styles() when media or pseudo classes change.
+         used_selector::vector m_selection_used_styles;
+ 
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 610792c..2dfa988 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -129,6 +129,11 @@ namespace litehtml
+             m_next_order = 0;
+         }
+ 
++        // An unresolved value can depend on the target's own attributes,
++        // sibling index, or per-element random seed even with equal parents.
++        size_t property_count() const { return m_properties.size(); }
++        bool element_dependent() const;
++        bool has_substitutions() const;
+         void subst_vars(const html_tag* el);
+ 
+       private:
+diff --git a/src/document.cpp b/src/document.cpp
+index 42c002d..c7334c5 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -6,6 +6,7 @@
+ #include "el_body.h"
+ #include "el_break.h"
+ #include "el_button.h"
++#include "css_sharing.h"
+ #include "el_form.h"
+ #include "el_cdata.h"
+ #include "el_comment.h"
+@@ -244,6 +245,7 @@ namespace litehtml
+ 
+             m_root->set_pseudo_class(_root_, true);
+ 
++            style_sharing pass(*this);
+             // apply master CSS
+             m_root->apply_stylesheet(m_master_css);
+ 
+@@ -289,6 +291,7 @@ namespace litehtml
+ 
+             // Initialize element::m_css
+             m_root->compute_styles();
++            pass.finish();
+ 
+             resolve_generated_quotes();
+ 
+@@ -2252,6 +2255,9 @@ namespace litehtml
+         {
+             return;
+         }
++        // Anonymous table, flex and block wrappers generated during init() can
++        // reuse display declarations and inherited properties in this pass.
++        style_sharing wrappers(*this);
+         m_root->clear_renders();
+         m_root_render = m_root->create_render_item(nullptr);
+         fix_tables_layout();
+@@ -2280,7 +2286,9 @@ namespace litehtml
+     bool document::update_styles(const std::function<void(const position&)>& redraw_box)
+     {
+         styles_update update;
++        style_sharing pass(*this);
+         const bool    changed = m_root->find_styles_changes(redraw_box, update);
++        pass.finish();
+         if(changed && resolve_generated_quotes())
+         {
+             // The quote text of the generated content changed, so the render tree has to be rebuilt.
+@@ -2501,8 +2509,10 @@ namespace litehtml
+         {
+             m_uses_viewport_width = m_uses_viewport_height = false;
+             rebuild_selection_style();
++            style_sharing pass(*this);
+             m_root->refresh_styles();
+             m_root->compute_styles();
++            pass.finish();
+             resolve_generated_quotes();
+             rebuild_render_tree();
+             return true;
+@@ -2523,8 +2533,10 @@ namespace litehtml
+             {
+                 m_culture.clear();
+             }
++            style_sharing pass(*this);
+             m_root->refresh_styles();
+             m_root->compute_styles();
++            pass.finish();
+             resolve_generated_quotes();
+             rebuild_render_tree();
+             return true;
+diff --git a/src/el_before_after.cpp b/src/el_before_after.cpp
+index 13f40bb..72fd9ce 100644
+--- a/src/el_before_after.cpp
++++ b/src/el_before_after.cpp
+@@ -77,7 +77,7 @@ void litehtml::el_before_after_base::compute_styles(bool recursive)
+     }
+     if(!generates)
+     {
+-        css().set_display(display_none);
++        writable_css().set_display(display_none);
+     }
+ }
+ 
+diff --git a/src/el_button.cpp b/src/el_button.cpp
+index c95e692..31870e8 100644
+--- a/src/el_button.cpp
++++ b/src/el_button.cpp
+@@ -22,7 +22,7 @@ namespace litehtml
+     el_button::el_button(const document::ptr& doc) :
+         html_tag(doc)
+     {
+-        m_css->set_display(display_inline_block);
++        writable_css().set_display(display_inline_block);
+     }
+ 
+     void el_button::parse_attributes()
+diff --git a/src/el_image.cpp b/src/el_image.cpp
+index 8d43c56..b754f6c 100644
+--- a/src/el_image.cpp
++++ b/src/el_image.cpp
+@@ -5,7 +5,7 @@
+ litehtml::el_image::el_image(const document::ptr& doc) :
+     html_tag(doc)
+ {
+-    m_css->set_display(display_inline_block);
++    writable_css().set_display(display_inline_block);
+ }
+ 
+ void litehtml::el_image::get_content_size(size& sz, pixel_t /*max_width*/)
+diff --git a/src/el_input.cpp b/src/el_input.cpp
+index 529c0a6..c1b9264 100644
+--- a/src/el_input.cpp
++++ b/src/el_input.cpp
+@@ -38,7 +38,7 @@ namespace litehtml
+     el_input::el_input(const document::ptr& doc) :
+         html_tag(doc)
+     {
+-        m_css->set_display(display_inline_block);
++        writable_css().set_display(display_inline_block);
+     }
+ 
+     void el_input::parse_type(const std::string& type)
+diff --git a/src/el_select.cpp b/src/el_select.cpp
+index dfc427f..e19c2ba 100644
+--- a/src/el_select.cpp
++++ b/src/el_select.cpp
+@@ -58,7 +58,7 @@ namespace litehtml
+     el_select::el_select(const document::ptr& doc) :
+         html_tag(doc)
+     {
+-        m_css->set_display(display_inline_block);
++        writable_css().set_display(display_inline_block);
+     }
+ 
+     void el_select::parse_attributes()
+diff --git a/src/el_style.cpp b/src/el_style.cpp
+index 14c4c97..d1b13a5 100644
+--- a/src/el_style.cpp
++++ b/src/el_style.cpp
+@@ -29,7 +29,7 @@ bool litehtml::el_style::appendChild(const ptr& el)
+ 
+ void litehtml::el_style::compute_styles(bool /* recursive */)
+ {
+-    css().set_display(display_none);
++    writable_css().set_display(display_none);
+ }
+ 
+ litehtml::string_id litehtml::el_style::tag() const
+diff --git a/src/el_svg.cpp b/src/el_svg.cpp
+index 50664b7..d799ec0 100644
+--- a/src/el_svg.cpp
++++ b/src/el_svg.cpp
+@@ -6,7 +6,7 @@
+ litehtml::el_svg::el_svg(const document::ptr& doc) :
+     html_tag(doc)
+ {
+-    m_css->set_display(display_inline_block);
++    writable_css().set_display(display_inline_block);
+ }
+ 
+ void litehtml::el_svg::ensure_loaded()
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index 7f628bd..74292f7 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -131,29 +131,34 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+     element::ptr el_parent = parent();
+     // All text children of one parent get identical styles (everything below depends only on the parent chain), so
+     // they share one css_properties owned by the parent instead of each holding a copy.
+-    if(el_parent)
++    if(el_parent && el_parent->m_text_css)
+     {
+-        if(!el_parent->m_text_css)
+-        {
+-            el_parent->m_text_css = std::make_shared<css_properties>();
+-        }
+         m_css = el_parent->m_text_css;
+-    } else if(m_css == unstyled_text_css())
+-    {
+-        m_css = std::make_shared<css_properties>(*m_css);
+-    }
+-
+-    if(el_parent)
++    } else
+     {
+-        css().line_height() = el_parent->css().line_height();
+-        css().set_font(el_parent->css().get_font());
+-        css().set_font_metrics(el_parent->css().get_font_metrics());
+-        css().set_white_space(el_parent->css().get_white_space());
+-        css().set_text_transform(el_parent->css().get_text_transform());
+-        css().set_visibility(el_parent->css().get_visibility());
++        m_css = std::make_shared<css_properties>();
++        if(el_parent)
++        {
++            el_parent->m_text_css = m_css;
++            css().line_height() = el_parent->css().line_height();
++            css().set_font(el_parent->css().get_font());
++            css().set_font_metrics(el_parent->css().get_font_metrics());
++            css().set_white_space(el_parent->css().get_white_space());
++            css().set_text_transform(el_parent->css().get_text_transform());
++            css().set_visibility(el_parent->css().get_visibility());
++        }
++        css().set_display(display_inline_text);
++        css().set_float(float_none);
++        for(auto p = el_parent; p && p->css().get_display() == display_inline; p = p->parent())
++        {
++            if(p->css().get_position() == element_position_relative)
++            {
++                css().set_offsets(p->css().get_offsets());
++                css().set_position(element_position_relative);
++                break;
++            }
++        }
+     }
+-    css().set_display(display_inline_text);
+-    css().set_float(float_none);
+ 
+     if(m_css->get_text_transform() != text_transform_none)
+     {
+@@ -186,22 +191,6 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+         m_transformed_text.reset();
+     }
+ 
+-    element::ptr p = parent();
+-    while(p && p->css().get_display() == display_inline)
+-    {
+-        if(p->css().get_position() == element_position_relative)
+-        {
+-            css().set_offsets(p->css().get_offsets());
+-            css().set_position(element_position_relative);
+-            break;
+-        }
+-        p = p->parent();
+-    }
+-    if(p)
+-    {
+-        css().set_position(element_position_static);
+-    }
+-
+     if(is_white_space())
+     {
+         m_transformed_text = " ";
+diff --git a/src/el_textarea.cpp b/src/el_textarea.cpp
+index a08b3c5..aa9ab46 100644
+--- a/src/el_textarea.cpp
++++ b/src/el_textarea.cpp
+@@ -33,7 +33,7 @@ namespace litehtml
+     el_textarea::el_textarea(const document::ptr& doc) :
+         html_tag(doc)
+     {
+-        m_css->set_display(display_inline_block);
++        writable_css().set_display(display_inline_block);
+     }
+ 
+     void el_textarea::parse_attributes()
+diff --git a/src/element.cpp b/src/element.cpp
+index 711b0a0..bfc409d 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -20,10 +20,12 @@ namespace litehtml
+         return ret;                                                                                                    \
+     }
+ 
+-    element::element(const document::ptr& doc) :
+-        m_doc(doc),
+-        m_css(std::make_shared<css_properties>())
++    element::element(const document::ptr& doc) : m_doc(doc)
+     {
++        // Avoid a full computed style on every node while the parser still
++        // owns the source tree and the cascade has not been matched yet.
++        static const auto initial = std::make_shared<css_properties>();
++        m_css = initial;
+     }
+ 
+     element::element(const document::ptr& doc, std::shared_ptr<css_properties> css) :
+@@ -815,10 +817,10 @@ namespace litehtml
+     {
+         for(const auto& used_style : m_used_styles)
+         {
+-            if(used_style->m_selector->is_media_valid())
++            if(used_style.m_selector->is_media_valid())
+             {
+-                int res = select(*(used_style->m_selector), true);
+-                if((res == select_no_match && used_style->m_used) || (res != select_no_match && !used_style->m_used))
++                int res = select(*(used_style.m_selector), true);
++                if((res == select_no_match && used_style.m_used) || (res != select_no_match && !used_style.m_used))
+                 {
+                     return true;
+                 }
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index d290080..61caa0b 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "html.h"
+ #include "document.h"
++#include "css_sharing.h"
+ #include "document_container.h"
+ #include "html_microsyntaxes.h"
+ #include "html_tag.h"
+@@ -118,16 +119,19 @@ namespace litehtml
+     litehtml::html_tag::html_tag(const std::shared_ptr<document>& doc) :
+         element(doc)
+     {
+-        m_attr_style.m_cascade_scope = cascade_scope_presentational_hints;
+     }
+ 
+     litehtml::html_tag::html_tag(const element::ptr& parent, const std::string& style) :
+         element(parent->get_document())
+     {
+-        m_attr_style.m_cascade_scope = cascade_scope_presentational_hints;
+-        litehtml::style st;
+-        st.add(style);
+-        add_style(st);
++        auto doc = get_document();
++        if(doc && doc->sharing)
++        {
++            doc->sharing->add_inline(m_style, style.c_str());
++        } else
++        {
++            m_style.write().add(style);
++        }
+         this->parent(parent);
+         compute_styles();
+     }
+@@ -336,7 +340,7 @@ namespace litehtml
+                     {
+                         matched = apply_selection_rule(*sel);
+                     }
+-                    m_selection_used_styles.push_back(std::make_unique<used_selector>(sel, matched));
++                    m_selection_used_styles.emplace_back(sel, matched);
+                 }
+                 continue;
+             }
+@@ -345,7 +349,7 @@ namespace litehtml
+ 
+             if(apply != select_no_match)
+             {
+-                used_selector::ptr us = std::make_unique<used_selector>(sel, false);
++                used_selector us(sel, false);
+ 
+                 if(sel->is_media_valid())
+                 {
+@@ -383,7 +387,7 @@ namespace litehtml
+                                 add_style(*sel->m_style);
+                             }
+                         }
+-                        us->m_used = true;
++                        us.m_used = true;
+                     };
+ 
+                     if(apply & select_match_with_placeholder)
+@@ -391,7 +395,7 @@ namespace litehtml
+                         if(!(apply & select_match_pseudo_class) || select(*sel, true))
+                         {
+                             apply_placeholder_style(*sel->m_style);
+-                            us->m_used = true;
++                            us.m_used = true;
+                         }
+                     } else if(apply & select_match_pseudo_class)
+                     {
+@@ -403,7 +407,7 @@ namespace litehtml
+                             } else
+                             {
+                                 add_style(*sel->m_style);
+-                                us->m_used = true;
++                                us.m_used = true;
+                             }
+                         }
+                     } else if((apply & (select_match_with_after | select_match_with_before)))
+@@ -412,7 +416,7 @@ namespace litehtml
+                     } else
+                     {
+                         add_style(*sel->m_style);
+-                        us->m_used = true;
++                        us.m_used = true;
+                     }
+                 }
+                 m_used_styles.push_back(std::move(us));
+@@ -518,7 +522,10 @@ namespace litehtml
+         const char*   style = get_attr("style");
+         document::ptr doc   = get_document();
+ 
+-        if(style)
++        if(style && doc->sharing && strlen(style) <= 1024)
++        {
++            doc->sharing->add_inline(m_style, style);
++        } else if(style)
+         {
+             // Element-attached styles are sorted after all style rules of the same importance, including the
+             // !important declarations of cascade layers.
+@@ -528,10 +535,27 @@ namespace litehtml
+             m_style.combine(inline_style);
+         }
+ 
+-        m_style.subst_vars(this);
+         m_selection_style.subst_vars(this);
+-
+-        m_css->compute(this, doc);
++        m_text_css.reset();
++        auto ancestor = parent();
++        auto* pass = doc->sharing;
++        auto* entry = pass && ancestor ? pass->computed(m_style, ancestor->m_css, tag(), is_replaced()) : nullptr;
++        if(entry && entry->computed)
++        {
++            m_style.replace(entry->resolved);
++            m_css = entry->computed;
++            m_text_css = entry->text;
++        } else
++        {
++            m_style.subst_vars(this);
++            m_css = std::make_shared<css_properties>();
++            m_css->compute(this, doc);
++            if(entry)
++            {
++                entry->resolved = m_style.storage();
++                entry->computed = m_css;
++            }
++        }
+ 
+         if(recursive)
+         {
+@@ -539,6 +563,7 @@ namespace litehtml
+             {
+                 el->compute_styles();
+             }
++            if(entry && m_text_css) entry->text = m_text_css;
+         }
+     }
+ 
+@@ -2103,7 +2128,9 @@ namespace litehtml
+ 
+     void litehtml::html_tag::add_style(const style& style)
+     {
+-        m_style.combine(style);
++        auto doc = get_document();
++        if(doc && doc->sharing) doc->sharing->combine(m_style, style);
++        else m_style.combine(style);
+         handle_counter_properties();
+     }
+ 
+@@ -2114,13 +2141,13 @@ namespace litehtml
+         {
+             return false;
+         }
+-        m_selection_style.combine(*selector.m_style, is_selection_property);
++        m_selection_style.write().combine(*selector.m_style, is_selection_property);
+         return true;
+     }
+ 
+     const litehtml::style* litehtml::html_tag::get_selection_style() const
+     {
+-        return m_selection_style.empty() ? nullptr : &m_selection_style;
++        return m_selection_style.read().empty() ? nullptr : m_selection_style.storage().get();
+     }
+ 
+     void litehtml::html_tag::apply_placeholder_style(const style& /*style*/) {}
+@@ -2140,11 +2167,11 @@ namespace litehtml
+ 
+         // Presentational hints must be applied after the UA rules and before the author rules, the
+         // same position they had when parse_attributes() ran.
+-        bool       hints_applied = m_attr_style.empty();
++        bool       hints_applied = m_attr_style.read().empty();
+         const auto apply_hints   = [this, &hints_applied]() {
+             if(!hints_applied)
+             {
+-                m_style.combine(m_attr_style);
++                m_style.combine(m_attr_style.read());
+                 hints_applied = true;
+             }
+         };
+@@ -2158,67 +2185,67 @@ namespace litehtml
+             }
+             ++used_index;
+ 
+-            usel->m_used = false;
++            usel.m_used = false;
+ 
+-            if(usel->m_selector->is_media_valid())
++            if(usel.m_selector->is_media_valid())
+             {
+-                int apply = select(*usel->m_selector, false);
++                int apply = select(*usel.m_selector, false);
+ 
+                 if(apply != select_no_match)
+                 {
+                     if(apply & select_match_with_placeholder)
+                     {
+-                        if(!(apply & select_match_pseudo_class) || select(*usel->m_selector, true))
++                        if(!(apply & select_match_pseudo_class) || select(*usel.m_selector, true))
+                         {
+-                            apply_placeholder_style(*usel->m_selector->m_style);
+-                            usel->m_used = true;
++                            apply_placeholder_style(*usel.m_selector->m_style);
++                            usel.m_used = true;
+                         }
+                     } else if(apply & select_match_pseudo_class)
+                     {
+-                        if(select(*usel->m_selector, true))
++                        if(select(*usel.m_selector, true))
+                         {
+                             if(apply & select_match_with_after)
+                             {
+-                                element::ptr el = get_element_after(*usel->m_selector->m_style, false);
++                                element::ptr el = get_element_after(*usel.m_selector->m_style, false);
+                                 if(el)
+                                 {
+-                                    el->add_style(*usel->m_selector->m_style);
++                                    el->add_style(*usel.m_selector->m_style);
+                                 }
+-                                usel->m_used = true;
++                                usel.m_used = true;
+                             } else if(apply & select_match_with_before)
+                             {
+-                                element::ptr el = get_element_before(*usel->m_selector->m_style, false);
++                                element::ptr el = get_element_before(*usel.m_selector->m_style, false);
+                                 if(el)
+                                 {
+-                                    el->add_style(*usel->m_selector->m_style);
++                                    el->add_style(*usel.m_selector->m_style);
+                                 }
+-                                usel->m_used = true;
++                                usel.m_used = true;
+                             } else
+                             {
+-                                add_style(*usel->m_selector->m_style);
+-                                usel->m_used = true;
++                                add_style(*usel.m_selector->m_style);
++                                usel.m_used = true;
+                             }
+                         }
+                     } else if(apply & select_match_with_after)
+                     {
+-                        element::ptr el = get_element_after(*usel->m_selector->m_style, false);
++                        element::ptr el = get_element_after(*usel.m_selector->m_style, false);
+                         if(el)
+                         {
+-                            el->add_style(*usel->m_selector->m_style);
++                            el->add_style(*usel.m_selector->m_style);
+                         }
+-                        usel->m_used = true;
++                        usel.m_used = true;
+                     } else if(apply & select_match_with_before)
+                     {
+-                        element::ptr el = get_element_before(*usel->m_selector->m_style, false);
++                        element::ptr el = get_element_before(*usel.m_selector->m_style, false);
+                         if(el)
+                         {
+-                            el->add_style(*usel->m_selector->m_style);
++                            el->add_style(*usel.m_selector->m_style);
+                         }
+-                        usel->m_used = true;
++                        usel.m_used = true;
+                     } else
+                     {
+-                        add_style(*usel->m_selector->m_style);
+-                        usel->m_used = true;
++                        add_style(*usel.m_selector->m_style);
++                        usel.m_used = true;
+                     }
+                 }
+             }
+@@ -2228,10 +2255,10 @@ namespace litehtml
+ 
+         for(auto& usel : m_selection_used_styles)
+         {
+-            usel->m_used = false;
+-            if(usel->m_selector->is_media_valid() && apply_selection_rule(*usel->m_selector))
++            usel.m_used = false;
++            if(usel.m_selector->is_media_valid() && apply_selection_rule(*usel.m_selector))
+             {
+-                usel->m_used = true;
++                usel.m_used = true;
+             }
+         }
+     }
+@@ -2293,9 +2320,10 @@ namespace litehtml
+     // https://html.spec.whatwg.org/multipage/rendering.html#maps-to-the-pixel-length-property
+     void html_tag::add_attr_property(string_id prop_name, const css_token_vector& tokens)
+     {
+-        if(m_attr_style.empty())
++        if(m_attr_style.read().empty())
+         {
+             m_attr_style_position = m_used_styles.size();
++            m_attr_style.write().m_cascade_scope = cascade_scope_presentational_hints;
+         }
+         m_attr_style.add_property(prop_name, tokens);
+         // Keep the hint in the current style as well; refresh_styles() rebuilds m_style and
+diff --git a/src/table.cpp b/src/table.cpp
+index 2ab6995..bee3642 100644
+--- a/src/table.cpp
++++ b/src/table.cpp
+@@ -348,7 +348,7 @@ void litehtml::table_grid::finish(table_layout layout)
+         {
+             if(cell(col, row)->el && cell(col, row)->colspan == 1)
+             {
+-                cell(col, row)->el->src_el()->css().set_width(m_columns[col].css_width);
++                cell(col, row)->el->src_el()->writable_css().set_width(m_columns[col].css_width);
+             }
+         }
+     }

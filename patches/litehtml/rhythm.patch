@@ -1,0 +1,372 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index 9c2222d..fc26984 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -35,6 +35,17 @@ namespace litehtml
+     // CSS Properties types
+     using css_line_height_t = css_property<css_length, pixel_t>;
+ 
++    // Used margins are physical. The container maps the requested logical edges to them.
++    enum margin_side { trim_top = 1, trim_bottom = 2, trim_left = 4, trim_right = 8 };
++    struct block_spacing
++    {
++        float step = -1; // none, distinct from zero which still establishes a formatting context
++        enum insertion : unsigned char { margin, padding, content } insert = margin;
++        enum alignment : unsigned char { automatic, center, start, end } align = automatic;
++        enum rounding : unsigned char { up, down, nearest } round = up;
++        unsigned char trim = 0;
++    };
++
+     class css_properties
+     {
+       private:
+@@ -45,6 +56,8 @@ namespace litehtml
+         overflow         m_overflow_y  = overflow_visible;
+         white_space      m_white_space = white_space_normal;
+         text_layout      m_text;
++        block_spacing    m_spacing;
++        void compute_spacing(const html_tag& el, const std::shared_ptr<document>& doc);
+         std::shared_ptr<const struct text_overflow_style> m_text_overflow;
+         void compute_text(const html_tag& el, const std::shared_ptr<document>& doc);
+         style_display    m_display     = display_inline;
+@@ -193,6 +206,13 @@ namespace litehtml
+         overflow get_overflow_x() const;
+         overflow get_overflow_y() const;
+ 
++        const block_spacing& spacing() const { return m_spacing; }
++        int margin_trim() const
++        {
++            const int trim = m_spacing.trim;
++            return m_direction == css_direction_rtl ? (trim & (trim_top | trim_bottom)) |
++                ((trim & trim_left) << 1) | ((trim & trim_right) >> 1) : trim;
++        }
+         const text_layout& text() const { return m_text; }
+         const text_overflow_style* text_overflow() const { return m_text_overflow.get(); }
+         void set_text_layout(const text_layout& value) { m_text = value; }
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 9d270fb..e582a97 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -111,6 +111,8 @@ namespace litehtml
+         bool                     m_borders_overridden           = false;
+         bool                     m_skip                         = false;
+         bool                     m_anchor_hidden                = false;
++        unsigned char            m_trimmed_margins = 0;
++        void                     apply_block_step();
+         bool                     m_height_dependent             = false;
+         uint64_t                 m_height_dependency_generation = 0;
+ 
+@@ -820,6 +822,8 @@ namespace litehtml
+         void    apply_relative_shift(const containing_block_context& containing_block_size);
+         // How far position: relative moves this element (0, 0 when it isn't relatively positioned)
+         position relative_shift(const containing_block_context& containing_block_size) const;
++        void     trim_margins(int sides);
++        bool     trimmed(int side) const { return (m_trimmed_margins & side) != 0; }
+         void     calc_outlines(pixel_t parent_width);
+         pixel_t  calc_auto_margins(pixel_t parent_width); // returns left margin
+ 
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 8c0ce79..ce0b32c 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -236,6 +236,7 @@ namespace litehtml
+         void parse_align_self(string_id name, const css_token_vector& tokens, bool important);
+         void parse_grid(string_id name, const css_token_vector& tokens, bool important);
+         void parse_columns(const css_token_vector& tokens, bool important);
++        bool parse_block_spacing(string_id name, const css_token_vector& tokens, bool important, bool variables);
+         bool parse_gap_rule(string_id name, const css_token_vector& tokens, bool important, bool variables,
+                             document_container* container);
+ 
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 691f7e6..e2f41d6 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -424,6 +424,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     m_cursor  = el->get_property<std::string>(_cursor_, true, "auto", offset(m_cursor));
+ 
+     compute_text(*el, doc);
++    compute_spacing(*el, doc);
+     doc->cvt_units(m_css_text_indent, m_font_metrics, 0_px);
+ 
+     m_list_style_type = static_cast<list_style_type>(
+@@ -1140,6 +1141,9 @@ std::string litehtml::css_properties::layout_signature() const
+     add_int("indent_flags", int(m_text.hanging) | (m_text.each_line << 1));
+     add_float("tab_size", m_text.tab_number ? m_text.tab_size : -m_text.tab_size);
+     add_float("line_step", m_text.line_step);
++    if(m_spacing.step >= 0) add_float("block_step", m_spacing.step);
++    if(m_spacing.trim || m_spacing.align || m_spacing.insert || m_spacing.round)
++        add_int("block_spacing", m_spacing.trim | m_spacing.align << 8 | m_spacing.insert << 12 | m_spacing.round << 16);
+     add_float("line_padding", m_text.line_padding);
+     if(m_text_overflow) append_overflow_hash(ret, *m_text_overflow);
+     add_int("text_transform", static_cast<int>(m_text_transform));
+diff --git a/src/element.cpp b/src/element.cpp
+index e705a11..ab000a7 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -988,6 +988,7 @@ namespace litehtml
+         }
+         // A multi-column container establishes an independent block formatting context.
+         // https://drafts.csswg.org/css-multicol-1/#the-multi-column-model
++        if(m_css->spacing().step >= 0 && is_block_box()) return true;
+         if(m_css->is_multicol_container() || m_css->isolates_layout() ||
+            (m_css->has_size_container() && m_css->has_principal_box()))
+         {
+diff --git a/src/flex_item.cpp b/src/flex_item.cpp
+index a3c4b40..2cd0d5c 100644
+--- a/src/flex_item.cpp
++++ b/src/flex_item.cpp
+@@ -212,19 +212,19 @@ litehtml::pixel_t litehtml::flex_item::get_first_baseline(litehtml::baseline::_b
+ void litehtml::flex_item_row_direction::direction_specific_init(const litehtml::containing_block_context& self_size,
+                                                                 litehtml::formatting_context* /* fmt_ctx */)
+ {
+-    if(el->css().get_margins().left.is_predefined())
++    if(el->css().get_margins().left.is_predefined() && !el->trimmed(trim_left))
+     {
+         auto_margin_main_start = 0_px;
+     }
+-    if(el->css().get_margins().right.is_predefined())
++    if(el->css().get_margins().right.is_predefined() && !el->trimmed(trim_right))
+     {
+         auto_margin_main_end = 0_px;
+     }
+-    if(el->css().get_margins().top.is_predefined())
++    if(el->css().get_margins().top.is_predefined() && !el->trimmed(trim_top))
+     {
+         auto_margin_cross_start = true;
+     }
+-    if(el->css().get_margins().bottom.is_predefined())
++    if(el->css().get_margins().bottom.is_predefined() && !el->trimmed(trim_bottom))
+     {
+         auto_margin_cross_end = true;
+     }
+@@ -433,19 +433,19 @@ void litehtml::flex_item_column_direction::direction_specific_init(const litehtm
+         height.is_predefined() ||
+         (height.has_percentage() && percentage_base.type == containing_block_context::cbc_value_type_auto);
+ 
+-    if(el->css().get_margins().top.is_predefined())
++    if(el->css().get_margins().top.is_predefined() && !el->trimmed(trim_top))
+     {
+         auto_margin_main_start = 0_px;
+     }
+-    if(el->css().get_margins().bottom.is_predefined())
++    if(el->css().get_margins().bottom.is_predefined() && !el->trimmed(trim_bottom))
+     {
+         auto_margin_main_end = 0_px;
+     }
+-    if(el->css().get_margins().left.is_predefined())
++    if(el->css().get_margins().left.is_predefined() && !el->trimmed(trim_left))
+     {
+         auto_margin_cross_start = true;
+     }
+-    if(el->css().get_margins().right.is_predefined())
++    if(el->css().get_margins().right.is_predefined() && !el->trimmed(trim_right))
+     {
+         auto_margin_cross_end = true;
+     }
+diff --git a/src/render_block_context.cpp b/src/render_block_context.cpp
+index 03d5e33..54f66b9 100644
+--- a/src/render_block_context.cpp
++++ b/src/render_block_context.cpp
+@@ -7,6 +7,7 @@
+ 
+ namespace
+ {
++    bool in_flow(const litehtml::render_item& item);
+     bool moves_with_cell_content(const litehtml::render_item& el)
+     {
+         return el.src_el()->css().get_display() != litehtml::display_none &&
+@@ -25,6 +26,15 @@ litehtml::pixel_t litehtml::render_item_block_context::_render_content(pixel_t /
+     pixel_t child_top   = 0_px;
+     pixel_t last_margin = 0_px;
+     bool    is_first    = true;
++    int trim = css().spacing().trim;
++    if(trimmed(trim_top) && collapse_top_margin()) trim |= trim_top;
++    if(trimmed(trim_bottom) && collapse_bottom_margin()) trim |= trim_bottom;
++    const render_item* last = nullptr;
++    if(trim & trim_bottom)
++    {
++        auto it = std::find_if(m_children.rbegin(), m_children.rend(), [](const auto& item) { return in_flow(*item); });
++        if(it != m_children.rend()) last = it->get();
++    }
+     for(const auto& el : m_children)
+     {
+         // we don't need to process absolute and fixed positioned element on the second pass
+@@ -54,6 +64,7 @@ litehtml::pixel_t litehtml::render_item_block_context::_render_content(pixel_t /
+                 pixel_t child_width = self_size.render_width;
+                 pixel_t top_margin  = m_margins.top;
+ 
++                el->trim_margins((is_first ? trim & trim_top : 0) | (el.get() == last ? trim_bottom : 0));
+                 el->calc_outlines(self_size.width);
+ 
+                 // Collapse top margin
+diff --git a/src/render_flex.cpp b/src/render_flex.cpp
+index cddce17..8ffd0dc 100644
+--- a/src/render_flex.cpp
++++ b/src/render_flex.cpp
+@@ -465,6 +465,7 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+         {
+             item = std::make_shared<flex_item_column_direction>(el);
+         }
++        el->trim_margins(0);
+         item->init(self_size, css().get_flex_align_items(), fmt_ctx);
+         item->src_order = src_order++;
+ 
+@@ -494,11 +495,22 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+         });
+     }
+ 
++    const auto trim = css().margin_trim();
++    const auto main_start = is_row_direction ? (reverse_main ? trim_right : trim_left) :
++                                               (reverse_main ? trim_bottom : trim_top);
++    const auto main_end   = is_row_direction ? (reverse_main ? trim_left : trim_right) :
++                                               (reverse_main ? trim_top : trim_bottom);
++    const auto outer_margin = [trim](const auto& item, margin_side side) {
++        if(!(trim & side)) return 0_px;
++        const auto& m = item->el->get_margins();
++        return side == trim_top ? m.top : side == trim_bottom ? m.bottom : side == trim_left ? m.left : m.right;
++    };
+     // Add flex items to lines
+     for(auto& item : items)
+     {
+         if(!line.items.empty() && !single_line &&
+-           line.main_size + line.gap_size() + main_gap + item->main_size > container_main_size)
++           line.main_size + line.gap_size() + main_gap + item->main_size -
++               outer_margin(line.items.front(), main_start) - outer_margin(item, main_end) > container_main_size)
+         {
+             lines.emplace_back(line);
+             line = flex_line(reverse_main, reverse_cross, logical_main_reverse, logical_cross_reverse,
+@@ -521,6 +533,37 @@ std::list<litehtml::flex_line> litehtml::render_item_flex::get_lines(
+     {
+         lines.emplace_back(line);
+     }
++    if(trim)
++    {
++        const auto cross_start = is_row_direction ? (reverse_cross ? trim_bottom : trim_top) :
++                                                   (reverse_cross ? trim_right : trim_left);
++        const auto cross_end   = is_row_direction ? (reverse_cross ? trim_top : trim_bottom) :
++                                                   (reverse_cross ? trim_left : trim_right);
++        for(auto& current : lines)
++        {
++            const int cross = (&current == &lines.front() ? cross_start : 0) |
++                              (&current == &lines.back() ? cross_end : 0);
++            for(auto& item : current.items)
++            {
++                const auto sides = trim & (cross | (item == current.items.front() ? main_start : 0) |
++                                                   (item == current.items.back() ? main_end : 0));
++                if(!sides) continue;
++                // Recompute the item's contributions and auto-margin participation before flexing.
++                auto trimmed = is_row_direction ? std::shared_ptr<flex_item>(std::make_shared<flex_item_row_direction>(item->el)) :
++                                                  std::shared_ptr<flex_item>(std::make_shared<flex_item_column_direction>(item->el));
++                item->el->trim_margins(sides);
++                trimmed->init(self_size, css().get_flex_align_items(), fmt_ctx);
++                trimmed->src_order = item->src_order;
++                current.main_size += trimmed->main_size - item->main_size;
++                current.base_size += trimmed->base_size - item->base_size;
++                if(!item->auto_margin_main_start.is_default() && trimmed->auto_margin_main_start.is_default())
++                    --current.num_auto_margin_main_start;
++                if(!item->auto_margin_main_end.is_default() && trimmed->auto_margin_main_end.is_default())
++                    --current.num_auto_margin_main_end;
++                item = std::move(trimmed);
++            }
++        }
++    }
+     return lines;
+ }
+ 
+diff --git a/src/render_grid.cpp b/src/render_grid.cpp
+index 0f8e6b8..5d32d0e 100644
+--- a/src/render_grid.cpp
++++ b/src/render_grid.cpp
+@@ -6,6 +6,23 @@ namespace litehtml
+ {
+     namespace
+     {
++        void trim_grid_edges(const std::vector<std::shared_ptr<render_item>>& children,
++                             const std::vector<grid_area>& areas, const grid_area& bounds, const css_properties& style)
++        {
++            const auto first = style.get_direction() == css_direction_rtl ? trim_right : trim_left;
++            const auto last = first == trim_left ? trim_right : trim_left;
++            const int trim = style.margin_trim();
++            for(size_t index = 0; index < children.size(); ++index)
++            {
++                const auto& area = areas[index];
++                int sides = (area.column_start == bounds.column_start ? first : 0) |
++                            (area.column_end == bounds.column_end ? last : 0) |
++                            (area.row_start == bounds.row_start ? trim_top : 0) |
++                            (area.row_end == bounds.row_end ? trim_bottom : 0);
++                children[index]->trim_margins(sides & trim);
++            }
++        }
++
+         grid_item_placement item_placement(const std::shared_ptr<render_item>& item)
+         {
+             grid_item_placement placement{
+@@ -440,6 +457,7 @@ namespace litehtml
+                             std::max(static_cast<int>(row_names.size()), template_areas.rows),
+                             css().get_grid_auto_flow(), areas, bounds, &column_names, &row_names))
+         {
++            trim_grid_edges(children, areas, bounds, css());
+             auto min_tracks = make_tracks(css().get_grid_template_columns(), css().get_grid_auto_column_pattern(),
+                                           bounds.column_start, bounds.column_end, 0_px, false);
+             auto max_tracks = min_tracks;
+@@ -639,6 +657,7 @@ namespace litehtml
+             m_pos.height = top;
+             return m_pos.width;
+         }
++        trim_grid_edges(children, areas, bounds, css());
+         m_placed_areas = areas;
+         auto columns   = make_tracks(columns_resolved, css().get_grid_auto_column_pattern(), bounds.column_start,
+                                      bounds.column_end, width, true);
+@@ -993,10 +1012,10 @@ namespace litehtml
+             bool        stretch_width  = is_one_of(horizontal, flex_align_items_normal, flex_align_items_stretch);
+             bool        stretch_height = is_one_of(vertical, flex_align_items_normal, flex_align_items_stretch);
+             const auto& margins        = children[index]->css().get_margins();
+-            const bool  auto_left      = margins.left.is_predefined();
+-            const bool  auto_right     = margins.right.is_predefined();
+-            const bool  auto_top       = margins.top.is_predefined();
+-            const bool  auto_bottom    = margins.bottom.is_predefined();
++            const bool  auto_left      = margins.left.is_predefined() && !children[index]->trimmed(trim_left);
++            const bool  auto_right     = margins.right.is_predefined() && !children[index]->trimmed(trim_right);
++            const bool  auto_top       = margins.top.is_predefined() && !children[index]->trimmed(trim_top);
++            const bool  auto_bottom    = margins.bottom.is_predefined() && !children[index]->trimmed(trim_bottom);
+             stretch_width              = stretch_width && !auto_left && !auto_right;
+             stretch_height             = stretch_height && !auto_top && !auto_bottom;
+             children[index]->calc_outlines(area_width);
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 7d5aafa..fb62935 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -575,6 +575,7 @@ litehtml::pixel_t litehtml::render_item::execute_render(pixel_t x, pixel_t y,
+     formatting_context fmt;
+     auto               ret = _render(x, y, containing_block_size, &fmt, second_pass);
+     fmt.apply_relative_shift(containing_block_size);
++    if(css().spacing().step > 0 && src_el()->is_block_box()) apply_block_step();
+ 
+     if(generation != 0)
+     {
+@@ -727,6 +728,13 @@ void litehtml::render_item::calc_outlines(pixel_t parent_width)
+ 
+         m_margins.top    = m_element->css().get_margins().top.calc_percent(parent_width);
+         m_margins.bottom = m_element->css().get_margins().bottom.calc_percent(parent_width);
++        if(m_trimmed_margins)
++        {
++            if(trimmed(trim_top))    m_margins.top    = 0_px;
++            if(trimmed(trim_bottom)) m_margins.bottom = 0_px;
++            if(trimmed(trim_left))   m_margins.left   = 0_px;
++            if(trimmed(trim_right))  m_margins.right  = 0_px;
++        }
+     }
+ 
+     if(!ignores_padding())
+diff --git a/src/style.cpp b/src/style.cpp
+index de13382..eee8f81 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1413,6 +1413,7 @@ namespace litehtml
+             return;
+         }
+ 
++        if(name > _text_shadow_ && parse_block_spacing(name, value, important, vars != var_check::none)) return;
+         if(((name >= _column_rule_ && name <= _column_rule_width_) || name > _text_shadow_) &&
+            parse_gap_rule(name, value, important, vars != var_check::none, container)) return;
+ 

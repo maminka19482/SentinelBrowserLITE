@@ -1,0 +1,101 @@
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -37032,7 +37032,7 @@
+ /* create a function object from a function definition. The function
+    definition is freed. All the child functions are also created. It
+    must be done this way to resolve all the variables. */
+-static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
++static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd, bool scan)
+ {
+     JSValue func_obj;
+     JSFunctionBytecode *b;
+@@ -37089,7 +37089,7 @@
+             goto fail;
+     }
+ 
+-    if (retain_function_source(ctx, fd))
++    if (!scan && retain_function_source(ctx, fd))
+         goto fail;
+ 
+     /* first create all the child functions */
+@@ -37099,7 +37099,7 @@
+ 
+         fd1 = list_entry(el, JSFunctionDef, link);
+         cpool_idx = fd1->parent_cpool_idx;
+-        func_obj = js_create_function(ctx, fd1);
++        func_obj = js_create_function(ctx, fd1, scan);
+         if (JS_IsException(func_obj))
+             goto fail;
+         /* save it in the constant pool */
+@@ -37121,6 +37121,13 @@
+ 
+     if (resolve_variables(ctx, fd))
+         goto fail;
++
++    /* Discovery needs syntax and binding checks, including private names
++       in nested functions. No child bytecode or debug tables survive it. */
++    if (scan) {
++        js_free_function_def(ctx, fd);
++        return JS_UNDEFINED;
++    }
+ 
+ #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PASS2
+     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PASS2)) {
+@@ -38245,9 +38252,10 @@
+ 
+ /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
+ /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
+-static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+-                                 const char *input, size_t input_len,
+-                                 const char *filename, int line, int flags, int scope_idx)
++static JSValue js_compile_eval(JSContext *ctx, JSValueConst this_obj,
++                               const char *input, size_t input_len,
++                               const char *filename, int line, int flags, int scope_idx,
++                               bool scan)
+ {
+     JSParseState s1, *s = &s1;
+     int err, eval_type;
+@@ -38341,7 +38349,7 @@
+         m->has_tla = fd->has_await;
+ 
+     /* create the function object and all the enclosed functions */
+-    fun_obj = js_create_function(ctx, fd);
++    fun_obj = js_create_function(ctx, fd, scan);
+     if (JS_IsException(fun_obj))
+         goto fail1;
+     /* Could add a flag to avoid resolution if necessary */
+@@ -38349,6 +38357,10 @@
+         m->func_obj = fun_obj;
+         if (js_resolve_module(ctx, m) < 0)
+             goto fail1;
++        if (scan) {
++            js_free_module_def(ctx, m);
++            return JS_UNDEFINED;
++        }
+         fun_obj = JS_NewModuleValue(ctx, m);
+     }
+     if (flags & JS_EVAL_FLAG_COMPILE_ONLY) {
+@@ -38362,6 +38374,22 @@
+     if (m)
+         js_free_module_def(ctx, m);
+     return JS_EXCEPTION;
++}
++
++static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
++                                 const char *input, size_t input_len,
++                                 const char *filename, int line, int flags, int scope_idx)
++{
++    return js_compile_eval(ctx, this_obj, input, input_len, filename, line, flags, scope_idx, false);
++}
++
++/* Host-only entry for a disposable scanner context. Normalization and the
++   loader still see import attributes. Never expose an uncompiled module. */
++int SBL_ScanModule(JSContext *ctx, const char *input, size_t input_len)
++{
++    JSValue result = js_compile_eval(ctx, JS_UNDEFINED, input, input_len, "<scan>", 1,
++                                    JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY, -1, true);
++    return JS_IsException(result) ? -1 : 0;
+ }
+ 
+ #endif // QJS_DISABLE_PARSER

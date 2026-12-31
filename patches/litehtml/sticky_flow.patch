@@ -1,0 +1,49 @@
+diff --git a/src/document.cpp b/src/document.cpp
+index e46ac23..b3ce29d 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -2322,10 +2322,18 @@ namespace litehtml
+             port.y -= y;
+             // Table cells, rows and row groups share the table's coordinates.
+             // Inlines are laid out in their nearest block container.
+-            while(is_one_of(block->css().get_display(), display_table_row, display_table_row_group,
+-                             display_table_header_group, display_table_footer_group, display_inline) && block->parent())
++            pixel_t cb_x = 0_px, cb_y = 0_px;
++            while(block->parent() && (is_one_of(block->css().get_display(), display_table_row, display_table_row_group,
++                                                 display_table_header_group, display_table_footer_group, display_inline) ||
++                                      block->src_el()->tag() == empty_id))
++            {
++                // A mixed block/inline flow wraps each inline run in an
++                // anonymous line container. Its height does not limit sticking.
++                cb_x -= block->m_pos.x;
++                cb_y -= block->m_pos.y;
+                 block = block->parent();
+-            position cb{0_px, 0_px, block->m_pos.width, block->m_pos.height};
++            }
++            position cb{cb_x, cb_y, block->m_pos.width, block->m_pos.height};
+             if(auto* scroll = block->scrollport())
+             {
+                 cb.x += scroll->get_min_h_scroll();
+diff --git a/src/render_block_context.cpp b/src/render_block_context.cpp
+index 39dd9ca..6338352 100644
+--- a/src/render_block_context.cpp
++++ b/src/render_block_context.cpp
+@@ -125,6 +125,7 @@ litehtml::pixel_t litehtml::render_item_block_context::_render_content(pixel_t /
+                             top_margin = m_margins.top;
+                         }
+                     }
++                    if(css().get_direction() == css_direction_rtl) child_width = new_pos.width;
+                     rw  = el->render(new_pos.left, new_pos.top, self_size.new_width(new_pos.width), fmt_ctx);
+                     rw += self_size.render_width.value - new_pos.width;
+                 } else
+@@ -133,6 +134,10 @@ litehtml::pixel_t litehtml::render_item_block_context::_render_content(pixel_t /
+                 }
+ 
+                 pixel_t auto_margin = el->calc_auto_margins(child_width);
++                // A definite block width leaves the remaining space on the
++                // inline-end side. RTL overflow extends to the left, including
++                // when a sticky child's normal position is wider than its port.
++                if(css().get_direction() == css_direction_rtl) auto_margin += child_width - el->width();
+                 if(auto_margin != 0_px)
+                 {
+                     el->pos().x += auto_margin;

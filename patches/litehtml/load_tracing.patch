@@ -1,0 +1,56 @@
+diff --git a/src/document.cpp b/src/document.cpp
+index 0534db9..96eb5c3 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -36,6 +36,7 @@
+ #include "el_title.h"
+ #include "el_tr.h"
+ #include "gumbo_tree.h"
++#include "load_profile.h"
+ #include "html_tag.h"
+ #include "render_block.h"
+ #include "render_item.h"
+@@ -173,7 +174,9 @@ namespace litehtml
+         document::ptr doc = std::make_shared<document>(container);
+ 
+         // Release the source and temporary parse tree before applying CSS and laying out boxes.
++        sbl::load_profile::mark("parse_start", str.size());
+         auto root = doc->parse_html(std::move(str));
++        sbl::load_profile::mark("parser_released");
+         doc->finalize_from_external_root(root, master_styles, user_styles);
+ 
+         return doc;
+@@ -268,12 +271,15 @@ namespace litehtml
+             m_root->apply_stylesheet(m_user_css);
+ 
+             // Initialize element::m_css
++            sbl::load_profile::mark("cascade_ready");
+             m_root->compute_styles();
+             pass.finish();
+ 
++            sbl::load_profile::mark("styles_ready");
+             resolve_generated_quotes();
+ 
+             rebuild_render_tree();
++            sbl::load_profile::mark("boxes_ready");
+         }
+     }
+ 
+@@ -398,7 +404,9 @@ namespace litehtml
+         case GUMBO_DOCTYPE_LIMITED_QUIRKS: m_mode = limited_quirks_mode; break;
+         }
+         elements_list roots;
++        sbl::load_profile::mark("gumbo_ready");
+         create_node(output->root, roots, true, true, source);
++        sbl::load_profile::mark("dom_ready");
+         return roots.empty() ? nullptr : roots.back();
+     }
+ 
+@@ -805,6 +813,7 @@ namespace litehtml
+         if(m_root && m_root_render)
+         {
+             LITEHTML_PERF_SCOPE("document::render");
++            const sbl::load_profile::Span duration("layout");
+             containing_block_context cb_context;
+             cb_context.width         = max_width;
+             cb_context.width.type    = containing_block_context::cbc_value_type_absolute;

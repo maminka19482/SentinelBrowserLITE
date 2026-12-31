@@ -12,6 +12,18 @@
 // copy of the pixels is retained.
 
 #include "reader.h"
+#include "load_profile.h"
+#include "css_support.h"
+#include "css_selectors.h"
+#include "css_interaction.h"
+#include "css_transform.h"
+#include "css_filters.h"
+#include "css_background_clip.h"
+#include "css_color_scheme.h"
+#include "css_shapes.h"
+#include "font_layout.h"
+#include "text_decoration.h"
+#include "local_fonts.h"
 #include "page_names.h"
 #include "navigation.h"
 
@@ -19,10 +31,20 @@
 #include <litehtml/el_form.h>
 #include <litehtml/el_input.h>
 #include <litehtml/el_select.h>
+#include <litehtml/el_text.h>
 #include <litehtml/render_item.h>
+#include <litehtml/render_text.h>
+#include "css_pseudos.h"
+#include "css_paint.h"
+#include "css_borders.h"
+#include "image_sampling.h"
+#include "mask_paint.h"
+#include "svg_paint.h"
+#include "svg.h"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -34,6 +56,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -43,10 +66,59 @@
 namespace
 {
 
-constexpr int kMaxRasterBytes = 1 << 20;
+constexpr int kInkBytes = sbl::paint::InkStrip::bytes;
+constexpr int kMaxRasterBytes = (1 << 20) - kInkBytes;
 // A print job shares the page's images while its display strip is still live.
-constexpr int kMaxPrintBytes = 512 << 10;
-static_assert(sbl::image_budget + kMaxRasterBytes + kMaxPrintBytes < 10'000'000);
+constexpr int kMaxPrintBytes = (512 << 10) - kInkBytes;
+constexpr int kEffectBytes = 384 << 10;
+constexpr int kEffectDepth = 4;
+static_assert(sbl::image_budget + kMaxRasterBytes + kMaxPrintBytes + 2 * kInkBytes <= 9'572'864);
+
+// A rounded clip or a path can turn every pixel into a GDI call. Read the
+// disjoint device rectangles once and walk their intersections with the strip.
+// Callers have reset any world transform and work in viewport coordinates.
+template<class Visit>
+void clipped_spans(HDC dc, int region, int left, int top, int right, int bottom, Visit visit)
+{
+    if(right <= left || bottom <= top || region == NULLREGION) return;
+    GdiFlush();
+    if(region != COMPLEXREGION) {
+        for(int y=top; y<bottom; ++y) visit(y,left,right);
+        return;
+    }
+
+    POINT origin{};
+    if(HRGN clip = CreateRectRgn(0,0,0,0)) {
+        alignas(RGNDATA) unsigned char storage[sizeof(RGNDATAHEADER) + 512*sizeof(RECT)];
+        auto* data = reinterpret_cast<RGNDATA*>(storage);
+        DWORD bytes = 0;
+        if(GetViewportOrgEx(dc,&origin) && GetClipRgn(dc,clip) == 1)
+            bytes = GetRegionData(clip,sizeof(storage),data);
+        DeleteObject(clip);
+        if(bytes >= sizeof(RGNDATAHEADER) && data->rdh.iType == RDH_RECTANGLES &&
+           data->rdh.nCount <= (bytes-sizeof(RGNDATAHEADER))/sizeof(RECT)) {
+            for(DWORD i=0; i<data->rdh.nCount; ++i) {
+                RECT r;
+                std::memcpy(&r,storage+sizeof(RGNDATAHEADER)+i*sizeof(RECT),sizeof(r));
+                OffsetRect(&r,-origin.x,-origin.y);
+                const int start = std::max(left,int(r.left)), end = std::min(right,int(r.right));
+                if(start >= end) continue;
+                for(int y=std::max(top,int(r.top)); y<std::min(bottom,int(r.bottom)); ++y)
+                    visit(y,start,end);
+            }
+            return;
+        }
+    }
+    // Unusually complex paths can exceed the fixed scratch space.
+    for(int y=top; y<bottom; ++y) {
+        int start = left;
+        for(int x=left; x<right; ++x) if(!PtVisible(dc,x,y)) {
+            if(start < x) visit(y,start,x);
+            start = x+1;
+        }
+        if(start < right) visit(y,start,right);
+    }
+}
 
 std::wstring to_wide(const std::string& text)
 {
@@ -84,37 +156,6 @@ std::string to_utf8(const std::wstring& text)
 COLORREF to_colorref(const litehtml::web_color& color)
 {
     return RGB(color.red, color.green, color.blue);
-}
-
-// First family of a CSS font list, mapped to a font that a reader has.
-std::string first_family(const std::string& family)
-{
-    std::string name = family.substr(0, family.find(','));
-    while(!name.empty() && (name.front() == ' ' || name.front() == '"' || name.front() == '\''))
-    {
-        name.erase(name.begin());
-    }
-    while(!name.empty() && (name.back() == ' ' || name.back() == '"' || name.back() == '\''))
-    {
-        name.pop_back();
-    }
-    if(name == "sans-serif" || name == "system-ui" || name == "-webkit-body")
-    {
-        return "Segoe UI";
-    }
-    if(name == "serif")
-    {
-        return "Georgia";
-    }
-    if(name == "monospace")
-    {
-        return "Consolas";
-    }
-    if(name == "cursive" || name == "fantasy")
-    {
-        return "Georgia";
-    }
-    return name.empty() ? "Georgia" : name;
 }
 
 void replace_all(std::string& text, const std::string& token, const std::string& value)
@@ -396,29 +437,80 @@ std::string decode_fragment(std::string text)
     return text;
 }
 
-litehtml::element::ptr find_element_by_id(const litehtml::element::ptr& root, const std::string& id)
+litehtml::element::ptr fragment_element(const litehtml::element::ptr& root, const std::string& name)
 {
-    if(!root)
-    {
-        return nullptr;
-    }
-    if(const char* value = root->get_attr("id"); value && id == value)
-    {
-        return root;
-    }
-    for(const auto& child : root->children())
-    {
-        if(litehtml::element::ptr found = find_element_by_id(child, id))
+    if(!root || name.empty()) return {};
+    // A literal ID wins over a legacy named anchor, then try a single
+    // percent-decoding pass. Remember fallbacks during the same walk.
+    const auto decoded = name.find('%') == name.npos ? std::string{} : decode_fragment(name);
+    litehtml::element::ptr anchor, decoded_id, decoded_anchor;
+    const auto find_id = [&](auto&& visit, const litehtml::element::ptr& node) -> litehtml::element::ptr {
+        if(const char* id = node->get_attr("id"))
         {
-            return found;
+            if(name == id) return node;
+            if(!decoded_id && !decoded.empty() && decoded == id) decoded_id = node;
         }
-    }
-    return nullptr;
+        if(node->tag() == litehtml::_a_)
+        {
+            if(const char* value = node->get_attr("name"))
+            {
+                if(!anchor && name == value) anchor = node;
+                if(!decoded_anchor && !decoded.empty() && decoded == value) decoded_anchor = node;
+            }
+        }
+        for(const auto& child : node->children())
+            if(auto found = visit(visit, child)) return found;
+        return {};
+    };
+    if(auto id = find_id(find_id, root)) return id;
+    if(anchor) return anchor;
+    return decoded_id ? decoded_id : decoded_anchor;
 }
 
 // Only the markers survive a layout rebuild between activation and submission.
 struct Submission {
     unsigned form = 0, button = 0;
+};
+
+class VideoControl final : public litehtml::html_tag
+{
+public:
+    using html_tag::html_tag;
+    std::string source;
+
+    bool appendChild(const litehtml::element::ptr& child) override
+    {
+        // Suppress fallback content, including its form and link defaults, in the live view.
+        const auto* name = child->get_tagName();
+        if(source.empty() && name && std::strcmp(name,"source")==0) {
+            std::string_view type = child->get_attr("type", "");
+            type = type.substr(0,type.find(';'));
+            if(type.empty() || (type.size()==9 && !_strnicmp(type.data(),"video/mp4",9)))
+                candidate(child->get_attr("src", ""));
+        }
+        return true;
+    }
+    void parse_attributes() override
+    {
+        candidate(get_attr("src", ""));
+        html_tag::appendChild(std::make_shared<litehtml::el_text>(source.empty() ? "Video unavailable" : "Play video",get_document()));
+        html_tag::parse_attributes();
+    }
+    bool can_be_focused() const override { return !source.empty() && !is_inert() && !get_attr("hidden"); }
+    void snapshot(sbl::Action& action) const {
+        action.video = true;
+        action.href = source;
+        action.muted = get_attr("muted") != nullptr;
+        action.loop = get_attr("loop") != nullptr;
+    }
+    litehtml::control_type get_control_type() const override { return litehtml::control_type::button; }
+private:
+    void candidate(std::string_view value)
+    {
+        const auto first = value.find_first_not_of(" \t\n\r\f");
+        if(first == value.npos || value.size()>8192 || value[first]=='#') return;
+        source = value.substr(first,value.find_last_not_of(" \t\n\r\f")-first+1);
+    }
 };
 
 class LiveForm final : public litehtml::el_form
@@ -491,13 +583,16 @@ public:
         const litehtml::clipping bounds(pos, {}, chain);
         const litehtml::position label(pos.x + (pos.width.value() - width) / 2,
                                        pos.y + std::max(0.0f, (pos.height.value() - height) / 2), width, height);
-        container->draw_text(hdc, "Go", font, css().get_color(), label, &bounds);
+        container->draw_text(hdc, "Go", font, css().get_text_fill_color(), label, &bounds);
     }
 };
 
 // GDI implementation of litehtml::document_container: fonts, text, list markers,
 // borders, backgrounds and host-supplied images. No external input, no network.
-class ReaderContainer final : public litehtml::document_container
+class ReaderContainer final : public litehtml::document_container, public litehtml::view_transition_state,
+                              public litehtml::location_state, public litehtml::scroll_style_state,
+                              public litehtml::transform_host, public litehtml::shapes::Host, public litehtml::filter_host,
+                              public litehtml::background_clip_host, public sbl::SelectorSnapshot
 {
   public:
     struct Surface
@@ -505,9 +600,15 @@ class ReaderContainer final : public litehtml::document_container
         unsigned char* bits   = nullptr;
         int            width  = 0;
         int            height = 0;
+        int            top    = 0;
+        int            left   = 0;
+        int            right  = 0;
+
+        unsigned char* row(int y) const { return bits + (y - top) * width * 4; }
     };
 
     ReaderContainer() = default;
+    bool printing = false;
     ReaderContainer(const ReaderContainer&)            = delete;
     ReaderContainer& operator=(const ReaderContainer&) = delete;
     ~ReaderContainer() override
@@ -527,23 +628,61 @@ class ReaderContainer final : public litehtml::document_container
     {
         m_viewport = litehtml::position(0, 0, std::max(0, width), std::max(0, height));
     }
+    const sbl::PageData* page_data() const { return m_data; }
+    bool large_stylesheet() const { return m_css_bytes > 128 * 1024; }
     void attach(const sbl::PageData* data)
     {
         m_data = data;
+        svg_tags = svg_classes = svg_ids = 0;
+        if(data) for(const auto& [key, raster] : data->images)
+        {
+            if(!raster.inline_svg) continue;
+            svg_tags |= raster.inline_svg->tags;
+            svg_classes |= raster.inline_svg->classes;
+            svg_ids |= raster.inline_svg->ids;
+        }
+        fragment_target.reset();
+        watches_control_values = false;
+        initial_targets = snap_ports = false;
+        m_effect_depth = 0;
         m_sources.clear();
+        m_pending_images.clear();
+        m_svg_paints.clear();
+        m_local_fonts = {};
+        m_palettes.clear();
+        m_feature_values.clear();
+        m_svg_bytes = 0;
         m_requests.clear();
-        m_stylesheet_urls.clear();
+        m_style_requests.clear();
+        m_requested_styles.clear();
+        m_sheets.clear();
+        m_css_bytes = 0;
         m_action = sbl::Action{};
         m_events.clear();
         m_popup = false;
         edited.clear();
+        pending_change = 0;
     }
-    void surface(unsigned char* bits, int width, int height)
+    bool is_local_link(const char* href) const override
     {
-        m_surface.bits   = bits;
-        m_surface.width  = width;
-        m_surface.height = height;
+        if(!m_data) return false;
+        if(m_data->base.empty()) return !*href || *href == '#';
+        const auto& address = m_data->document_url.empty() ? m_data->base : m_data->document_url;
+        const auto resolved = sbl::resolve_link(m_data->base, sbl::wide(href));
+        if(resolved.empty()) return false;
+        const auto without_hash = [](std::wstring_view url) { return url.substr(0, url.find(L'#')); };
+        return without_hash(resolved) == without_hash(sbl::resolve_link(address, {}));
     }
+    void surface(unsigned char* bits, int width, int height, int top = 0, int allocated = 0, int budget = 0,
+                 int left = 0, int right = 0)
+    {
+        m_surface = {bits, width, height, top, left, right};
+        m_strip_bytes = allocated;
+        m_snapshot_budget = std::min(kEffectBytes, budget - allocated);
+        m_peak_bytes = std::max(m_peak_bytes, m_transition_bytes + allocated);
+    }
+    int peak_bytes() const { return m_peak_bytes + m_ink.allocated(); }
+    void snapshot_bytes(int bytes) { m_transition_bytes = bytes; }
     sbl::Action take_action()
     {
         sbl::Action action = std::move(m_action);
@@ -568,6 +707,41 @@ class ReaderContainer final : public litehtml::document_container
     }
 
     // fonts ---------------------------------------------------------------
+    void add_font_face(const litehtml::css_token_vector& tokens, const litehtml::media_query_list_list::ptr& media) override
+    {
+        if(m_local_fonts.entries.size() >= 128) return;
+        sbl::LocalFont entry;
+        if(!entry.parse(tokens)) return;
+        entry.media = media;
+        m_local_fonts.entries.push_back(std::move(entry));
+    }
+
+    bool has_conditional_fonts() const override {
+        const auto conditional = [](const auto& rules) {
+            return std::any_of(rules.begin(),rules.end(),[](const auto& rule) { return bool(rule.media); });
+        };
+        return conditional(m_local_fonts.entries) || conditional(m_feature_values) || conditional(m_palettes);
+    }
+
+    void add_palette_values(const litehtml::css_token_vector& prelude, const litehtml::css_token_vector& body,
+                            const litehtml::media_query_list_list::ptr& media) override {
+        if(m_palettes.size() >= 128) return;
+        sbl::PaletteValues entry;
+        if(!entry.parse(prelude,body)) return;
+        entry.media = media;
+        m_palettes.push_back(std::move(entry));
+    }
+
+    void add_feature_values(const litehtml::css_token_vector& prelude, const litehtml::css_token_vector& body,
+                            const litehtml::media_query_list_list::ptr& media) override
+    {
+        if(m_feature_values.size() >= 128) return;
+        sbl::FontFeatureValues entry;
+        if(!entry.parse(prelude,body)) return;
+        entry.media = media;
+        m_feature_values.push_back(std::move(entry));
+    }
+
     litehtml::uint_ptr create_font(const litehtml::font_description& descr, const litehtml::document*,
                                    litehtml::font_metrics* fm) override
     {
@@ -575,34 +749,70 @@ class ReaderContainer final : public litehtml::document_container
         const int height = std::max(1, static_cast<int>(std::lround(descr.size.value())));
         lf.lfHeight      = -height;
         lf.lfWidth       = 0;
-        lf.lfWeight      = descr.weight >= 100 ? std::min(descr.weight, 1000)
-                                               : (descr.weight == litehtml::font_weight_bold ? FW_BOLD : FW_NORMAL);
-        lf.lfItalic      = descr.style == litehtml::font_style_italic ? TRUE : FALSE;
-        lf.lfUnderline   = (descr.decoration_line & litehtml::text_decoration_line_underline) ? TRUE : FALSE;
-        lf.lfStrikeOut   = (descr.decoration_line & litehtml::text_decoration_line_line_through) ? TRUE : FALSE;
+        lf.lfWeight      = std::clamp(descr.weight, 1, 1000);
+        lf.lfItalic      = descr.style != litehtml::font_style_normal ? TRUE : FALSE;
         lf.lfCharSet     = DEFAULT_CHARSET;
         lf.lfOutPrecision   = OUT_TT_PRECIS;
         lf.lfClipPrecision  = CLIP_DEFAULT_PRECIS;
         lf.lfQuality        = CLEARTYPE_QUALITY;
         lf.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
 
-        std::wstring face = to_wide(first_family(descr.family));
-        if(face.empty())
-        {
-            face = L"Georgia";
+        const auto faces = m_local_fonts.select(descr.family,lf.lfWeight,lf.lfItalic,
+                                                descr.options ? descr.options->stretch : 1.f);
+        std::optional<float> first_aspect;
+        const auto configure = [&](const sbl::SelectedFace& choice, LOGFONTW& native) {
+            const auto* local = choice.local;
+            std::copy_n(choice.face.c_str(), std::min<size_t>(choice.face.size(),LF_FACESIZE-1),native.lfFaceName);
+            if(local) native.lfHeight = -std::lround(std::clamp(height*local->size,1.f,32767.f));
+            std::unique_ptr<sbl::FontLayout> layout;
+            if(_wcsicmp(native.lfFaceName,L"Segoe UI Emoji") == 0 ||
+               (descr.options && descr.options->palette != litehtml::empty_id)) {
+                layout = std::make_unique<sbl::FontLayout>();
+                layout->enable_color(sbl::PaletteValues::resolve(m_palettes,choice.family,
+                    descr.options ? descr.options->palette : litehtml::empty_id));
+            }
+            if(!descr.options && !(local && (local->options || !local->size))) return layout;
+            if(!layout) layout = std::make_unique<sbl::FontLayout>();
+            const auto* defaults = local ? local->options.get() : nullptr;
+            const auto* selected = descr.options ? descr.options.get() : defaults;
+            std::optional<litehtml::FontOptions> merged;
+            if(defaults && descr.options) {
+                merged.emplace(*selected);
+                if(!merged->groups.count(litehtml::FontOption::alternates)) merged->alternates = defaults->alternates;
+                for(const auto& [key,features] : defaults->groups) merged->groups.try_emplace(key,features);
+                for(const auto& [key,value] : defaults->axes) merged->axes.try_emplace(key,value);
+                selected = &*merged;
+            }
+            if(selected && !selected->alternates.empty() && !m_feature_values.empty()) {
+                if(!merged) merged.emplace(*selected);
+                sbl::FontFeatureValues::resolve(m_feature_values,choice.family,*merged);
+                selected = &*merged;
+            }
+            if(local && !local->size) {
+                if(!merged) merged.emplace(selected ? *selected : litehtml::FontOptions{});
+                merged->adjust = 0;
+                selected = &*merged;
+            }
+            layout->select(measure_dc(),native,*selected,descr.style == litehtml::font_style_oblique,local,first_aspect);
+            return layout;
+        };
+        const auto* local = faces.front().local;
+        const auto base = lf;
+        auto layout = configure(faces.front(),lf);
+        if(faces.size() > 1) {
+            if(!layout) layout = std::make_unique<sbl::FontLayout>();
+            layout->add_face(lf,local ? local->coverage : nullptr);
+            for(size_t i = 1; i < faces.size(); ++i) {
+                auto fallback = base;
+                auto options = configure(faces[i],fallback);
+                layout->add_face(fallback,faces[i].local ? faces[i].local->coverage : nullptr,std::move(options));
+            }
         }
-        const std::size_t copied = std::min<std::size_t>(face.size(), LF_FACESIZE - 1);
-        std::wmemcpy(lf.lfFaceName, face.c_str(), copied);
-        lf.lfFaceName[copied] = L'\0';
-
         HFONT font = CreateFontIndirectW(&lf);
         if(!font)
         {
-            face = L"Segoe UI";
-            const std::size_t fallback = std::min<std::size_t>(face.size(), LF_FACESIZE - 1);
-            std::wmemcpy(lf.lfFaceName, face.c_str(), fallback);
-            lf.lfFaceName[fallback] = L'\0';
-            font                    = CreateFontIndirectW(&lf);
+            wcscpy_s(lf.lfFaceName, L"Segoe UI");
+            font = CreateFontIndirectW(&lf);
         }
 
         if(fm)
@@ -616,7 +826,7 @@ class ReaderContainer final : public litehtml::document_container
             fm->line_height = height + fm->descent;
             fm->draw_spaces = true;
             fm->sub_shift   = fm->descent * 0.3f;
-            fm->super_shift = -fm->ascent * 0.3f;
+            fm->super_shift = fm->ascent * 0.3f;
 
             if(HDC dc = measure_dc(); dc && font)
             {
@@ -629,15 +839,56 @@ class ReaderContainer final : public litehtml::document_container
                     fm->height      = static_cast<int>(tm.tmHeight);
                     fm->ascent      = static_cast<int>(tm.tmAscent);
                     fm->descent     = static_cast<int>(tm.tmDescent);
-                    fm->x_height    = static_cast<float>(tm.tmHeight) * 0.5f;
+                    // Measure ex, cap and ic once per cached font. For a missing
+                    // ideograph the renderer falls back to one em.
+                    const MAT2 identity{{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+                    const auto glyph_height = [&](wchar_t code, float fallback) {
+                        GLYPHMETRICS gm{};
+                        if(GetGlyphOutlineW(dc, code, GGO_METRICS, &gm, 0, nullptr, &identity) == GDI_ERROR || !gm.gmBlackBoxY)
+                            return fallback;
+                        return static_cast<float>(gm.gmBlackBoxY);
+                    };
+                    // Read the two script scale factors once per cached font. Both
+                    // the MATH header and the MathConstants table are big-endian.
+                    constexpr DWORD math = 'M' | ('A' << 8) | ('T' << 16) | ('H' << 24);
+                    unsigned char bytes[6];
+                    const auto word = [&](int at) { return bytes[at] * 256 + bytes[at + 1]; };
+                    if(GetFontData(dc, math, 0, bytes, 6) == 6 && word(0) == 1 && word(4) >= 10 &&
+                       GetFontData(dc, math, word(4), bytes, 4) == 4 &&
+                       word(0) > 0 && word(0) <= 100 && word(2) > 0 && word(2) <= 100) {
+                        fm->math_script = static_cast<unsigned char>(word(0));
+                        fm->math_script_script = static_cast<unsigned char>(word(2));
+                    }
+                    fm->x_height    = glyph_height(L'x', descr.size.value() * 0.5f);
+                    fm->cap_height  = glyph_height(L'H', static_cast<float>(tm.tmAscent));
                     fm->ch_width    = static_cast<float>(zero.cx);
+                    WORD ideograph = 0;
+                    SIZE advance{};
+                    if(GetGlyphIndicesW(dc, L"\u6C34", 1, &ideograph, GGI_MARK_NONEXISTING_GLYPHS) != GDI_ERROR &&
+                       ideograph != 0xffff && GetTextExtentPoint32W(dc, L"\u6C34", 1, &advance) && advance.cx > 0)
+                        fm->ic_width = static_cast<float>(advance.cx);
                     fm->line_height = static_cast<int>(tm.tmHeight + tm.tmExternalLeading);
+                    if(local && (local->ascent >= 0 || local->descent >= 0 || local->gap >= 0)) {
+                        const auto metric = [&](float ratio, LONG original) {
+                            return ratio < 0 ? int(original) : std::clamp(int(std::lround(-lf.lfHeight * ratio)),0,32767);
+                        };
+                        fm->ascent = metric(local->ascent,tm.tmAscent);
+                        fm->descent = metric(local->descent,tm.tmDescent);
+                        fm->height = fm->ascent + fm->descent;
+                        fm->line_height = fm->height + metric(local->gap,tm.tmExternalLeading);
+                    }
                     fm->sub_shift   = static_cast<float>(tm.tmDescent) * 0.3f;
-                    fm->super_shift = -static_cast<float>(tm.tmAscent) * 0.3f;
+                    fm->super_shift = static_cast<float>(tm.tmAscent) * 0.3f;
+                    if(local) {
+                        const float em = static_cast<float>(-lf.lfHeight);
+                        fm->sub_shift = em * sbl::script_metric(dc,local->subscript.position,true,false,fm->sub_shift.value()/em);
+                        fm->super_shift = em * sbl::script_metric(dc,local->superscript.position,false,false,fm->super_shift.value()/em);
+                    }
                 }
                 SelectObject(dc, old);
             }
         }
+        if(layout && font) m_font_layouts.emplace(font, std::move(layout));
         return reinterpret_cast<litehtml::uint_ptr>(font);
     }
 
@@ -645,6 +896,7 @@ class ReaderContainer final : public litehtml::document_container
     {
         if(hfont)
         {
+            m_font_layouts.erase(reinterpret_cast<HFONT>(hfont));
             DeleteObject(reinterpret_cast<HFONT>(hfont));
         }
     }
@@ -656,6 +908,15 @@ class ReaderContainer final : public litehtml::document_container
     litehtml::pixel_t get_default_font_size() const override
     {
         return m_font_px;
+    }
+
+    sbl::FontLayout* text_layout(HFONT font, std::wstring_view run)
+    {
+        if(auto it = m_font_layouts.find(font); it != m_font_layouts.end()) return it->second.get();
+        if(!font || !sbl::FontLayout::needs_symbol_check(run)) return nullptr;
+        // Only allocate for a face that actually encounters a symbol. Share
+        // the same fallback between measuring, drawing and ink masks.
+        return m_font_layouts.emplace(font, std::make_unique<sbl::FontLayout>()).first->second.get();
     }
 
     litehtml::pixel_t text_width(const char* text, litehtml::uint_ptr hfont) override
@@ -680,7 +941,9 @@ class ReaderContainer final : public litehtml::document_container
             old = SelectObject(dc, reinterpret_cast<HFONT>(hfont));
         }
         SIZE size{};
-        GetTextExtentPoint32W(dc, wide.c_str(), static_cast<int>(wide.size()), &size);
+        if(auto* layout = text_layout(reinterpret_cast<HFONT>(hfont), wide))
+            size.cx = layout->measure(dc, wide);
+        else GetTextExtentPoint32W(dc, wide.c_str(), static_cast<int>(wide.size()), &size);
         if(old)
         {
             SelectObject(dc, old);
@@ -710,62 +973,290 @@ class ReaderContainer final : public litehtml::document_container
         {
             return;
         }
-        bool capitalize_next = true;
-        for(char& ch : text)
+        auto wide = to_wide(text);
+        if(wide.empty()) return;
+        switch(transform & litehtml::text_transform_case_mask)
         {
-            const unsigned char value = static_cast<unsigned char>(ch);
-            switch(transform)
+        case litehtml::text_transform_uppercase: CharUpperBuffW(wide.data(), static_cast<DWORD>(wide.size())); break;
+        case litehtml::text_transform_lowercase: CharLowerBuffW(wide.data(), static_cast<DWORD>(wide.size())); break;
+        case litehtml::text_transform_capitalize:
+        {
+            bool initial = true;
+            for(auto& ch : wide)
             {
-            case litehtml::text_transform_uppercase: ch = static_cast<char>(std::toupper(value)); break;
-            case litehtml::text_transform_lowercase: ch = static_cast<char>(std::tolower(value)); break;
-            case litehtml::text_transform_capitalize:
-                if(std::isspace(value))
-                {
-                    capitalize_next = true;
-                }
-                else
-                {
-                    if(capitalize_next && std::isalpha(value))
-                    {
-                        ch = static_cast<char>(std::toupper(value));
-                    }
-                    capitalize_next = false;
-                }
-                break;
-            default: break;
+                if(ch == L'\u00ad') continue;
+                const bool word = IsCharAlphaNumericW(ch) != FALSE;
+                if(initial && word) CharUpperBuffW(&ch, 1);
+                initial = !word && ch != L'\'' && ch != 0x2019;
+            }
+            break;
+        }
+        default: break;
+        }
+        if(transform & litehtml::text_transform_full_width)
+        {
+            const int length = static_cast<int>(wide.size());
+            const int count = LCMapStringEx(L"ja-JP", LCMAP_FULLWIDTH, wide.data(), length, nullptr, 0, nullptr, nullptr, 0);
+            if(count > 0)
+            {
+                std::wstring result(count, L'\0');
+                if(LCMapStringEx(L"ja-JP", LCMAP_FULLWIDTH, wide.data(), length, result.data(), count, nullptr, nullptr, 0))
+                    wide = std::move(result);
             }
         }
+        if(transform & litehtml::text_transform_full_size_kana)
+        {
+            constexpr std::wstring_view small = L"ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶｧｨｩｪｫｬｭｮｯㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ";
+            constexpr std::wstring_view full = L"あいうえおつやゆよわかけアイウエオツヤユヨワカケｱｲｳｴｵﾔﾕﾖﾂクシストヌハヒフヘホムラリルレロ";
+            static_assert(small.size() == full.size());
+            for(auto& ch : wide) if(auto at = small.find(ch); at != small.npos) ch = full[at];
+        }
+        text = to_utf8(wide);
     }
 
     // painting ------------------------------------------------------------
+    // Check the final ink box before creating a GDI region or capturing a
+    // backdrop. The strip may cover only a few columns of a much wider DIB.
+    // A translation preserves the size of the ink. Other projections and
+    // direct-to-device painting still use the native clip.
+    bool outside_strip(const litehtml::position& box, float pad = 1) const
+    {
+        if(!m_surface.bits) return false;
+        double dx = 0, dy = 0;
+        if(!m_transforms.empty()) {
+            const auto& m = m_transforms.back().plane.m;
+            if(m[0] != 1 || m[4] != 1 || m[8] != 1 || m[1] || m[3] || m[6] || m[7]) return false;
+            dx = m[2];
+            dy = m[5];
+            pad += 1;
+        }
+        return box.top().value() + dy > m_surface.top + m_surface.height + pad ||
+               box.bottom().value() + dy < m_surface.top - pad ||
+               box.left().value() + dx > m_surface.right + pad || box.right().value() + dx < m_surface.left - pad;
+    }
+
+    // During a background clip the surface contains the unmasked layer.
+    // Reveal its premultiplied channels in the saved backdrop only where
+    // the glyphs, decorations, or border cover the pixel. Repeated coverage
+    // accumulates as a union, including partially covered glyph edges.
+    template<class Sample>
+    void paint_ink(litehtml::uint_ptr hdc, const litehtml::position& area, const litehtml::clipping* clip,
+                   Sample sample)
+    {
+        visit_pixels(hdc,area,clip,[&](unsigned char* pixel,float x,float y) {
+            const auto ink = sample(x,y);
+            if(!m_clip_output) return sbl::paint::over(pixel,ink);
+            const unsigned a = ink.alpha;
+            if(!a) return;
+            auto* out = m_clip_output + (pixel - m_surface.bits);
+            for(int i=0; i<4; ++i)
+                out[i] = static_cast<unsigned char>((pixel[i]*a + out[i]*(255-a) + 127)/255);
+        });
+    }
+
+    void draw_clipped_background(litehtml::uint_ptr hdc, const litehtml::clipped_background& bg) override
+    {
+        if(!m_surface.bits || m_effects.size() >= kEffectDepth) return;
+        const bool text = bg.layer.clip_mode != litehtml::background_box_border_area && !bg.item.children().empty();
+        const bool border_area = bg.layer.clip_mode != litehtml::background_box_text && bg.border.is_visible();
+        if(!text && !border_area) return;
+        // One regular snapshot, sized and retried by the strip allocator.
+        // The source can be an image, gradient or color, with any blend mode.
+        push_opacity(hdc,1.f);
+        bg.source.draw_layer(hdc,bg.index,bg.layer,this,bg.chain);
+        auto& before = m_effects.back().before;
+        if(!before.empty()) {
+            GdiFlush();
+            m_clip_output = before.data();
+            if(border_area) {
+                litehtml::borders edges = bg.border;
+                edges.radius = bg.layer.border_radius;
+                edges.left.color.alpha = edges.right.color.alpha = edges.top.color.alpha = edges.bottom.color.alpha = 255;
+                const sbl::paint::BorderPaint border(edges,bg.border_box);
+                paint_ink(hdc,bg.border_box,bg.chain,[&](float x,float y) { return border(x,y); });
+            }
+            if(text)
+                bg.item.draw_background_text(hdc,bg.x,bg.y,bg.dirty,bg.chain);
+            m_clip_output = nullptr;
+            std::memcpy(m_surface.bits,before.data(),before.size());
+        }
+        m_effects.pop_back();
+    }
+
+    void draw_decoration(litehtml::uint_ptr hdc, const char* text, litehtml::uint_ptr hfont,
+                         const litehtml::font_description& font, litehtml::web_color current,
+                         const litehtml::position& pos, const litehtml::clipping* clip,
+                         unsigned edges, bool above) override
+    {
+        using namespace litehtml;
+        using Options = DecorationOptions;
+        const auto color = m_clip_output ? web_color::white :
+            font.decoration_color.is_current_color ? current : font.decoration_color;
+        const auto lines = font.decoration_line & (above ? text_decoration_line_line_through :
+            text_decoration_line_underline | text_decoration_line_overline);
+        if(!lines || !color.alpha || !hdc || !hfont || (edges & (Options::leading | Options::trailing | Options::space))) return;
+        const Options defaults{};
+        const auto& d = font.options ? font.options->decoration : defaults;
+        HDC dc = reinterpret_cast<HDC>(hdc);
+        const int saved = push_clip(dc,clip);
+        if(!saved) return;
+        const auto handle = reinterpret_cast<HFONT>(hfont);
+        SelectObject(dc,handle);
+        const sbl::paint::DecorationMetrics metrics(dc,font,d);
+        int left = int(pos.left()), right = int(pos.right());
+        const int inset = d.skip & Options::edges ? metrics.thickness : 0;
+        if(edges & Options::start) left += inset + int(std::lround(d.trim_start));
+        if(edges & Options::end) right -= inset + int(std::lround(d.trim_end));
+        RECT bounds{};
+        GetClipBox(dc,&bounds);
+        const int from = std::max(left,int(bounds.left)), to = std::min(right,int(bounds.right));
+        std::wstring glyphs;
+        if(text && !above && d.skip_ink && from < to) glyphs = to_wide(text);
+        auto* layout = text_layout(handle,glyphs);
+        const auto draw = [&](int offset, bool over = false) {
+            sbl::paint::DecorationStroke stroke{font.decoration_style,left,int(pos.y)+offset,metrics.thickness};
+            const int height = stroke.extent();
+            if(over) stroke.y -= height - metrics.thickness;
+            if(stroke.y >= bounds.bottom || stroke.y + height <= bounds.top) return;
+            using Ink = sbl::paint::InkStrip;
+            for(int x = from; x < to; ) {
+                const int width = std::min(to-x,Ink::columns);
+                Ink::Intersections covered{};
+                const int top = std::max(stroke.y,int(pos.top()));
+                const int bottom = std::min(stroke.y+height,int(pos.bottom()));
+                if(bottom > top && !glyphs.empty())
+                    m_ink.intersections(covered,handle,layout,glyphs,int(pos.x)-x,int(pos.y)-top,width,bottom-top);
+                const auto visible = [&](float px,float py) {
+                    const int index = int(std::floor(px)) - x;
+                    return index >= 0 && index < width && !covered[index] && stroke.contains(px,py);
+                };
+                if(m_surface.bits) {
+                    paint_ink(hdc,position(x,stroke.y,width,height),nullptr,[&](float px,float py) {
+                        return visible(px,py) ? color : web_color::transparent;
+                    });
+                } else {
+                    for(int y = std::max(stroke.y,int(bounds.top)); y < std::min(stroke.y+height,int(bounds.bottom)); ++y)
+                        for(int ix = x; ix < x + width; ++ix) if(visible(ix+.5f,y+.5f)) SetPixelV(dc,ix,y,to_colorref(color));
+                }
+                x += width;
+            }
+        };
+        if(lines & text_decoration_line_underline) draw(metrics.underline);
+        if(lines & text_decoration_line_overline) draw(metrics.overline,true);
+        if(lines & text_decoration_line_line_through) draw(metrics.strike);
+        RestoreDC(dc,saved);
+    }
+
+    struct TextFade {
+        float left, right, fade_left, fade_right;
+        unsigned alpha(double x) const {
+            double factor = 1;
+            if(fade_left > 0) factor = std::min(factor,(x-left)/fade_left);
+            if(fade_right > 0) factor = std::min(factor,(right-x)/fade_right);
+            return static_cast<unsigned>(std::lround(std::max(0.,factor)*255));
+        }
+    };
     void draw_text(litehtml::uint_ptr hdc, const char* text, litehtml::uint_ptr hfont, litehtml::web_color color,
                    const litehtml::position& pos, const litehtml::clipping* clip) override
     {
+        paint_text(hdc,text,hfont,color,pos,clip,nullptr);
+    }
+    void paint_text(litehtml::uint_ptr hdc, const char* text, litehtml::uint_ptr hfont, litehtml::web_color color,
+                    const litehtml::position& pos, const litehtml::clipping* clip, const TextFade* fade)
+    {
         HDC dc = reinterpret_cast<HDC>(hdc);
+        if(m_clip_output) {
+            if(!hfont) return;
+            color = litehtml::web_color::white;
+        }
         if(!dc || !text || !*text || color.alpha == 0)
         {
             return;
         }
+        // Selection backgrounds, decorations and advances are handled by
+        // litehtml separately. A plain space has no glyph ink to rasterize.
+        if(text[0] == ' ' && !text[1]) return;
+        if(outside_strip(pos, std::max(4.f, pos.height.value() * 2))) return;
         const std::wstring wide = to_wide(text);
-        if(wide.empty())
-        {
+        if(wide.empty()) return;
+        // The strip already owns a saved DC. Ordinary words can share its
+        // text state until the final RestoreDC, even across nested clips
+        // (which save and restore their own state).
+        const bool direct = m_surface.bits && hfont && !clip && m_effects.empty() && color.alpha == 255;
+        const int saved = direct ? 0 : push_clip(dc, clip);
+        if(!direct && !saved) return;
+        if((m_isolated_depth || m_clip_output || (m_surface.bits && color.alpha < 255)) && hfont) {
+            // GDI text does not provide a portable alpha channel. Recover
+            // coverage from the same glyph layout drawn into a bounded tile.
+            using Ink = sbl::paint::InkStrip;
+            const auto handle = reinterpret_cast<HFONT>(hfont);
+            auto* layout = text_layout(handle,wide);
+            RECT bounds{};
+            if(GetClipBox(dc,&bounds) > NULLREGION) {
+                const int pad = std::clamp(int(pos.height)/2,2,128);
+                const int right = std::min(int(bounds.right),int(pos.right())+pad);
+                const int bottom = std::min(int(bounds.bottom),int(pos.bottom())+pad);
+                for(int y=std::max(int(bounds.top),int(pos.y)-pad); y<bottom; y+=Ink::rows) {
+                    const int h = std::min(Ink::rows,bottom-y);
+                    for(int x=std::max(int(bounds.left),int(pos.x)-pad); x<right; x+=Ink::columns) {
+                        const int w = std::min(Ink::columns,right-x);
+                        if(!m_ink.tile(handle,layout,wide,int(pos.x)-x,int(pos.y)-y,w,h)) continue;
+                        paint_ink(hdc,{x,y,w,h},nullptr,[&](float u,float v) {
+                            auto ink = color;
+                            const auto coverage = m_ink.coverage(int(std::floor(u))-x,int(std::floor(v))-y);
+                            const auto alpha = fade ? fade->alpha(u) : ink.alpha;
+                            ink.alpha = static_cast<unsigned char>((alpha*coverage+127)/255);
+                            return ink;
+                        });
+                    }
+                }
+            }
+            RestoreDC(dc,saved);
             return;
         }
-        const int saved = push_clip(dc, clip);
-        HGDIOBJ   old   = nullptr;
-        if(hfont)
-        {
-            old = SelectObject(dc, reinterpret_cast<HFONT>(hfont));
+        if(hfont) SelectObject(dc, reinterpret_cast<HFONT>(hfont));
+        if(!m_surface.bits) {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextAlign(dc, TA_LEFT | TA_TOP);
         }
-        SetBkMode(dc, TRANSPARENT);
-        SetTextAlign(dc, TA_LEFT | TA_TOP);
         SetTextColor(dc, to_colorref(color));
-        TextOutW(dc, static_cast<int>(pos.x), static_cast<int>(pos.y), wide.c_str(), static_cast<int>(wide.size()));
-        if(old)
-        {
-            SelectObject(dc, old);
+        if(auto* layout = text_layout(reinterpret_cast<HFONT>(hfont), wide))
+            layout->draw(dc, wide, static_cast<int>(pos.x), static_cast<int>(pos.y));
+        else TextOutW(dc, static_cast<int>(pos.x), static_cast<int>(pos.y), wide.c_str(), static_cast<int>(wide.size()));
+        if(saved) RestoreDC(dc, saved);
+    }
+
+    void draw_faded_text(litehtml::uint_ptr hdc, const char* text, litehtml::uint_ptr font, litehtml::web_color color,
+                         const litehtml::position& pos, const litehtml::clipping* clip, float left, float right,
+                         float fade_left, float fade_right) override
+    {
+        if(!m_surface.bits) return draw_text(hdc, text, font, color, pos, clip);
+        const TextFade fade{left,right,fade_left,fade_right};
+        if(m_clip_output) return paint_text(hdc,text,font,color,pos,clip,&fade);
+        // Use the same bounded strip snapshots and retry logic as layer opacity.
+        // Blend against the actual backdrop, including images and gradients.
+        push_opacity(hdc, 1.f);
+        draw_text(hdc, text, font, color, pos, clip);
+        const auto& before = m_effects.back().before;
+        if(!before.empty()) {
+            GdiFlush();
+            const auto bounds = m_transforms.empty() ? pos : m_transforms.back().plane.bounds(pos);
+            const int x0 = std::max(0, static_cast<int>(bounds.left()) - 1);
+            const int y0 = std::max(m_surface.top, static_cast<int>(bounds.top()) - 1);
+            const int x1 = std::min(m_surface.width, static_cast<int>(bounds.right()) + 1);
+            const int y1 = std::min(m_surface.top + m_surface.height, static_cast<int>(bounds.bottom()) + 1);
+            for(int y = y0; y < y1; ++y) for(int x = x0; x < x1; ++x) {
+                double u = x + .5, v = y + .5;
+                if(!m_transforms.empty() && !m_transforms.back().inverse.map(u, v)) continue;
+                const auto a = fade.alpha(u);
+                if(a == 255) continue;
+                auto* pixel = m_surface.row(y) + 4 * x;
+                const auto* old = before.data() + (pixel - m_surface.bits);
+                for(int c = 0; c < 4; ++c)
+                    pixel[c] = static_cast<unsigned char>((pixel[c] * a + old[c] * (255 - a) + 127) / 255);
+            }
         }
-        RestoreDC(dc, saved);
+        m_effects.pop_back();
     }
 
     void draw_list_marker(litehtml::uint_ptr hdc, const litehtml::list_marker& marker,
@@ -780,6 +1271,7 @@ class ReaderContainer final : public litehtml::document_container
         if(marker.marker_type == litehtml::list_style_type_disc || marker.marker_type == litehtml::list_style_type_circle ||
            marker.marker_type == litehtml::list_style_type_square)
         {
+            if(outside_strip(box)) return;
             const bool               solid = marker.marker_type != litehtml::list_style_type_circle;
             const int                saved = push_clip(dc, clip);
             HBRUSH                   brush = solid ? CreateSolidBrush(to_colorref(marker.color)) : nullptr;
@@ -849,23 +1341,66 @@ class ReaderContainer final : public litehtml::document_container
     }
 
     std::vector<std::string> take_image_requests() { return std::exchange(m_requests, {}); }
+    std::vector<std::string> take_style_requests() { return std::exchange(m_style_requests, {}); }
+    const sbl::Stylesheet* loaded_stylesheet(std::string& url) const
+    {
+        if(!m_data) return nullptr;
+        url = m_data->resource_key(url);
+        const auto it = m_data->styles.find(url);
+        return it == m_data->styles.end() ? nullptr : &it->second;
+    }
 
     // A matched style or a new DOM node can introduce images after HTML discovery.
     // Only the browser submits requests, after litehtml has finished running.
+    using ImageUpdate = sbl::Reader::ImageUpdate;
+
     litehtml::uint_ptr load_image(const std::string& src, const std::string& base, bool) override
     {
+        // A mask, border image, SVG paint or image() fallback can change the
+        // computed style itself. Keep its normal missing-image behavior.
+        return image_source(src, base, ImageUpdate::Rebuild);
+    }
+
+    litehtml::uint_ptr load_deferred_image(const std::string& src, const std::string& base, bool redraw) override
+    {
+        return image_source(src, base, redraw ? ImageUpdate::Paint : ImageUpdate::Layout);
+    }
+
+    ImageUpdate image_ready(const std::string& key)
+    {
+        const auto it = m_pending_images.find(key);
+        if(!m_data || it == m_pending_images.end()) return ImageUpdate::None;
+        const auto found = m_data->images.find(key);
+        if(found == m_data->images.end() || found->second.pixels.empty()) return ImageUpdate::None;
+        const auto pending = it->second;
+        if(pending.handle) m_sources[pending.handle - 1] = &found->second;
+        m_pending_images.erase(it);
+        return pending.update;
+    }
+
+    litehtml::uint_ptr image_source(const std::string& src, const std::string& base, ImageUpdate update)
+    {
         if(!m_data || src.empty()) return 0;
-        auto key = m_data->resource_key(src, base);
+        auto key = m_data->resource_key(src, sheet_base(base));
         if(key.empty()) return 0;
         const auto found = m_data->images.find(key);
-        if(found == m_data->images.end())
+        if(found == m_data->images.end() || found->second.pixels.empty())
         {
-            if(m_requests.size() < m_data->image_slots && m_data->pixel_bytes < sbl::image_budget &&
-               std::find(m_requests.begin(), m_requests.end(), key) == m_requests.end())
-                m_requests.push_back(std::move(key));
-            return 0;
+            if(found == m_data->images.end() && !m_pending_images.contains(key))
+            {
+                if(m_requests.size() >= m_data->resource_slots || m_data->pixel_bytes >= sbl::image_budget) return 0;
+                m_requests.push_back(key);
+            }
+            auto& pending = m_pending_images[key];
+            pending.update = std::max(pending.update, update);
+            if(update == ImageUpdate::Rebuild) return 0;
+            if(!pending.handle)
+            {
+                m_sources.push_back(nullptr);
+                pending.handle = m_sources.size();
+            }
+            return pending.handle;
         }
-        if(found->second.pixels.empty()) return 0;
         for(std::size_t index = 0; index < m_sources.size(); ++index)
         {
             if(m_sources[index] == &found->second)
@@ -875,6 +1410,73 @@ class ReaderContainer final : public litehtml::document_container
         }
         m_sources.push_back(&found->second);
         return static_cast<litehtml::uint_ptr>(m_sources.size());
+    }
+
+    litehtml::uint_ptr svg_load(const char* markup) override
+    {
+        if(!markup || !m_data) return 0;
+        const std::string_view source(markup);
+        constexpr std::string_view marker = "data-vector=\"";
+        const auto pos = source.find(marker);
+        if(pos == source.npos) return 0;
+        auto key = source.substr(pos + marker.size());
+        key = key.substr(0,key.find('"'));
+        if(!key.starts_with("sbl-svg:") || key.size() > 32) return 0;
+        return load_image(std::string(key), {}, false);
+    }
+
+    litehtml::uint_ptr svg_prepare(litehtml::uint_ptr id, const litehtml::html_tag& element) override
+    {
+        const auto* original = raster_for(id);
+        if(!original || !original->inline_svg) return id;
+        auto found = m_svg_paints.find(&element);
+        if(found != m_svg_paints.end()) {
+            m_svg_bytes -= found->second.raster.pixels.size();
+            found->second.raster = {};
+        }
+        const auto free = sbl::image_budget - std::min(sbl::image_budget,m_data->pixel_bytes);
+        const auto limit = std::min<std::size_t>(free,1u << 20);
+        if(m_svg_bytes >= limit) return id;
+        auto styled = sbl::paint_inline_svg(*original,element,limit - m_svg_bytes,
+            [&](litehtml::uint_ptr image) { return raster_for(image); });
+        if(styled.pixels.empty()) return id;
+        if(found == m_svg_paints.end()) {
+            found = m_svg_paints.try_emplace(&element).first;
+            m_sources.push_back(&found->second.raster);
+            found->second.id = m_sources.size();
+        }
+        m_svg_bytes += styled.pixels.size();
+        found->second.raster = std::move(styled);
+        return found->second.id;
+    }
+
+    litehtml::size svg_size(litehtml::uint_ptr id) override
+    {
+        litehtml::size size;
+        get_image_size(id,size);
+        return size;
+    }
+
+    void svg_draw(litehtml::uint_ptr hdc, litehtml::uint_ptr id, const litehtml::position& pos,
+                  const litehtml::web_color&, const litehtml::svg_paint&, const litehtml::clipping* clip) override
+    {
+        litehtml::background_layer layer;
+        layer.border_box = layer.clip_box = layer.origin_box = pos;
+        layer.repeat = litehtml::background_repeat_no_repeat;
+        draw_image(hdc,layer,id,clip);
+    }
+
+    void svg_draw_layer(litehtml::uint_ptr dc, litehtml::uint_ptr id, const litehtml::background_layer& layer,
+                        const litehtml::web_color&, const litehtml::svg_paint&, const litehtml::clipping* clip) override
+    {
+        draw_image(dc, layer, id, clip);
+    }
+
+    litehtml::image_metadata get_image_metadata(litehtml::uint_ptr id) override
+    {
+        if (const auto* raster = raster_for(id))
+            return {raster->orientation, raster->resolution, raster->vector};
+        return {};
     }
 
     void get_image_size(litehtml::uint_ptr image_id, litehtml::size& size) override
@@ -905,15 +1507,12 @@ class ReaderContainer final : public litehtml::document_container
         {
             area = area.intersect(layer.clip_box);
         }
-        if(area.width.value() <= 0.0f || area.height.value() <= 0.0f)
+        if(area.width.value() <= 0.0f || area.height.value() <= 0.0f || outside_strip(area))
         {
             return;
         }
-        litehtml::position origin = layer.origin_box;
-        if(origin.width.value() <= 0.0f || origin.height.value() <= 0.0f)
-        {
-            origin = area;
-        }
+        const auto& origin = layer.origin_box;
+        if(!(origin.width.value() > 0) || !(origin.height.value() > 0)) return;
 
         const int bound_l = static_cast<int>(std::floor(area.x.value()));
         const int bound_t = static_cast<int>(std::floor(area.y.value()));
@@ -930,15 +1529,11 @@ class ReaderContainer final : public litehtml::document_container
             return;
         }
 
-        const auto repeat_x = layer.repeat == litehtml::background_repeat_repeat ||
-                              layer.repeat == litehtml::background_repeat_repeat_x;
-        const auto repeat_y = layer.repeat == litehtml::background_repeat_repeat ||
-                              layer.repeat == litehtml::background_repeat_repeat_y;
-
         const int saved = push_clip(dc, clip);
         if(m_surface.bits && m_surface.width > 0 && m_surface.height > 0)
         {
-            composite(dc, *raster, x0, y0, width, height, repeat_x, repeat_y, bound_l, bound_t, bound_r, bound_b);
+            if(!saved && !m_transforms.empty()) return;
+            composite(dc, *raster, layer, bound_l, bound_t, bound_r, bound_b);
         } else
         {
             draw_raster_gdi(dc, *raster, x0, y0, width, height, bound_l, bound_t, bound_r, bound_b);
@@ -946,18 +1541,464 @@ class ReaderContainer final : public litehtml::document_container
         RestoreDC(dc, saved);
     }
 
-    // Gradients, masks, opacity and blending are not composited by this container.
-    void draw_linear_gradient(litehtml::uint_ptr, const litehtml::background_layer&,
-                              const litehtml::background_layer::linear_gradient&, const litehtml::clipping*) override
+    using Layer = litehtml::background_layer;
+    int strip_rows(int width, int budget) const
     {
+        if(m_effect_depth) budget = std::min(budget/(1+m_effect_depth),kEffectBytes/m_effect_depth);
+        return std::max(1,budget/(4*width));
     }
-    void draw_radial_gradient(litehtml::uint_ptr, const litehtml::background_layer&,
-                              const litehtml::background_layer::radial_gradient&, const litehtml::clipping*) override
+
+    // On the opaque DIB, interpolating between before/after snapshots applies
+    // group opacity once, including where descendants overlap each other.
+    void push_opacity(litehtml::uint_ptr, float opacity) override
     {
+        if(!m_surface.bits) return;
+        auto& effect = m_effects.emplace_back();
+        effect.alpha = static_cast<unsigned>(std::lround(std::clamp(opacity,0.f,1.f)*255));
     }
-    void draw_conic_gradient(litehtml::uint_ptr, const litehtml::background_layer&,
-                             const litehtml::background_layer::conic_gradient&, const litehtml::clipping*) override
+
+    // litehtml opens layers before it culls offscreen draws. Capture each
+    // outstanding ancestor just before the first draw that reaches this strip.
+    void capture_opacity()
     {
+        const int depth = static_cast<int>(std::min<std::size_t>(m_effects.size(),kEffectDepth));
+        if(!depth || !m_effects[depth-1].before.empty()) return;
+        m_effect_depth = std::max(m_effect_depth,depth);
+        const int bytes = m_surface.width*m_surface.height*4;
+        if(bytes > m_snapshot_budget/depth) return; // retry with a smaller DIB and room for all snapshots
+        GdiFlush();
+        for(int i=0; i<depth; ++i) {
+            auto& effect = m_effects[i];
+            if(!effect.before.empty()) continue;
+            effect.before.assign(m_surface.bits,m_surface.bits+bytes);
+            if(effect.filters) {
+                // Keep the group's premultiplied source on the same strip.
+                // GDI fills write 0 into the high byte, so store inverse alpha.
+                ++m_isolated_depth;
+                std::fill_n(reinterpret_cast<RGBQUAD*>(m_surface.bits),bytes/4,RGBQUAD{0,0,0,255});
+            }
+        }
+        m_peak_bytes = std::max(m_peak_bytes,m_transition_bytes+m_strip_bytes+depth*bytes);
+    }
+    void pop_opacity(litehtml::uint_ptr) override
+    {
+        if(m_effects.empty()) return;
+        const auto& effect = m_effects.back();
+        if(!effect.before.empty()) {
+            GdiFlush();
+            const auto a = effect.alpha;
+            const int stride = m_surface.width * 4;
+            for(int y=0; y<m_surface.height; ++y) {
+                auto* dest = m_surface.bits + y*stride;
+                const auto* old = effect.before.data() + y*stride;
+                if(!std::memcmp(dest,old,stride)) continue;
+                for(int i=0; i<stride; ++i)
+                    dest[i] = static_cast<unsigned char>((dest[i]*a + old[i]*(255-a)+127)/255);
+            }
+        }
+        m_effects.pop_back();
+    }
+
+    void paint_backdrop(litehtml::uint_ptr hdc, const litehtml::color_filters& filters,
+                        const litehtml::position& box, const litehtml::border_radiuses& radius,
+                        const litehtml::clipping* clip) override
+    {
+        // Color functions have zero sampling radius. Each dirty strip has all
+        // the backdrop it needs, including under a fixed or sticky overlay.
+        visit_pixels(hdc,box,clip,[&](unsigned char* dest, float x, float y) {
+            const auto& before = m_effects.back().before;
+            if(before.empty() || sbl::paint::distance(box,radius,x,y) > 0) return;
+            constexpr unsigned char transparent[]{0,0,0,255};
+            std::copy_n(before.data()+(dest-m_surface.bits),4,dest);
+            litehtml::composite_filtered(dest,transparent,filters);
+        });
+    }
+    void push_filter(litehtml::uint_ptr hdc, const litehtml::color_filters& filters) override
+    {
+        if(!m_surface.bits) return;
+        push_opacity(hdc,1.f);
+        m_effects.back().filters = &filters;
+    }
+    void push_blend(litehtml::uint_ptr hdc, litehtml::mix_blend_mode mode) override
+    {
+        if(!m_surface.bits) return;
+        static const litehtml::color_filters identity;
+        push_filter(hdc,identity);
+        m_effects.back().blend = mode;
+    }
+    void pop_blend(litehtml::uint_ptr hdc) override { pop_filter(hdc); }
+    void pop_filter(litehtml::uint_ptr) override
+    {
+        if(m_effects.empty()) return;
+        const auto& effect = m_effects.back();
+        if(!effect.before.empty()) {
+            GdiFlush();
+            --m_isolated_depth;
+            if(effect.filters->empty()) {
+                for(std::size_t i=0; i<effect.before.size(); i+=4)
+                    litehtml::composite_blended(m_surface.bits+i,effect.before.data()+i,effect.blend);
+            } else {
+                for(std::size_t i=0; i<effect.before.size(); i+=4)
+                    litehtml::composite_filtered(m_surface.bits+i,effect.before.data()+i,*effect.filters);
+            }
+        }
+        m_effects.pop_back();
+    }
+
+    void push_mask(litehtml::uint_ptr hdc, const std::vector<litehtml::mask_layer>& layers) override
+    {
+        if(!m_surface.bits) return;
+        push_opacity(hdc,1.f);
+        auto& masks=m_effects.back().masks;
+        masks.reserve(layers.size());
+        for(const auto& layer:layers) {
+            const auto& source=layer.border ? layer.border->source : layer.source;
+            const auto* raster=source.type==litehtml::image::type_url && source.image_id ? raster_for(*source.image_id) : nullptr;
+            masks.emplace_back(layer,raster);
+        }
+    }
+    void pop_mask(litehtml::uint_ptr) override
+    {
+        if(m_effects.empty()) return;
+        const auto& effect=m_effects.back();
+        if(!effect.before.empty()) {
+            GdiFlush();
+            for(int y=m_surface.top; y<m_surface.top+m_surface.height; ++y) {
+                auto* row=m_surface.row(y);
+                // A small masked icon may touch just a few rows of a wide
+                // strip. Unchanged rows have identical output for any mask.
+                if(!std::memcmp(row,effect.before.data()+(row-m_surface.bits),m_surface.width*4)) continue;
+                for(int x=0; x<m_surface.width; ++x) {
+                    auto* dest=row+4*x;
+                    const auto* old=effect.before.data()+(dest-m_surface.bits);
+                    if(!std::memcmp(dest,old,4)) continue;
+                    double u=x+.5, v=y+.5;
+                    float alpha=0;
+                    if(m_transforms.empty() || m_transforms.back().inverse.map(u,v)) {
+                        for(size_t i=effect.masks.size(); i>0; --i)
+                            alpha=effect.masks[i-1].combine(float(u),float(v),alpha,i==effect.masks.size());
+                    }
+                    const auto a=static_cast<unsigned>(std::lround(std::clamp(alpha,0.f,1.f)*255));
+                    for(int c=0; c<4; ++c)
+                        dest[c]=static_cast<unsigned char>((dest[c]*a+old[c]*(255-a)+127)/255);
+                }
+            }
+        }
+        m_effects.pop_back();
+    }
+
+    litehtml::shapes::Image shape_image(const std::string& url, const std::string& base) override
+    {
+        const auto* image = raster_for(load_image(url,base,false));
+        if(!image || image->cross_origin || !image->width || !image->height ||
+           image->width > image->pixels.size()/4/image->height) return {};
+        return {image->pixels.data(),image->width,image->height};
+    }
+
+    int push_path(litehtml::uint_ptr hdc, const litehtml::shapes::Curve& curve,
+                  litehtml::shapes::Point origin, bool evenodd) override
+    {
+        const auto dc = reinterpret_cast<HDC>(hdc);
+        if(!dc) return 0;
+        // GDI clip regions use device coordinates even when the drawing DC
+        // has a world transform, a viewport offset, or both.
+        POINT viewport{};
+        GetViewportOrgEx(dc,&viewport);
+        std::vector<POINT> points;
+        std::vector<int> counts;
+        points.reserve(curve.points.size());
+        size_t start = 0;
+        const auto coord = [](double v) { return LONG(std::lround(std::clamp(v,-16777215.,16777215.))); };
+        for(size_t i=0; i<=curve.starts.size(); ++i) {
+            const size_t end = i == curve.starts.size() ? curve.points.size() : curve.starts[i];
+            const size_t before = points.size();
+            for(; start<end; ++start) {
+                auto p = curve.points[start].point+origin;
+                if(!m_transforms.empty() && !m_transforms.back().plane.map(p.x,p.y)) continue;
+                points.push_back({coord(p.x+viewport.x),coord(p.y+viewport.y)});
+            }
+            if(points.size()-before >= 3) counts.push_back(int(points.size()-before));
+            else points.resize(before);
+        }
+        HRGN region = counts.empty() ? nullptr : CreatePolyPolygonRgn(points.data(),counts.data(),int(counts.size()),
+                                                                      evenodd ? ALTERNATE : WINDING);
+        const int saved = SaveDC(dc);
+        if(saved && (!region || ExtSelectClipRgn(dc,region,RGN_AND) == ERROR)) IntersectClipRect(dc,0,0,0,0);
+        if(region) DeleteObject(region);
+        return saved;
+    }
+    void pop_path(litehtml::uint_ptr hdc, int saved) override { RestoreDC(reinterpret_cast<HDC>(hdc),saved); }
+
+    bool push_transform(litehtml::uint_ptr hdc, const litehtml::projection& plane,
+                        const litehtml::projection& inverse, const litehtml::clipping* clip) override
+    {
+        HDC dc = reinterpret_cast<HDC>(hdc);
+        if(!dc) return false;
+        const int saved = push_clip(dc, clip);
+        if(!saved) return false;
+        // GDI's affine world transform covers text, strokes and native controls.
+        // For a perspective plane take the tangent at the element center. The
+        // DIB paths below always sample the full projective mapping.
+        const auto& a = plane.m;
+        const double x = plane.center_x, y = plane.center_y;
+        const double w = a[6]*x + a[7]*y + a[8];
+        double px = x, py = y;
+        if(!plane.map(px,py)) { RestoreDC(dc,saved); return false; }
+        const double xx = (a[0]-px*a[6])/w, xy = (a[1]-px*a[7])/w;
+        const double yx = (a[3]-py*a[6])/w, yy = (a[4]-py*a[7])/w;
+        const XFORM transform{float(xx),float(yx),float(xy),float(yy),float(px-xx*x-xy*y),float(py-yx*x-yy*y)};
+        if(!SetGraphicsMode(dc,GM_ADVANCED) || !SetWorldTransform(dc,&transform)) {
+            RestoreDC(dc,saved);
+            return false;
+        }
+        m_transforms.push_back({plane,inverse,saved});
+        return true;
+    }
+    void pop_transform(litehtml::uint_ptr hdc) override
+    {
+        RestoreDC(reinterpret_cast<HDC>(hdc),m_transforms.back().saved);
+        m_transforms.pop_back();
+    }
+
+    template<class Paint>
+    void transformed_pixels(HDC dc, const litehtml::position& area, Paint paint)
+    {
+        const auto& transform = m_transforms.back();
+        const auto box = transform.plane.bounds(area);
+        // The caller restores this DC after painting. Retain the viewport
+        // displacement and the device clip, and work in unscaled strip pixels.
+        if(!ModifyWorldTransform(dc,nullptr,MWT_IDENTITY)) return;
+        RECT bounds{};
+        const int region = GetClipBox(dc,&bounds);
+        if(region <= NULLREGION) return;
+        const int left = std::max({0,int(bounds.left),int(std::floor(box.left().value()))});
+        const int top = std::max({m_surface.top,int(bounds.top),int(std::floor(box.top().value()))});
+        const int right = std::min({m_surface.width,int(bounds.right),int(std::ceil(box.right().value()))});
+        const int bottom = std::min({m_surface.top+m_surface.height,int(bounds.bottom),int(std::ceil(box.bottom().value()))});
+        clipped_spans(dc,region,left,top,right,bottom,[&](int y,int start,int end) {
+            auto* dest = m_surface.row(y) + start*4;
+            for(int x=start; x<end; ++x,dest+=4) {
+                double u = x+0.5, v = y+0.5;
+                if(!transform.inverse.map(u,v) || u < area.left().value() || u >= area.right().value() ||
+                   v < area.top().value() || v >= area.bottom().value()) continue;
+                paint(dest,float(u),float(v));
+            }
+        });
+    }
+
+    bool axis_aligned_pixels() const
+    {
+        // An identity transform still establishes a CSS stacking context.
+        // Only its per-pixel inverse projection is redundant.
+        return m_transforms.empty() || m_transforms.back().inverse.m == litehtml::projection{}.m;
+    }
+
+    template<class Visit>
+    void visit_rows(litehtml::uint_ptr hdc, const litehtml::position& area, const litehtml::clipping* clip,
+                    Visit visit)
+    {
+        HDC dc = reinterpret_cast<HDC>(hdc);
+        if(!dc || !m_surface.bits || outside_strip(area)) return;
+        const int saved = push_clip(dc,clip);
+        if(!saved) return;
+        RECT bounds{};
+        const int region = GetClipBox(dc,&bounds);
+        // The projected path tests pixel centers against a half-open area.
+        // Preserve that convention when bypassing the identity matrix.
+        const auto edge = [&](litehtml::pixel_t p) {
+            return m_transforms.empty() ? int(p) : int(std::ceil(double(p.value()) - .5));
+        };
+        const int left = std::max({0,int(bounds.left),edge(area.left())});
+        const int top = std::max({m_surface.top,int(bounds.top),edge(area.top())});
+        const int right = std::min({m_surface.width,int(bounds.right),edge(area.right())});
+        const int bottom = std::min({m_surface.top + m_surface.height,int(bounds.bottom),edge(area.bottom())});
+        clipped_spans(dc,region,left,top,right,bottom,visit);
+        RestoreDC(dc,saved);
+    }
+
+    template<class Visit>
+    void visit_pixels(litehtml::uint_ptr hdc, const litehtml::position& area, const litehtml::clipping* clip,
+                      Visit visit)
+    {
+        if(!axis_aligned_pixels()) {
+            HDC dc = reinterpret_cast<HDC>(hdc);
+            if(!dc || !m_surface.bits) return;
+            const int saved = push_clip(dc,clip);
+            if(!saved) return;
+            transformed_pixels(dc,area,visit);
+            RestoreDC(dc,saved);
+            return;
+        }
+        visit_rows(hdc,area,clip,[&](int y,int start,int end) {
+            auto* dest = m_surface.row(y) + start*4;
+            for(int x=start; x<end; ++x,dest+=4) visit(dest,x+0.5f,y+0.5f);
+        });
+    }
+
+    template<class Sample>
+    void paint_pixels(litehtml::uint_ptr hdc, const litehtml::position& area, const litehtml::clipping* clip,
+                      Sample sample)
+    {
+        visit_pixels(hdc,area,clip,[&](unsigned char* dest,float x,float y) { sbl::paint::over(dest,sample(x,y)); });
+    }
+
+    template<class Gradient>
+    void gradient(litehtml::uint_ptr hdc, const Layer& layer, const Gradient& g, const litehtml::clipping* clip)
+    {
+        const auto& tile = layer.origin_box;
+        const auto& box = layer.border_box;
+        const sbl::paint::TileMapping mapping(tile,layer.tile_step);
+        if(tile.width.value() <= 0 || tile.height.value() <= 0) return;
+        auto area = box.intersect(layer.clip_box);
+        // Limit nonrepeating axes to the tile before entering the pixel loop.
+        // Round outwards and leave fractional edge coverage to mapping.wrap().
+        const auto limit = [](const sbl::paint::TileAxis& axis, litehtml::pixel_t& start, litehtml::pixel_t& extent) {
+            if(axis.step > 0) return;
+            const auto end = std::min((start+extent).value(), float(std::ceil(axis.start+axis.length)));
+            start = std::max(start.value(), float(std::floor(axis.start)));
+            extent = end - start.value();
+        };
+        limit(mapping.x,area.x,area.width);
+        limit(mapping.y,area.y,area.height);
+        if(area.width.value() <= 0 || area.height.value() <= 0) return;
+        const sbl::paint::BoxClip bounds(box,layer.border_radius);
+        const auto& stops = g.color_points;
+        const bool simple = stops.size() == 2 && !stops[0].hint && stops[0].offset == 0 && stops[1].offset == 1;
+        const auto color = [&](float x, float y) {
+            const float p = sbl::paint::gradient_position(g,x,y);
+            if(simple && std::isfinite(p)) {
+                if(p < 0) return stops[0].color;
+                if(p >= 1) return stops[1].color;
+                return sbl::paint::interpolate(stops[0].color,stops[1].color,p);
+            }
+            return sbl::paint::sample(g,p);
+        };
+        if(!axis_aligned_pixels()) {
+            paint_pixels(hdc,area,clip,[&](float x,float y) {
+                if(!bounds.contains(x,y) || !mapping.wrap(x,y)) return litehtml::web_color::transparent;
+                return color(x,y);
+            });
+            return;
+        }
+        visit_rows(hdc,area,clip,[&](int y,int start,int end) {
+            if(!bounds.trim(y,start,end)) return;
+            const auto v = mapping.y.local(y + .5);
+            if(v < 0) return;
+            const float py = float(mapping.y.start + v);
+            auto* dest = m_surface.row(y) + start*4;
+            const bool in_tile = start + .5 >= mapping.x.start && end - .5 < mapping.x.start + mapping.x.length;
+            if constexpr(std::is_same_v<Gradient,Layer::linear_gradient>) {
+                if(g.start.x == g.end.x) {
+                    const auto c = color(start + .5f,py);
+                    if(in_tile || (mapping.x.step > 0 && mapping.x.step <= mapping.x.length))
+                        sbl::paint::over_span(dest,end-start,c);
+                    else for(int x=start; x<end; ++x,dest+=4)
+                        if(mapping.x.local(x + .5) >= 0) sbl::paint::over(dest,c);
+                    return;
+                }
+            }
+            if(in_tile) {
+                if constexpr(std::is_same_v<Gradient,Layer::radial_gradient>) {
+                    // The two pixel centers must be exact reflections inside
+                    // this clipped span. Blend each against its own backdrop.
+                    const float twice_center = 2*g.position.x;
+                    if(start + 1 < end && twice_center > 2*start && twice_center < 2*end &&
+                       twice_center == std::floor(twice_center)) {
+                        const int middle = static_cast<int>(twice_center);
+                        auto* row = m_surface.row(y);
+                        while(start + end < middle) {
+                            sbl::paint::over(row + 4*start,color(start+.5f,py));
+                            ++start;
+                        }
+                        while(start + end > middle) {
+                            --end;
+                            sbl::paint::over(row + 4*end,color(end+.5f,py));
+                        }
+                        while(start < end) {
+                            const auto c = color(start+.5f,py);
+                            sbl::paint::over(row + 4*start,c);
+                            if(start != --end) sbl::paint::over(row + 4*end,c);
+                            ++start;
+                        }
+                        return;
+                    }
+                }
+                for(int x=start; x<end; ++x,dest+=4) sbl::paint::over(dest,color(x+.5f,py));
+            } else for(int x=start; x<end; ++x,dest+=4) {
+                const auto u = mapping.x.local(x + .5);
+                if(u >= 0) sbl::paint::over(dest,color(float(mapping.x.start+u),py));
+            }
+        });
+    }
+
+    void draw_linear_gradient(litehtml::uint_ptr hdc, const Layer& layer,
+                              const Layer::linear_gradient& g, const litehtml::clipping* clip) override
+    {
+        gradient(hdc,layer,g,clip);
+    }
+    void draw_radial_gradient(litehtml::uint_ptr hdc, const Layer& layer,
+                              const Layer::radial_gradient& g, const litehtml::clipping* clip) override
+    {
+        gradient(hdc,layer,g,clip);
+    }
+    void draw_conic_gradient(litehtml::uint_ptr hdc, const Layer& layer,
+                             const Layer::conic_gradient& g, const litehtml::clipping* clip) override
+    {
+        gradient(hdc,layer,g,clip);
+    }
+
+    void draw_box_shadow(litehtml::uint_ptr hdc, const litehtml::position& box, const litehtml::border_radiuses& radius,
+                         const litehtml::shadow_paint& shadow, const litehtml::clipping* clip) override
+    {
+        const float spread = shadow.spread.value()*(shadow.inset ? -1.f : 1.f);
+        const float blur = shadow.blur.value();
+        auto area = box;
+        if(!shadow.inset) {
+            const litehtml::pixel_t pad(std::max(0.f,spread+blur));
+            area.x += shadow.x-pad; area.y += shadow.y-pad;
+            area.width += pad+pad; area.height += pad+pad;
+        }
+        const sbl::paint::BoxClip bounds(box,radius);
+        const auto sample = [&](float x,float y) {
+            const float d = sbl::paint::distance(box,radius,x-shadow.x.value(),y-shadow.y.value(),spread);
+            float a = blur > 0 ? std::clamp(0.5f-d/(2*blur),0.f,1.f) : (d<=0 ? 1.f : 0.f);
+            a = a*a*(3-2*a);
+            auto color = shadow.color;
+            color.alpha = static_cast<unsigned char>(std::lround(color.alpha*(shadow.inset ? 1-a : a)));
+            return color;
+        };
+        if(!axis_aligned_pixels()) {
+            paint_pixels(hdc,area,clip,[&](float x,float y) {
+                return bounds.contains(x,y) == shadow.inset ? sample(x,y) : litehtml::web_color::transparent;
+            });
+            return;
+        }
+        // Across the inset's straight center the horizontal distance is
+        // below both the blur cutoff and the corner threshold. A row there
+        // is either transparent or has the same coverage at every pixel.
+        const float margin = std::max({0.f,blur-spread,radius.top_left_x.value(),radius.top_right_x.value(),
+                                       radius.bottom_left_x.value(),radius.bottom_right_x.value()}) + 1;
+        const float left = box.left().value()+shadow.x.value()+margin;
+        const float right = box.right().value()+shadow.x.value()-margin;
+        visit_rows(hdc,area,clip,[&](int y,int start,int end) {
+            const auto edge = [&](int from,int to) {
+                auto* dest = m_surface.row(y)+from*4;
+                for(int x=from; x<to; ++x,dest+=4) sbl::paint::over(dest,sample(x+.5f,y+.5f));
+            };
+            int first = start, last = end;
+            const bool inside = bounds.trim(y,first,last);
+            if(!shadow.inset) {
+                if(inside) { edge(start,first); edge(last,end); }
+                else edge(start,end);
+            } else if(inside) {
+                const int a = int(std::ceil(std::clamp(left,float(first),float(last))));
+                const int b = int(std::floor(std::clamp(right,float(first),float(last))));
+                if(a >= b) return edge(first,last);
+                edge(first,a);
+                sbl::paint::over_span(m_surface.row(y)+a*4,b-a,sample(a+.5f,y+.5f));
+                edge(b,last);
+            }
+        });
     }
 
     void draw_solid_fill(litehtml::uint_ptr hdc, const litehtml::background_layer& layer,
@@ -973,8 +2014,23 @@ class ReaderContainer final : public litehtml::document_container
         {
             box = box.intersect(layer.clip_box);
         }
-        if(box.width.value() <= 0.0f || box.height.value() <= 0.0f)
+        if(box.width.value() <= 0.0f || box.height.value() <= 0.0f || outside_strip(box))
         {
+            return;
+        }
+        if(m_surface.bits && (!m_transforms.empty() || color.alpha != 255 || layer.border_radius.top_left_x.value() > 0 ||
+            layer.border_radius.top_right_x.value() > 0 || layer.border_radius.bottom_left_x.value() > 0 ||
+            layer.border_radius.bottom_right_x.value() > 0)) {
+            const sbl::paint::BoxClip bounds(layer.border_box,layer.border_radius);
+            if(axis_aligned_pixels()) {
+                visit_rows(hdc,box,clip,[&](int y,int start,int end) {
+                    if(bounds.trim(y,start,end)) sbl::paint::over_span(m_surface.row(y)+start*4,end-start,color);
+                });
+                return;
+            }
+            paint_pixels(hdc,box,clip,[&](float x,float y) {
+                return bounds.contains(x,y) ? color : litehtml::web_color::transparent;
+            });
             return;
         }
         const int  saved = push_clip(dc, clip);
@@ -1016,7 +2072,17 @@ class ReaderContainer final : public litehtml::document_container
                       bool, const litehtml::clipping* clip) override
     {
         HDC dc = reinterpret_cast<HDC>(hdc);
-        if(!dc || !borders.is_visible())
+        if(dc && m_surface.bits && borders.decoration && borders.decoration->image) {
+            const auto& value = *borders.decoration->image;
+            const auto* raster = value.source.image_id ? raster_for(*value.source.image_id) : nullptr;
+            const litehtml::margins widths{borders.left.width,borders.right.width,borders.top.width,borders.bottom.width};
+            const sbl::paint::BorderImagePaint image(value,widths,draw_pos,raster);
+            if(image) {
+                paint_pixels(hdc,image.area,clip,[&](float x,float y) { return image(x,y); });
+                return;
+            }
+        }
+        if(!dc || !borders.is_visible() || outside_strip(draw_pos))
         {
             return;
         }
@@ -1028,14 +2094,57 @@ class ReaderContainer final : public litehtml::document_container
         {
             return;
         }
+        const auto& radius = borders.radius;
+        const bool rounded = radius.top_left_x.value() || radius.top_right_x.value() ||
+                             radius.bottom_left_x.value() || radius.bottom_right_x.value();
+        if(m_surface.bits && (borders.decoration || rounded || !m_transforms.empty() ||
+            borders.top.color.alpha < 255 || borders.right.color.alpha < 255 ||
+            borders.bottom.color.alpha < 255 || borders.left.color.alpha < 255)) {
+            const sbl::paint::BorderPaint border(borders,draw_pos);
+            auto area = draw_pos;
+            if(!rounded && m_transforms.empty()) {
+                // A single straight edge can be much smaller than its content
+                // box. Keep the original box for dashes and color sampling.
+                const auto narrow = [](litehtml::pixel_t& start, litehtml::pixel_t& extent,
+                                       const litehtml::border& first, const litehtml::border& last) {
+                    const auto end = start + extent;
+                    if(!first.width.value()) {
+                        start = std::max(start.value(), std::floor((end-last.width).value()));
+                        extent = end - start;
+                    } else if(!last.width.value()) {
+                        extent = std::min(end.value(), std::ceil((start+first.width).value())) - start.value();
+                    }
+                };
+                if(!borders.left.width.value() && !borders.right.width.value())
+                    narrow(area.y,area.height,borders.top,borders.bottom);
+                else if(!borders.top.width.value() && !borders.bottom.width.value())
+                    narrow(area.x,area.width,borders.left,borders.right);
+            }
+            if(axis_aligned_pixels() && border.hole().width.value() > 0 && border.hole().height.value() > 0) {
+                const sbl::paint::BoxClip hole(border.hole(),border.hole_radius());
+                visit_rows(hdc,area,clip,[&](int y,int start,int end) {
+                    const auto edge = [&](int from,int to) {
+                        auto* dest = m_surface.row(y)+from*4;
+                        for(int x=from; x<to; ++x,dest+=4) sbl::paint::over(dest,border(x+.5f,y+.5f));
+                    };
+                    int left = start, right = end;
+                    if(hole.trim(y,left,right)) { edge(start,left); edge(right,end); }
+                    else edge(start,end);
+                });
+            } else paint_pixels(hdc,area,clip,[&](float x,float y) { return border(x,y); });
+            return;
+        }
         const int saved = push_clip(dc, clip);
-        const auto side = [&](const litehtml::border& border, int sx1, int sy1, int sx2, int sy2) {
+        const auto side = [&](const litehtml::border& border, bool horizontal, bool end) {
             if(border.width.value() <= 0.0f || border.style == litehtml::border_style_none ||
                border.style == litehtml::border_style_hidden || border.color.alpha == 0)
             {
                 return;
             }
-            int         width = std::max(1, static_cast<int>(std::lround(border.width.value())));
+            const int width = std::min(horizontal ? y2 - y1 : x2 - x1,
+                                       std::max(1, static_cast<int>(std::lround(border.width.value()))));
+            const int x = horizontal || !end ? x1 : x2 - width;
+            const int y = !horizontal || !end ? y1 : y2 - width;
             DWORD       style = PS_SOLID;
             if(border.style == litehtml::border_style_dotted)
             {
@@ -1049,25 +2158,30 @@ class ReaderContainer final : public litehtml::document_container
             {
                 style = PS_SOLID; // cosmetic dashed/dotted pens only
             }
+            // Wide GDI pens have round caps extending past the box and can
+            // shift even-width bottom/right edges inward by one pixel.
+            if(style == PS_SOLID)
+            {
+                RECT stripe{x, y, horizontal ? x2 : x + width, horizontal ? y + width : y2};
+                SetDCBrushColor(dc, to_colorref(border.color));
+                FillRect(dc, &stripe, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                return;
+            }
             HPEN pen = CreatePen(style, width, to_colorref(border.color));
             if(!pen)
             {
                 return;
             }
             HGDIOBJ old = SelectObject(dc, pen);
-            MoveToEx(dc, sx1, sy1, nullptr);
-            LineTo(dc, sx2, sy2);
+            MoveToEx(dc, x, y, nullptr);
+            LineTo(dc, horizontal ? x2 : x, horizontal ? y : y2);
             SelectObject(dc, old);
             DeleteObject(pen);
         };
-        const int top    = static_cast<int>(borders.top.width.value());
-        const int bottom = static_cast<int>(borders.bottom.width.value());
-        const int left   = static_cast<int>(borders.left.width.value());
-        const int right  = static_cast<int>(borders.right.width.value());
-        side(borders.top, x1, y1 + top / 2, x2, y1 + top / 2);
-        side(borders.bottom, x1, y2 - bottom / 2 - 1, x2, y2 - bottom / 2 - 1);
-        side(borders.left, x1 + left / 2, y1, x1 + left / 2, y2);
-        side(borders.right, x2 - right / 2 - 1, y1, x2 - right / 2 - 1, y2);
+        side(borders.top, true, false);
+        side(borders.bottom, true, true);
+        side(borders.left, false, false);
+        side(borders.right, false, true);
         RestoreDC(dc, saved);
     }
 
@@ -1162,6 +2276,15 @@ class ReaderContainer final : public litehtml::document_container
         {
             return false;
         }
+        if(const auto* video=dynamic_cast<const VideoControl*>(el.get())) {
+            if(!video->can_be_focused()) return true;
+            sbl::Action action;
+            video->snapshot(action);
+            node_of(el,action);
+            if(action.node) m_events.emplace_back(action.node,"click");
+            m_action = std::move(action);
+            return true;
+        }
         // Let litehtml reach the native button before dispatching its click.
         if(el->get_control_type() == litehtml::control_type::none)
         {
@@ -1249,12 +2372,20 @@ class ReaderContainer final : public litehtml::document_container
         {
             edited.insert(action.node);
             m_events.emplace_back(action.node, "input");
-            if(!std::holds_alternative<litehtml::text_control_data>(data)) m_events.emplace_back(action.node, "change");
+            if(std::holds_alternative<litehtml::text_control_data>(data)) pending_change = action.node;
+            else m_events.emplace_back(action.node, "change");
         }
         m_action = std::move(action);
     }
 
+    void on_focus_change(const litehtml::element::ptr&, const char*, litehtml::control_type,
+                         const litehtml::control_data&) override
+    {
+        if(pending_change) m_events.emplace_back(std::exchange(pending_change, 0u), "change");
+    }
+
     std::unordered_set<unsigned> edited;
+    unsigned pending_change = 0;
     bool restoring = false;
 
     bool show_select_popup(const litehtml::element::ptr&, const char*, const litehtml::select_control_data&) override
@@ -1293,19 +2424,45 @@ class ReaderContainer final : public litehtml::document_container
         apply_cursor();
     }
 
-    // Use the response URL as the base of the sheet, including after redirects.
-    // Serve only downloaded sheets, once each, to terminate recursive imports.
+    // litehtml passes our base string to every nested import and image, with no end-of-import callback.
+    // A per-application index keeps sibling cascades independent and preserves redirected bases.
     void import_css(std::string& text, const std::string& url, std::string& baseurl) override
     {
         text.clear();
-        if(!m_data || url.empty()) return;
-        auto key = m_data->resource_key(url, baseurl);
-        if(const auto found = m_data->styles.find(key); found != m_data->styles.end() &&
-           m_stylesheet_urls.insert(key).second)
+        if(const auto* source = import_css_source(text, url, baseurl)) text = *source;
+    }
+
+    // PageData owns all CSS through this synchronous layout pass. A cache
+    // insertion cannot invalidate references to existing unordered_map nodes.
+    const std::string* import_css_source(std::string&, const std::string& url, std::string& baseurl) override
+    {
+        if(!m_data || url.empty()) return nullptr;
+        const auto parent = sheet_id(baseurl);
+        auto key = m_data->resource_key(url, parent ? *m_sheets[parent-1].base : baseurl);
+        if(key.empty() || key.starts_with("sbl-svg:")) return nullptr;
+        unsigned depth = 0;
+        for(auto id = parent; id; id = m_sheets[id-1].parent)
         {
-            text = found->second.text;
-            baseurl = found->second.final_url.empty() ? key : found->second.final_url;
+            const auto& ancestor = m_sheets[id-1];
+            if(++depth >= 16 || key == *ancestor.key || key == *ancestor.base) return nullptr;
         }
+        const auto found = m_data->styles.find(key);
+        if(found == m_data->styles.end())
+        {
+            if(m_style_requests.size() < m_data->resource_slots && m_requested_styles.insert(key).second)
+                m_style_requests.push_back(std::move(key));
+            return nullptr;
+        }
+        const auto& sheet = found->second;
+        if(sheet.text.empty() || m_sheets.size() >= 256 || sheet.text.size() > (12u << 20) - m_css_bytes) return nullptr;
+        const auto& base = sheet.final_url.empty() ? found->first : sheet.final_url;
+        if(!sheet.final_url.empty())
+            for(auto id = parent; id; id = m_sheets[id-1].parent)
+                if(base == *m_sheets[id-1].base) return nullptr;
+        m_sheets.push_back({&found->first, &base, parent});
+        m_css_bytes += sheet.text.size();
+        baseurl = "sbl-css:" + std::to_string(m_sheets.size());
+        return &sheet.text;
     }
 
     void get_viewport(litehtml::position& viewport) const override
@@ -1316,6 +2473,7 @@ class ReaderContainer final : public litehtml::document_container
     litehtml::element::ptr create_element(const char* tag, const litehtml::string_map& attrs,
                                           const std::shared_ptr<litehtml::document>& doc) override
     {
+        if(m_data && !std::strcmp(tag, "video")) return std::make_shared<VideoControl>(doc);
         if(m_data && !std::strcmp(tag, "form")) return std::make_shared<LiveForm>(doc, m_form);
         if(m_data && !std::strcmp(tag, "input"))
         {
@@ -1330,7 +2488,7 @@ class ReaderContainer final : public litehtml::document_container
 
     void get_media_features(litehtml::media_features& media) const override
     {
-        media.type          = litehtml::media_type_screen;
+        media.type          = printing ? litehtml::media_type_print : litehtml::media_type_screen;
         media.width         = m_viewport.width;
         media.height        = m_viewport.height;
         media.device_width  = static_cast<litehtml::pixel_t>(std::max(1, GetSystemMetrics(SM_CXSCREEN)));
@@ -1348,6 +2506,22 @@ class ReaderContainer final : public litehtml::document_container
     }
 
   private:
+    std::size_t sheet_id(const std::string& base) const
+    {
+        constexpr std::string_view prefix = "sbl-css:";
+        if(!base.starts_with(prefix)) return 0;
+        std::size_t id = 0;
+        const auto end = base.data() + base.size();
+        const auto parsed = std::from_chars(base.data() + prefix.size(), end, id);
+        return parsed.ec == std::errc{} && parsed.ptr == end && id <= m_sheets.size() ? id : 0;
+    }
+
+    const std::string& sheet_base(const std::string& base) const
+    {
+        const auto id = sheet_id(base);
+        return id ? *m_sheets[id-1].base : base;
+    }
+
     const sbl::Raster* raster_for(litehtml::uint_ptr image_id) const
     {
         if(!m_data || image_id == 0 || image_id > m_sources.size())
@@ -1377,14 +2551,15 @@ class ReaderContainer final : public litehtml::document_container
             dest[1] = static_cast<unsigned char>(source[1] + (dest[1] * inverse) / 255u);
             dest[2] = static_cast<unsigned char>(source[2] + (dest[2] * inverse) / 255u);
         }
-        dest[3] = 255;
+        dest[3] = static_cast<unsigned char>((dest[3]*(255-alpha) + 127)/255);
     }
 
     // Premultiplied source-over of the host raster into the strip, scaled to the origin box and
     // tiled according to the layer repeat. Reads the host pixels in place: no copy is made.
-    void composite(HDC dc, const sbl::Raster& raster, int x0, int y0, int tile_w, int tile_h, bool repeat_x, bool repeat_y,
-                   int bound_l, int bound_t, int bound_r, int bound_b)
+    void composite(HDC dc, const sbl::Raster& raster, const Layer& layer, int bound_l, int bound_t, int bound_r, int bound_b)
     {
+        const sbl::paint::TileMapping mapping(layer.origin_box,layer.tile_step);
+        const double tile_w = mapping.x.length, tile_h = mapping.y.length;
         if(!m_surface.bits || !dc || tile_w <= 0 || tile_h <= 0)
         {
             return;
@@ -1394,12 +2569,40 @@ class ReaderContainer final : public litehtml::document_container
         {
             return;
         }
+        double draw_w = tile_w, draw_h = tile_h;
+        const auto& view = raster.view;
+        double ax = view.align_x, ay = view.align_y;
+        if (view.ratio > 0) {
+            const auto ratio = (layer.orientation & 1) ? 1 / view.ratio : view.ratio;
+            if ((draw_w / draw_h > ratio) != view.slice) draw_w = draw_h * ratio;
+            else draw_h = draw_w / ratio;
+            for (unsigned i = 0; i < (layer.orientation & 3); ++i) {
+                std::swap(ax, ay);
+                ax = 1 - ax;
+            }
+            if (layer.orientation & 4) ax = 1 - ax;
+        }
+        const sbl::paint::ImageSampler samples(raster, layer, (tile_w - draw_w) * ax, (tile_h - draw_h) * ay, draw_w, draw_h);
+        if(!m_transforms.empty()) {
+            const litehtml::position area(bound_l,bound_t,bound_r-bound_l,bound_b-bound_t);
+            transformed_pixels(dc,area,[&](unsigned char* dest,float x,float y) {
+                if(sbl::paint::distance(layer.border_box,layer.border_radius,x,y) > 0) return;
+                const double u = mapping.x.local(x), v = mapping.y.local(y);
+                if(u < 0 || v < 0) return;
+                const auto source_y = samples.row(v);
+                if(!samples.visible(source_y)) return;
+                unsigned char interpolated[4];
+                if(const auto* color = samples.read(u,source_y,interpolated)) blend(dest,color);
+            });
+            return;
+        }
         int clip_l = 0;
-        int clip_t = 0;
+        int clip_t = m_surface.top;
         int clip_r = m_surface.width;
-        int clip_b = m_surface.height;
+        int clip_b = m_surface.top + m_surface.height;
         RECT dc_clip{};
-        if(GetClipBox(dc, &dc_clip) != ERROR)
+        const int region = GetClipBox(dc, &dc_clip);
+        if(region != ERROR)
         {
             if(dc_clip.right <= dc_clip.left || dc_clip.bottom <= dc_clip.top)
             {
@@ -1419,48 +2622,26 @@ class ReaderContainer final : public litehtml::document_container
             return;
         }
 
-        GdiFlush();
-        const int            stride   = m_surface.width * 4;
-        const int            image_w  = static_cast<int>(raster.width);
-        const int            image_h  = static_cast<int>(raster.height);
-        const unsigned char* src      = raster.pixels.data();
-        for(int y = clip_t; y < clip_b; ++y)
+        const auto& radius = layer.border_radius;
+        const bool rounded = radius.top_left_x.value() > 0 || radius.top_right_x.value() > 0 ||
+                             radius.bottom_left_x.value() > 0 || radius.bottom_right_x.value() > 0;
+        clipped_spans(dc,region,clip_l,clip_t,clip_r,clip_b,[&](int y,int start,int end)
         {
-            int local_y = y - y0;
-            if(repeat_y)
+            const double local_y = mapping.y.local(y + .5);
+            if(local_y < 0) return;
+            const auto source_y = samples.row(local_y);
+            if (!samples.visible(source_y)) return;
+            unsigned char* dest_row = m_surface.row(y);
+            for(int x = start; x < end; ++x)
             {
-                local_y %= tile_h;
-                if(local_y < 0)
-                {
-                    local_y += tile_h;
-                }
+                if(rounded && sbl::paint::distance(layer.border_box,radius,x+0.5f,y+0.5f) > 0) continue;
+                const double local_x = mapping.x.local(x + .5);
+                if(local_x < 0) continue;
+                unsigned char interpolated[4];
+                if (const auto* color = samples.read(local_x, source_y, interpolated))
+                    blend(dest_row + static_cast<std::size_t>(x) * 4u, color);
             }
-            else if(local_y < 0 || local_y >= tile_h)
-            {
-                continue;
-            }
-            const int source_y = std::min(image_h - 1, static_cast<int>(static_cast<long long>(local_y) * image_h / tile_h));
-            unsigned char* dest_row = m_surface.bits + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride);
-            for(int x = clip_l; x < clip_r; ++x)
-            {
-                int local_x = x - x0;
-                if(repeat_x)
-                {
-                    local_x %= tile_w;
-                    if(local_x < 0)
-                    {
-                        local_x += tile_w;
-                    }
-                }
-                else if(local_x < 0 || local_x >= tile_w)
-                {
-                    continue;
-                }
-                const int source_x = std::min(image_w - 1, static_cast<int>(static_cast<long long>(local_x) * image_w / tile_w));
-                blend(dest_row + static_cast<std::size_t>(x) * 4u,
-                      src + (static_cast<std::size_t>(source_y) * raster.width + static_cast<std::size_t>(source_x)) * 4u);
-            }
-        }
+        });
     }
 
     // Fallback without a surface raster: GDI paints the pixels into the target, clipped to the box.
@@ -1542,59 +2723,61 @@ class ReaderContainer final : public litehtml::document_container
 
     // Intersects the current clip of dc with the litehtml clipping chain.
     // The caller must RestoreDC(dc, returned_value) when done.
-    static int push_clip(HDC dc, const litehtml::clipping* clip)
+    int push_clip(HDC dc, const litehtml::clipping* clip)
     {
         const int saved = SaveDC(dc);
-        if(!clip)
-        {
-            return saved;
-        }
-        RECT bounds{};
-        HRGN region = nullptr;
-        if(GetClipBox(dc, &bounds) != ERROR && bounds.right > bounds.left && bounds.bottom > bounds.top)
-        {
-            region = CreateRectRgn(bounds.left, bounds.top, bounds.right, bounds.bottom);
-        }
-        if(!region)
-        {
-            return saved;
-        }
-        litehtml::clipping::apply(clip, [&](const litehtml::clipping& node) {
-            const litehtml::position& box = node.pos();
-            const float               rx  = std::max(node.radius().top_left_x.value(), 0.0f);
-            const float               ry  = std::max(node.radius().top_left_y.value(), 0.0f);
+        if(!saved) { capture_opacity(); return 0; }
+        for(auto node = clip; node; node = node->parent()) {
+            const litehtml::position& box = node->pos();
+            if(!node->clips_x() || !node->clips_y()) {
+                // Keep the current strip and all ancestor clips on the visible axis.
+                RECT bounds{};
+                if(GetClipBox(dc, &bounds) <= NULLREGION) break;
+                if(node->clips_x()) {
+                    bounds.left = static_cast<int>(box.x);
+                    bounds.right = static_cast<int>(box.right());
+                }
+                if(node->clips_y()) {
+                    bounds.top = static_cast<int>(box.y);
+                    bounds.bottom = static_cast<int>(box.bottom());
+                }
+                if(IntersectClipRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom) == NULLREGION) break;
+                continue;
+            }
+            const float               rx  = node->radius().top_left_x.value();
+            const float               ry  = node->radius().top_left_y.value();
             const int                 x1  = static_cast<int>(box.x);
             const int                 y1  = static_cast<int>(box.y);
             const int                 x2  = static_cast<int>(box.right());
             const int                 y2  = static_cast<int>(box.bottom());
             if(x2 <= x1 || y2 <= y1)
             {
-                DeleteObject(region);
-                region = CreateRectRgn(0, 0, 0, 0);
-                return;
+                IntersectClipRect(dc, 0, 0, 0, 0);
+                break;
             }
-            HRGN part = (rx > 0.0f && ry > 0.0f)
-                            ? CreateRoundRectRgn(x1, y1, x2, y2, static_cast<int>(rx * 2.0f), static_cast<int>(ry * 2.0f))
-                            : CreateRectRgn(x1, y1, x2, y2);
-            if(!part)
-            {
-                return;
+            if(IntersectClipRect(dc,x1,y1,x2,y2) == NULLREGION) break;
+            if(rx > 0 && ry > 0) {
+                // GDI regions use device coordinates even when the viewport is translated.
+                if(auto part = CreateRoundRectRgn(x1,y1,x2,y2,static_cast<int>(rx*2),static_cast<int>(ry*2))) {
+                    if(m_surface.top) OffsetRgn(part,0,-m_surface.top);
+                    ExtSelectClipRgn(dc,part,RGN_AND);
+                    DeleteObject(part);
+                }
             }
-            HRGN next = CreateRectRgn(0, 0, 0, 0);
-            if(next)
-            {
-                CombineRgn(next, region, part, RGN_AND);
-                DeleteObject(region);
-                region = next;
-            }
-            DeleteObject(part);
-        });
-        SelectClipRgn(dc, region);
-        DeleteObject(region);
+        }
+        if(!m_effects.empty()) {
+            RECT bounds{};
+            if(GetClipBox(dc,&bounds) != NULLREGION) capture_opacity();
+        }
         return saved;
     }
 
     HDC                m_measure = nullptr;
+    sbl::paint::InkStrip m_ink;
+    std::unordered_map<HFONT, std::unique_ptr<sbl::FontLayout>> m_font_layouts;
+    sbl::LocalFonts m_local_fonts;
+    std::vector<sbl::PaletteValues> m_palettes;
+    std::vector<sbl::FontFeatureValues> m_feature_values;
     litehtml::position m_viewport;
     int                m_font_px = 16;
     std::string        m_link;
@@ -1602,9 +2785,30 @@ class ReaderContainer final : public litehtml::document_container
     const sbl::PageData*     m_data = nullptr;
     // PageData outlives the document. Inserting more images preserves element addresses.
     std::vector<const sbl::Raster*> m_sources;
-    std::vector<std::string> m_requests;
-    std::unordered_set<std::string> m_stylesheet_urls;
+    struct PendingImage { std::size_t handle = 0; ImageUpdate update = ImageUpdate::None; };
+    std::unordered_map<std::string, PendingImage> m_pending_images;
+    struct SvgPaintEntry { sbl::Raster raster; litehtml::uint_ptr id = 0; };
+    std::unordered_map<const litehtml::html_tag*, SvgPaintEntry> m_svg_paints;
+    std::size_t m_svg_bytes = 0;
+    std::vector<std::string> m_requests, m_style_requests;
+    std::unordered_set<std::string> m_requested_styles;
+    struct Sheet { const std::string *key, *base; std::size_t parent; };
+    std::vector<Sheet> m_sheets;
+    std::size_t m_css_bytes = 0;
     Surface                  m_surface;
+    struct Transform { litehtml::projection plane, inverse; int saved; };
+    std::vector<Transform> m_transforms;
+    struct Effect {
+        std::vector<unsigned char> before;
+        std::vector<sbl::paint::MaskLayer> masks;
+        const litehtml::color_filters* filters = nullptr;
+        litehtml::mix_blend_mode blend = litehtml::mix_blend_mode_normal;
+        unsigned alpha = 0;
+    };
+    std::vector<Effect> m_effects;
+    int m_effect_depth = 0, m_isolated_depth = 0;
+    unsigned char* m_clip_output = nullptr;
+    int m_strip_bytes = 0, m_snapshot_budget = 0, m_peak_bytes = 0, m_transition_bytes = 0;
     sbl::Action              m_action;
     Submission               m_form;
     bool                     m_popup = false;
@@ -1621,6 +2825,7 @@ namespace sbl
 std::string PageData::resource_key(const std::string& ref, const std::string& sheet) const
 {
     if(ref.empty() || ref.size() > 8192) return {};
+    if(ref.starts_with("sbl-svg:")) return images.contains(ref) ? ref : std::string{};
     auto first = ref.find_first_not_of(" \t\n\r\f");
     if(first == ref.npos || ref[first] == '#') return {};
     if(base.empty() && !sheet.starts_with("http://") && !sheet.starts_with("https://")) return ref;
@@ -1634,6 +2839,8 @@ struct Reader::Impl
     PageNames               names;
     ReaderContainer         container;
     litehtml::document::ptr doc;
+    std::unordered_map<unsigned, std::weak_ptr<litehtml::html_tag>> animation_targets;
+    std::unordered_map<unsigned, std::weak_ptr<litehtml::element>> observed_nodes;
     litehtml::pixel_t press_x = 0; // document coordinates of the last mouse-down
     litehtml::pixel_t press_y = 0;
 
@@ -1643,7 +2850,15 @@ struct Reader::Impl
     int         font_px    = 16;
     bool        dark_mode  = false;
     bool        live       = false;
-    std::size_t peak_bytes = 0;
+    std::string fragment;
+    bool        root_scrolled = false;
+    std::unordered_set<litehtml::element::ptr> scrolled_ports;
+    struct SnapPair {
+        litehtml::element::ptr x, y;
+        bool operator==(const SnapPair&) const = default;
+    };
+    std::unordered_map<const litehtml::element*, SnapPair> snapped;
+    bool snap_styles = false;
     wchar_t     pending_high = 0;
 
     COLORREF paper       = RGB(0xFA, 0xF9, 0xF5);
@@ -1659,9 +2874,26 @@ struct Reader::Impl
         int            height  = 0;
     } strip;
 
+    struct ViewSnapshot {
+        std::vector<unsigned char> pixels, weights;
+        std::vector<TransitionRegion> regions;
+        int step = 1, columns = 0;
+        unsigned char weight = 255;
+        int bytes() const { return static_cast<int>(pixels.size() + weights.size()); }
+    } snapshot;
+
+    void discard_transition()
+    {
+        snapshot = {};
+        container.view_types.clear();
+        container.snapshot_bytes(0);
+    }
+
     ~Impl()
     {
         PageNames::Scope scope(names);
+        scrolled_ports.clear();
+        snapped.clear();
         doc.reset(); // deletes the fonts through container.delete_font()
         free_strip();
         if(paper_brush)
@@ -1690,13 +2922,13 @@ struct Reader::Impl
         strip = Strip{};
     }
 
-    bool ensure_strip(int strip_width, int strip_height)
+    bool ensure_strip(int strip_width, int strip_height, int max_rows)
     {
         if(strip_width <= 0 || strip_height <= 0)
         {
             return false;
         }
-        if(strip.dc && strip.width == strip_width && strip.height >= strip_height)
+        if(strip.dc && strip.width == strip_width && strip.height >= strip_height && strip.height <= max_rows)
         {
             return true;
         }
@@ -1739,8 +2971,6 @@ struct Reader::Impl
         strip.width  = strip_width;
         strip.height = strip_height;
 
-        const std::size_t bytes = static_cast<std::size_t>(strip_width) * static_cast<std::size_t>(strip_height) * 4u;
-        peak_bytes              = std::max(peak_bytes, bytes);
         return true;
     }
 
@@ -1832,7 +3062,11 @@ img { max-width: 100%; }
 
     void defaults(int size)
     {
+        observed_nodes.clear();
         offset      = 0;
+        snapped.clear();
+        snap_styles = false;
+        root_scrolled = false;
         font_px     = size > 0 ? size : 16;
         pending_high = 0;
         if(paper_brush)
@@ -1855,6 +3089,9 @@ img { max-width: 100%; }
 
     bool load(const std::string& markup, bool dark, int size)
     {
+        discard_transition();
+        scrolled_ports.clear();
+        snapped.clear();
         doc.reset();
         names.reset();
         live       = false;
@@ -1862,7 +3099,7 @@ img { max-width: 100%; }
         paper      = dark ? RGB(0x18, 0x23, 0x27) : RGB(0xFA, 0xF9, 0xF5);
         container.attach(nullptr);
         defaults(size);
-        doc = litehtml::document::createFromString(litehtml::estring(markup), &container, litehtml::master_css,
+        doc = litehtml::document::createFromBytes(markup, &container, litehtml::master_css,
                                                    stylesheet(dark, font_px));
         if(!doc)
         {
@@ -1886,6 +3123,22 @@ img { max-width: 100%; }
         if(el) parse_node(el->get_attr("data-sbl"), node);
         return node;
     }
+
+    static litehtml::element::ptr find_node(const litehtml::element::ptr& el, unsigned node)
+    {
+        if(!el || marker(el) == node) return el;
+        for(const auto& child : el->children())
+            if(auto found = find_node(child, node)) return found;
+        return {};
+    }
+
+    litehtml::element::ptr layout_node(unsigned node) const
+    {
+        const auto it = observed_nodes.find(node);
+        return it == observed_nodes.end() ? find_node(doc->root(), node) : it->second.lock();
+    }
+
+    LayoutBox measure(litehtml::element::ptr el, bool fragments, PseudoBox pseudo, bool untransformed, bool metrics) const;
 
     template<class Visit>
     static void visit_nodes(const litehtml::element::ptr& el, const Visit& visit)
@@ -1921,12 +3174,24 @@ img { max-width: 100%; }
         return true;
     }
 
+#include "scroll_restore.inc"
+
     bool load_page(const std::string& markup, const PageData& data, int size, bool preserve)
     {
+        if(!preserve) discard_transition();
+        if(!preserve || !live || !doc)
+        {
+            const auto& url = data.document_url.empty() ? data.base : data.document_url;
+            const auto hash = url.find(L'#');
+            fragment = hash == url.npos ? std::string{} : utf8(std::wstring_view(url).substr(hash + 1));
+        }
         std::unordered_map<unsigned, Control> saved;
+        const bool restoring = preserve && live && doc;
+        const auto positions = restoring ? save_scroll() : std::vector<ScrollRecord>{};
         const auto focus = preserve && live && doc ? marker(doc->get_focused_element()) : 0;
+        const bool pending_change = focus && container.pending_change == focus;
         const auto surrogate = pending_high;
-        if(preserve && live && doc && (focus || !container.edited.empty()))
+        if(restoring && (focus || !container.edited.empty()))
         {
             visit_nodes(doc->root(), [&](const auto& el, unsigned id) {
                 const bool edited = container.edited.contains(id);
@@ -1934,16 +3199,22 @@ img { max-width: 100%; }
                     saved.emplace(id, Control{el->get_control_type(), el->get_control_data(), edited});
             });
         }
+        scrolled_ports.clear();
+        snapped.clear();
         doc.reset();
         names.reset();
         live      = true;
         dark_mode = false;
-        paper     = RGB(0xFF, 0xFF, 0xFF); // a live page starts on a plain white page
+        paper     = RGB(0xFF, 0xFF, 0xFF);
         container.attach(&data);
         defaults(size);
-        // The author supplies its own styling through <style> and the host styles map.
-        doc = litehtml::document::createFromString(litehtml::estring(markup), &container, litehtml::master_css,
-                                                   std::string());
+        constexpr auto video_style = "svg[hidden],video[hidden]{display:none}"
+            "video{display:inline-block;padding:.5em 1em;background:#005951;color:white;cursor:pointer}"
+            "video:hover,video:focus-visible{background:#003c36;text-decoration:underline}";
+        static const std::string defaults_css = std::string(litehtml::master_css) +
+            "\nmain,details{display:block}details>summary:first-of-type{display:list-item;cursor:pointer;list-style:inside disc}";
+        doc = litehtml::document::createFromBytes(markup, &container, defaults_css,
+                                                   markup.find("<video") == markup.npos ? "svg[hidden]{display:none}" : video_style);
         if(!doc)
         {
             container.attach(nullptr);
@@ -1973,18 +3244,285 @@ img { max-width: 100%; }
             container.restoring = false;
         }
         doc->render(static_cast<litehtml::pixel_t>(width));
+        if(!fragment.empty() && (names.contains("target") || names.contains("target-within")))
+            set_fragment_target(fragment);
+        restore_scroll(positions);
+        initialize_scroll();
         if(refocus && focus_candidate(refocus))
         {
             doc->set_focus(refocus, true, no_redraw());
+            if(pending_change) container.pending_change = focus;
             pending_high = surrogate;
         }
         clamp_offset();
         return true;
     }
 
+    bool scroll_item(const litehtml::element::ptr& el, litehtml::pixel_t left, litehtml::pixel_t top)
+    {
+        if(!el) return false;
+        const auto item = el->get_render_item();
+        if(!item || item->skip() || !item->uses_overflow_scroll_view()) return false;
+        const auto dx = item->h_scroll(left - item->get_scroll_left());
+        const auto dy = item->v_scroll(top - item->get_scroll_top());
+        if(!dx.value() && !dy.value()) return false;
+        if(!scrolled_ports.contains(el)) scrolled_ports.insert(el);
+        return true;
+    }
+
+    static double scroll_edge(const litehtml::element::ptr& el, litehtml::Interaction key, double basis)
+    {
+        const auto* value = litehtml::interaction_value(el.get(), key);
+        if(!value || !value->is<litehtml::css_length>()) return 0;
+        return el->get_document()->to_pixels(value->get<litehtml::css_length>(), el->css().get_font_metrics(),
+                                             litehtml::pixel_t(static_cast<float>(basis))).value();
+    }
+
+    ScrollDestination destination(const litehtml::element::ptr& container_el, double x, double y, bool relative,
+                                  const litehtml::element::ptr& target = {}, int horizontal = 0, int vertical = 0,
+                                  SnapPair* targets = nullptr) const
+    {
+        using Key = litehtml::Interaction;
+        ScrollDestination result{x, y};
+        if(!container_el) return result;
+        const auto snap = litehtml::interaction_keyword(container_el.get(), Key::snap_type);
+        const bool snapping = !snap.empty() && snap != "none";
+        if(!target && !snapping) return result;
+        const bool root = container_el == doc->root();
+        const auto item = container_el->get_render_item();
+        if(!root && (!item || !item->uses_overflow_scroll_view())) return result;
+        const bool rtl = container_el->css().get_direction() == litehtml::css_direction_rtl;
+        litehtml::position port(0, offset, width, height);
+        if(!root) {
+            port = item->get_placement();
+            port += item->get_paddings();
+        }
+        const double left = root ? 0 : item->get_scroll_left().value();
+        const double top = root ? offset : item->get_scroll_top().value();
+        const double l = port.left().value() + scroll_edge(container_el, Key::padding_left, port.width.value());
+        const double t = port.top().value() + scroll_edge(container_el, Key::padding_top, port.height.value());
+        const double r = port.right().value() - scroll_edge(container_el, Key::padding_right, port.width.value());
+        const double b = port.bottom().value() - scroll_edge(container_el, Key::padding_bottom, port.height.value());
+        const auto snap_area = [&](const auto& el, const auto& renderer) -> Rect {
+            auto box = renderer->get_placement();
+            box += renderer->get_paddings();
+            box += renderer->get_borders();
+            return {box.left().value() - scroll_edge(el, Key::margin_left, 0),
+                    box.top().value() - scroll_edge(el, Key::margin_top, 0),
+                    box.right().value() + scroll_edge(el, Key::margin_right, 0),
+                    box.bottom().value() + scroll_edge(el, Key::margin_bottom, 0)};
+        };
+        // 0 = nearest, 1 = start, 2 = center, 3 = end. Physical horizontal
+        // coordinates are converted to the inline direction for RTL ports.
+        const auto delta = [](double a, double z, double start, double end, int mode, bool reverse) {
+            if(mode == 2) return (a + z - start - end) / 2;
+            if(mode) return (mode == 1) != reverse ? a - start : z - end;
+            if((a >= start && z <= end) || (a <= start && z >= end)) return 0.;
+            return std::abs(a - start) < std::abs(z - end) ? a - start : z - end;
+        };
+        if(target) {
+            const auto renderer = target->get_render_item();
+            if(!renderer || renderer->skip() || renderer->is_viewport_fixed()) return result;
+            const auto box = snap_area(target, renderer);
+            result.x = left + delta(box[0], box[2], l, r, horizontal, rtl);
+            result.y = top + delta(box[1], box[3], t, b, vertical, false);
+        }
+        if(!snapping) return result;
+        const auto axis = snap.substr(0, snap.find(' '));
+        const bool mandatory = snap.ends_with(" mandatory");
+        const bool along_x = !root && (axis == "x" || axis == "inline" || axis == "both");
+        const bool along_y = axis == "y" || axis == "block" || axis == "both";
+        const auto range = root ? litehtml::size{} : item->get_scroll_range();
+        const double max_x = range.width.value(), max_y = root ? max_offset() : range.height.value();
+        struct Candidate {
+            double distance = 1.e30, position = 0, span = 0;
+            litehtml::element::ptr element;
+            bool stopped = false;
+        };
+        struct Coverage {
+            double first, last;
+            litehtml::element::ptr element;
+            bool always;
+        };
+        struct SnapAxis {
+            double old, requested, start, end, limit;
+            bool reverse;
+            Candidate best{};
+            std::vector<double> aligned{};
+            std::vector<Coverage> coverage{};
+        } sx{left, result.x, l, r, max_x, rtl}, sy{top, result.y, t, b, max_y, false};
+        const auto choose = [&](SnapAxis& a, double pos, const auto& el, bool always, double span) {
+            auto& best = a.best;
+            // A directly targeted snap area keeps its specified alignment.
+            if(target && best.element == target) return;
+            const double distance = std::abs(a.requested - pos);
+            const double travel = pos - a.old, intended = a.requested - a.old;
+            const bool stop = always && travel * intended > 0 && std::abs(travel) <= std::abs(intended);
+            if(el != target) {
+                if(!stop && !mandatory && distance > std::max(1., (a.end - a.start) / 3)) return;
+                if(relative && intended != 0 && travel * intended <= 0) return;
+                if(stop) {
+                    if(best.stopped && std::abs(travel) >= std::abs(best.position - a.old)) return;
+                } else if(best.stopped || distance > best.distance ||
+                          (distance == best.distance && span >= best.span)) return;
+            }
+            best = {distance, pos, span, el, stop};
+        };
+        const auto consider = [&](SnapAxis& a, double lo, double hi, std::string_view align, const auto& el,
+                                  bool horizontal_axis) {
+            if(align == "none" || align.empty() || a.limit <= 0) return;
+            const double low = a.reverse ? -a.limit : 0., high = a.reverse ? 0. : a.limit;
+            const double first = std::max(low, a.old + lo - a.start);
+            const double last = std::min(high, a.old + hi - a.end);
+            const bool large = hi - lo > a.end - a.start;
+            // The box's own inline direction determines its reading edge when oversized.
+            const bool reverse = large && horizontal_axis ?
+                el->css().get_direction() == litehtml::css_direction_rtl : a.reverse;
+            const int mode = align == "start" ? 1 : align == "center" ? 2 : 3;
+            const double pos = std::clamp(a.old + delta(lo, hi, a.start, a.end, mode, reverse), low, high);
+            const bool always = relative && litehtml::interaction_keyword(el.get(), Key::snap_stop) == "always";
+            // Both geometric neighbors matter even when one is behind the current scroll position.
+            a.aligned.push_back(pos);
+            const bool covers = large && first < last && el != target;
+            if(covers) a.coverage.push_back({first, last, el, always});
+            choose(a, pos, el, always && (!covers || a.old < first || a.old > last), 0);
+        };
+        // A nested scroll container contributes its own snap area, while its
+        // descendants belong to the nested container. Do no work on unsnapped pages.
+        const auto visit = [&](const auto& self, const auto& parent) -> void {
+            for(const auto& el : parent->children()) {
+                if(el->is_text() || el->css().get_display() == litehtml::display_none) continue;
+                const auto renderer = el->get_render_item();
+                if(renderer && (renderer->skip() || renderer->is_viewport_fixed())) continue;
+                const auto align = litehtml::interaction_keyword(el.get(), Key::snap_align);
+                if(!align.empty() && align != "none" && renderer) {
+                    const auto sep = align.find(' ');
+                    const auto block = align.substr(0, sep);
+                    const auto inline_axis = sep == align.npos ? block : align.substr(sep+1);
+                    const auto box = snap_area(el, renderer);
+                    if(along_x) consider(sx, box[0], box[2], inline_axis, el, true);
+                    if(along_y) consider(sy, box[1], box[3], block, el, false);
+                }
+                if(!renderer || !renderer->uses_overflow_scroll_view()) self(self, el);
+            }
+        };
+        visit(visit, container_el);
+        // CSS Scroll Snap 1 §5.2.2. An oversized area permits free movement
+        // while it covers the snapport, except between closely spaced snaps.
+        const auto resolve = [&](SnapAxis& a) {
+            if(a.coverage.empty() || (target && a.best.element == target)) return;
+            std::sort(a.aligned.begin(), a.aligned.end());
+            for(const auto& area : a.coverage) {
+                // A relative scroll must stop at the first edge it enters. Once
+                // inside, it can traverse and leave the area in either direction.
+                const bool entering = area.always && (a.old < area.first || a.old > area.last);
+                double pos = std::clamp(entering ? a.old : a.requested, area.first, area.last);
+                const auto next = std::lower_bound(a.aligned.begin(), a.aligned.end(), pos);
+                if(next != a.aligned.begin() && next != a.aligned.end() && *next != pos &&
+                   *next - *std::prev(next) <= a.end - a.start) {
+                    if(!entering) continue;
+                    pos = a.old < area.first ? *next : *std::prev(next);
+                    if(pos < area.first || pos > area.last) continue;
+                }
+                // Prefer an exact alignment, then the tightest covering area.
+                choose(a, pos, area.element, entering, area.last - area.first);
+            }
+        };
+        resolve(sx);
+        resolve(sy);
+        if(sx.best.element) { result.x = sx.best.position; result.inline_target = marker(sx.best.element); }
+        if(sy.best.element) { result.y = sy.best.position; result.block_target = marker(sy.best.element); }
+        if(targets) *targets = {std::move(sx.best.element), std::move(sy.best.element)};
+        return result;
+    }
+
+    // CSS snap target state belongs to the position that was actually reached.
+    // In particular, a smooth scroll should not style a future target early.
+    bool update_snap(const litehtml::element::ptr& port, bool initialize = false,
+                     const litehtml::element::ptr& initial = {})
+    {
+        using namespace litehtml;
+        if(!doc || !port || (!container.snap_ports && !initial)) return false;
+        const bool root = port == doc->root();
+        const auto item = port->get_render_item();
+        if(!root && (!item || !item->uses_overflow_scroll_view())) return false;
+        const double left = root ? 0 : item->get_scroll_left().value();
+        const double top = root ? offset : item->get_scroll_top().value();
+        SnapPair next;
+        // A late stylesheet or a newly inserted scroller can introduce its
+        // first target after other scrollports have already been moved.
+        const bool moved = root ? root_scrolled : scrolled_ports.contains(port);
+        const auto pos = destination(port, left, top, false, moved ? element::ptr{} : initial, 0, 1, &next);
+        if(initialize) {
+            if(root) {
+                offset = static_cast<int>(std::round(std::clamp(pos.y, 0., double(max_offset()))));
+                root_scrolled |= offset != 0;
+                doc->set_viewport_scroll(0, offset);
+            } else scroll_item(port, pixel_t(static_cast<float>(pos.x)), pixel_t(static_cast<float>(pos.y)));
+        } else {
+            if(std::abs(pos.x-left) > .5) next.x.reset();
+            if(std::abs(pos.y-top) > .5) next.y.reset();
+        }
+        const auto found = snapped.find(port.get());
+        const SnapPair old = found == snapped.end() ? SnapPair{} : found->second;
+        if(old == next) return false;
+        if(next.x || next.y) snapped[port.get()] = next;
+        else snapped.erase(port.get());
+        if(!snap_styles) return false;
+        const auto mark = [](const SnapPair& pair, bool value) {
+            if(pair.x) {
+                pair.x->set_pseudo_class(_id("snapped"), value);
+                pair.x->set_pseudo_class(_id("snapped-inline"), value);
+                pair.x->set_pseudo_class(_id("snapped-x"), value);
+            }
+            if(pair.y) {
+                pair.y->set_pseudo_class(_id("snapped"), value);
+                pair.y->set_pseudo_class(_id("snapped-block"), value);
+                pair.y->set_pseudo_class(_id("snapped-y"), value);
+            }
+        };
+        mark(old, false);
+        mark(next, true);
+        return initialize || doc->update_styles(no_redraw());
+    }
+
+    void initialize_scroll(bool resizing = false)
+    {
+        using namespace litehtml;
+        if(!container.snap_ports && !container.initial_targets) return;
+        snap_styles = names.contains("snapped") || names.contains("snapped-x") || names.contains("snapped-y") ||
+                      names.contains("snapped-inline") || names.contains("snapped-block");
+        bool changed = false;
+        // Each initial target belongs exclusively to its nearest scrollport.
+        // Visit descendants in tree order, committing inner scrollports first.
+        const auto walk = [&](const auto& self, const element::ptr& parent, element::ptr& first) -> void {
+            for(const auto& node : parent->children()) {
+                if(node->is_text() || node->css().get_display() == display_none) continue;
+                const auto item = node->get_render_item();
+                if(item && item->skip()) continue;
+                if(!resizing && !first && container.initial_targets && item && !item->is_viewport_fixed() &&
+                   (interaction_keyword(node.get(), Interaction::initial_target) == "nearest" ||
+                    interaction_keyword(node.get(), Interaction::start_target) == "auto")) first = node;
+                if(item && item->uses_overflow_scroll_view()) {
+                    element::ptr inner;
+                    self(self, node, inner);
+                    changed |= update_snap(node, true, inner);
+                } else self(self, node, first);
+            }
+        };
+        element::ptr first;
+        walk(walk, doc->root(), first);
+        changed |= update_snap(doc->root(), true, first);
+        if(changed) doc->update_styles(no_redraw());
+    }
+
     void resize(int new_width, int new_height)
     {
         if(width == new_width && height == new_height) return;
+        if(!container.view_types.empty()) {
+            discard_transition();
+            if(doc && names.contains("active-view-transition")) doc->update_styles(no_redraw());
+        }
         width  = std::max(1, new_width);
         height = std::max(1, new_height);
         container.viewport(width, height);
@@ -1995,6 +3533,7 @@ img { max-width: 100%; }
                 doc->media_changed(); // width/height media queries follow the resize
             }
             doc->render(static_cast<litehtml::pixel_t>(width));
+            if(live && container.snap_ports) initialize_scroll(true);
         }
         clamp_offset();
     }
@@ -2012,43 +3551,144 @@ img { max-width: 100%; }
     void clamp_offset()
     {
         offset = std::min(std::max(offset, 0), max_offset());
+        if(doc) doc->set_viewport_scroll(0, offset);
     }
 
-    void scroll_to(int y)
+    bool scroll_to(int y)
     {
+        const int before = offset;
         offset = std::min(std::max(y, 0), max_offset());
+        root_scrolled |= before != offset;
+        if(doc) doc->set_viewport_scroll(0, offset);
+        return before != offset && doc && container.snap_ports && update_snap(doc->root());
     }
 
     // painting ------------------------------------------------------------
-    bool draw_strip(int top, int rows, HBRUSH fill)
+    bool draw_strip(int scroll, int y, int rows, HBRUSH fill, int budget, int left = 0, int right = -1)
     {
-        if(!ensure_strip(width, rows)) return false;
-        RECT raster{0, 0, width, rows};
+        if(!ensure_strip(width, rows, container.strip_rows(width,budget))) return false;
+        if(right < 0) right = width;
+        RECT raster{left, 0, right, rows};
         FillRect(strip.dc, &raster, fill);
-        // litehtml tests translated bounds in the destination DC.
-        litehtml::position clip(0, 0, width, rows);
-        container.surface(strip.bits, strip.width, rows);
-        doc->draw(reinterpret_cast<litehtml::uint_ptr>(strip.dc), 0, -static_cast<litehtml::pixel_t>(top), &clip);
-        container.surface(nullptr, 0, 0);
+        // Fixed boxes use the viewport origin. Only the DC and raw pixel writes move between strips.
+        const int saved = SaveDC(strip.dc);
+        if(!saved) return false;
+        struct Restore {
+            ReaderContainer& container;
+            HDC dc;
+            int saved;
+            ~Restore() { container.surface(nullptr, 0, 0); RestoreDC(dc, saved); }
+        } restore{container, strip.dc, saved};
+        if(!SetViewportOrgEx(strip.dc, 0, -y, nullptr)) return false;
+        SetBkMode(strip.dc, TRANSPARENT);
+        SetTextAlign(strip.dc, TA_LEFT | TA_TOP);
+        // Match the renderer's culling rectangle and the device clip. Keep
+        // the usual DIB stride so raw image writes use the same coordinates.
+        if((left || right != width) && IntersectClipRect(strip.dc, left, y, right, y + rows) == ERROR) return false;
+        litehtml::position clip(left, y, right - left, rows);
+        container.surface(strip.bits, strip.width, rows, y, strip.width*strip.height*4, budget, left, right);
+        doc->draw(reinterpret_cast<litehtml::uint_ptr>(strip.dc), 0, -static_cast<litehtml::pixel_t>(scroll), &clip);
         return true;
     }
 
-    bool print_sheet(HDC target, int first_row, int output_width, int output_height)
+    HBRUSH canvas_brush()
+    {
+        // Media queries and dynamic selectors can change the root scheme
+        // without reloading the document. Paint author backgrounds over it.
+        if(live) {
+            const bool dark = doc && doc->root() && doc->root()->css().dark_scheme();
+            const auto canvas = dark ? to_colorref(litehtml::dark_canvas) : RGB(255, 255, 255);
+            if(paper != canvas) {
+                if(paper_brush) DeleteObject(paper_brush);
+                paper_brush = nullptr;
+                paper = canvas;
+            }
+        }
+        if(!paper_brush) paper_brush = CreateSolidBrush(paper);
+        return paper_brush ? paper_brush : static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+    }
+
+    // Reserve at most half the existing display raster budget. Reuse the DIB
+    // for both capture and playback, sampling larger viewports on a grid.
+    bool capture_transition()
+    {
+        constexpr int limit = kMaxRasterBytes / 2;
+        if(!doc || width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
+        snapshot = {};
+        auto& old = snapshot;
+        while(((width + old.step - 1) / old.step) * ((height + old.step - 1) / old.step) > (limit - width) / 3)
+            ++old.step;
+        old.columns = (width + old.step - 1) / old.step;
+        const int bytes = old.columns * ((height + old.step - 1) / old.step) * 3;
+        const int budget = kMaxRasterBytes - bytes - width;
+        if(strip.height > container.strip_rows(width, budget)) free_strip();
+        old.pixels.resize(bytes);
+        old.weights.resize(width);
+        container.snapshot_bytes(old.bytes());
+        auto* dest = old.pixels.data();
+        for(int y = 0; y < height; ) {
+            const int rows = std::min(container.strip_rows(width,budget), height - y);
+            if(!draw_strip(offset, y, rows, canvas_brush(), budget)) {
+                discard_transition();
+                return false;
+            }
+            if(strip.height > container.strip_rows(width,budget)) continue;
+            GdiFlush();
+            for(int r = (old.step - y % old.step) % old.step; r < rows; r += old.step)
+                for(int x = 0; x < width; x += old.step, dest += 3)
+                    std::memcpy(dest, strip.bits + (r * width + x) * 4, 3);
+            y += rows;
+        }
+        return true;
+    }
+
+    static unsigned char alpha(double value)
+    {
+        return static_cast<unsigned char>(std::lround(std::clamp(value, 0., 1.) * 255));
+    }
+
+    void blend_transition(int y, int rows)
+    {
+        if(snapshot.pixels.empty()) return;
+        GdiFlush();
+        auto& old = snapshot;
+        for(int r = 0; r < rows; ++r) {
+            auto* dest = strip.bits + r * width * 4;
+            const auto* source = old.pixels.data() + (y + r) / old.step * old.columns * 3;
+            std::fill(old.weights.begin(), old.weights.end(), old.weight);
+            for(const auto& region : old.regions) {
+                const auto& b = region.bounds;
+                if(y + r < b[1] || y + r >= b[3]) continue;
+                const int left = static_cast<int>(std::clamp(b[0], 0., double(width)));
+                const int right = static_cast<int>(std::clamp(b[2], 0., double(width)));
+                if(right > left) std::fill(old.weights.begin()+left, old.weights.begin()+right, alpha(region.weight));
+            }
+            for(int x = 0; x < width; ++x, dest += 4) {
+                const unsigned a = old.weights[x];
+                const auto* previous = source + x / old.step * 3;
+                for(int c = 0; c < 3; ++c)
+                    dest[c] = static_cast<unsigned char>((dest[c]*(255-a) + previous[c]*a + 127)/255);
+            }
+        }
+    }
+
+    bool print_sheet(HDC target, int first_row, int output_width, int output_height, int row_limit)
     {
         if(!target || !doc || width <= 0 || width > kMaxPrintBytes / 4 || height <= 0 ||
            first_row < 0 || first_row >= document_height() || output_width <= 0 || output_height <= 0) return false;
-        const int visible = std::min(height, document_height() - first_row);
-        const int max_rows = kMaxPrintBytes / (width * 4);
+        const int visible = std::min({height, document_height() - first_row, row_limit < 0 ? height : row_limit});
         BITMAPINFO info{};
         info.bmiHeader = {sizeof(BITMAPINFOHEADER), width, 0, 1, 32, BI_RGB};
-        for(int y = 0; y < visible; y += max_rows)
+        for(int y = 0; y < visible; )
         {
-            const int rows = std::min(max_rows, visible - y);
+            const int rows = std::min(container.strip_rows(width,kMaxPrintBytes), visible - y);
             // Round shared boundaries once so adjacent strips neither overlap nor leave gaps.
             const int top = MulDiv(y, output_height, height);
             const int bottom = std::max(1, MulDiv(y + rows, output_height, height));
-            if(bottom <= top) continue;
-            if(!draw_strip(first_row + y, rows, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)))) return false;
+            if(bottom <= top) { y += rows; continue; }
+            if(!draw_strip(first_row, y, rows, canvas_brush(), kMaxPrintBytes)) return false;
+            if(strip.height > container.strip_rows(width,kMaxPrintBytes)) continue;
+            y += rows;
             GdiFlush();
             info.bmiHeader.biHeight = -rows;
             if(StretchDIBits(target, 0, top, output_width, bottom - top, 0, 0, width, rows,
@@ -2059,6 +3699,7 @@ img { max-width: 100%; }
 
     void paint(HDC target, RECT dirty)
     {
+        load_profile::Span duration("paint");
         if(!target)
         {
             return;
@@ -2069,11 +3710,8 @@ img { max-width: 100%; }
         {
             return;
         }
-        if(!paper_brush)
-        {
-            paper_brush = CreateSolidBrush(paper);
-        }
-        HBRUSH fill = paper_brush ? paper_brush : static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+        duration.size(static_cast<std::uint64_t>(area.right - area.left) * (area.bottom - area.top) * 4);
+        HBRUSH fill = canvas_brush();
         if(!doc || width <= 0)
         {
             FillRect(target, &area, fill);
@@ -2081,27 +3719,23 @@ img { max-width: 100%; }
         }
 
         const std::size_t row_bytes = static_cast<std::size_t>(width) * 4u;
-        if(row_bytes == 0 || row_bytes > static_cast<std::size_t>(kMaxRasterBytes))
+        const int budget = kMaxRasterBytes - snapshot.bytes();
+        if(row_bytes == 0 || row_bytes > static_cast<std::size_t>(budget))
         {
             paint_direct(target, area, fill);
             return;
         }
-        const int max_rows = static_cast<int>(static_cast<std::size_t>(kMaxRasterBytes) / row_bytes);
-        if(max_rows < 1)
-        {
-            paint_direct(target, area, fill);
-            return;
-        }
-
         int y = area.top;
         while(y < area.bottom)
         {
-            const int rows = std::min(max_rows, static_cast<int>(area.bottom) - y);
-            if(!draw_strip(y + offset, rows, fill))
+            const int rows = std::min(container.strip_rows(width,budget), static_cast<int>(area.bottom) - y);
+            if(!draw_strip(offset, y, rows, fill, budget, area.left, area.right))
             {
                 paint_direct(target, area, fill);
                 return;
             }
+            if(strip.height > container.strip_rows(width,budget)) continue;
+            blend_transition(y,rows);
             BitBlt(target, area.left, y, area.right - area.left, rows, strip.dc, area.left, 0, SRCCOPY);
             y += rows;
         }
@@ -2288,7 +3922,7 @@ img { max-width: 100%; }
             clear_focus();
             return false;
         }
-        links.sort([](const litehtml::element::ptr& a, const litehtml::element::ptr& b) {
+        std::stable_sort(links.begin(), links.end(), [](const litehtml::element::ptr& a, const litehtml::element::ptr& b) {
             const int a_index = focus_order(a);
             const int b_index = focus_order(b);
             if(a_index == 0 || b_index == 0)
@@ -2349,29 +3983,34 @@ img { max-width: 100%; }
         if(const litehtml::element::ptr element = doc->get_focused_element())
         {
             element->on_click();
+            // Keyboard activation bypasses document::on_lbutton_up, which
+            // normally rechecks selectors after a native control changes.
+            using Type = litehtml::control_type;
+            if(litehtml::is_one_of(element->get_control_type(), Type::checkbox, Type::radio, Type::reset))
+                doc->update_styles(no_redraw());
         }
+    }
+
+    litehtml::element::ptr set_fragment_target(const std::string& name)
+    {
+        const auto element = fragment_element(doc->root(), name);
+        const bool changed = container.fragment_target.lock() != element;
+        container.fragment_target = element;
+        if((changed && (names.contains("target") || names.contains("target-within"))) || names.contains("local-link"))
+            doc->update_styles(no_redraw());
+        return element;
     }
 
     bool scroll_anchor(const std::string& name)
     {
-        if(!doc || name.empty())
-        {
-            return false;
-        }
-        // Literal IDs take precedence over a single percent-decoding pass. A '+' stays literal.
-        auto element = find_element_by_id(doc->root(), name);
-        if(!element && name.find('%') != name.npos)
-        {
-            const auto decoded = decode_fragment(name);
-            if(decoded != name) element = find_element_by_id(doc->root(), decoded);
-        }
-        if(!element)
-        {
-            return false;
-        }
+        if(!doc) return false;
+        fragment = name;
+        const auto element = set_fragment_target(name);
+        if(!element) return false;
         doc->ensure_layout();
         const litehtml::position box = element->get_placement();
-        scroll_to(static_cast<int>(std::floor(box.y.value())));
+        const auto pos = destination(doc->root(), 0, box.y.value(), false, element, 0, 1);
+        scroll_to(static_cast<int>(std::floor(std::clamp(pos.y, 0., double(max_offset())))));
         return true;
     }
 
@@ -2571,7 +4210,9 @@ img { max-width: 100%; }
         {
             if(type == litehtml::control_type::select && (vk == VK_DOWN || vk == VK_UP))
                 return choose(marker(doc->get_focused_element()), -1, vk == VK_DOWN ? 1 : -1);
-            if(vk == VK_SPACE && type != litehtml::control_type::none)
+            const auto current = doc->get_focused_element();
+            if(vk == VK_SPACE && (type != litehtml::control_type::none ||
+                                  (current && current->tag() == litehtml::_summary_)))
             {
                 activate();
                 return true;
@@ -2807,9 +4448,10 @@ img { max-width: 100%; }
     }
 };
 
-Reader::Reader() :
+Reader::Reader(Media media) :
     impl_(std::make_unique<Impl>())
 {
+    impl_->container.printing = media == Media::Print;
 }
 
 Reader::~Reader() = default;
@@ -2828,6 +4470,600 @@ bool Reader::load_page(const std::string& markup, const PageData& data, int font
 
 void Reader::accept_script_snapshot() { impl_->container.edited.clear(); }
 
+Reader::ImageUpdate Reader::image_ready(const std::string& key)
+{
+    return impl_->container.image_ready(key);
+}
+
+void Reader::reflow_images()
+{
+    PageNames::Scope scope(impl_->names);
+    auto& view = *impl_;
+    if(!view.doc || !view.live) return;
+    const auto positions = view.save_scroll();
+    view.doc->invalidate_layout_cache();
+    view.doc->render(static_cast<litehtml::pixel_t>(view.width));
+    view.restore_scroll(positions);
+    if(view.container.snap_ports) view.initialize_scroll(true);
+    view.clamp_offset();
+}
+
+std::optional<bool> Reader::match_media(const std::string& query) const
+{
+    if(!impl_->doc || !complete_css_query(query)) return {};
+    PageNames local;
+    PageNames::Scope scope(local);
+    const auto list = litehtml::parse_media_query_list(query, impl_->doc);
+    if(list.m_queries.size() != 1) return {};
+    const auto& q = list.m_queries.front();
+    // A parse error is represented by the renderer as the single query 'not all'.
+    if(q.m_not && q.m_media_type == litehtml::media_type_all && q.m_conditions.empty()) return {};
+    litehtml::media_features features{};
+    impl_->container.get_media_features(features);
+    features.device_width = features.width;
+    features.device_height = features.height;
+    return list.check(features);
+}
+
+namespace {
+litehtml::position viewport_box(const std::shared_ptr<litehtml::render_item>& item, int scroll)
+{
+    auto pos = item->get_placement();
+    auto ancestor = item;
+    while(ancestor && !ancestor->is_viewport_fixed()) ancestor = ancestor->parent();
+    if(!ancestor) pos.y -= litehtml::pixel_t(scroll);
+    return pos;
+}
+
+// Include a pixel for fractional origins and antialiased edges. Always clip
+// before rounding to the device coordinate range, even after a projection.
+RECT viewport_damage(const litehtml::position& box, int width, int height)
+{
+    if(!std::isfinite(box.left().value()) || !std::isfinite(box.top().value()) ||
+       !std::isfinite(box.right().value()) || !std::isfinite(box.bottom().value())) return {0,0,width,height};
+    const auto edge = [](double v, int limit) { return LONG(std::clamp(v, 0., double(limit))); };
+    return {edge(std::floor(box.left().value()) - 1, width), edge(std::floor(box.top().value()) - 1, height),
+            edge(std::ceil(box.right().value()) + 1, width), edge(std::ceil(box.bottom().value()) + 1, height)};
+}
+
+RECT scrollport_damage(const std::shared_ptr<litehtml::render_item>& item, int scroll, int width, int height)
+{
+    const RECT full{0,0,width,height};
+    // One rectangle cannot describe continuations across columns or an
+    // open axis projected through a transformed ancestor.
+    bool transformed = false;
+    for(auto p = item; p; p = p->parent()) {
+        if(!p->fragment_boxes().empty()) return full;
+        transformed |= p->has_transform();
+        if(p->is_viewport_fixed()) break;
+    }
+    const auto pos = viewport_box(item, scroll);
+    const auto x = pos.x - item->pos().x, y = pos.y - item->pos().y;
+    auto box = item->overflow_clip_box();
+    box.x += x;
+    box.y += y;
+    if(transformed) {
+        if(!item->clips_overflow_x() || !item->clips_overflow_y()) return full;
+        box = litehtml::project_item(*item,x,y).bounds(box);
+    }
+    auto dirty = viewport_damage(box,width,height);
+    if(!item->clips_overflow_x()) { dirty.left = 0; dirty.right = width; }
+    if(!item->clips_overflow_y()) { dirty.top = 0; dirty.bottom = height; }
+    return dirty;
+}
+}
+
+Reader::Rect Reader::client_rect(unsigned node) const { return layout_box(node,false,PseudoBox::None,false,false).bounds; }
+
+bool Reader::large_stylesheet() const { return impl_->container.large_stylesheet(); }
+
+Reader::LayoutBox Reader::measure_pending(const std::string& markup, unsigned node) const
+{
+    const auto* data = impl_->container.page_data();
+    if(!data || !impl_->live || markup.empty() || !node) return {};
+    Reader pending;
+    pending.resize(impl_->width, impl_->height);
+    if(!pending.load_page(markup, *data, impl_->font_px)) return {};
+    pending.scroll_to(impl_->offset);
+    return pending.layout_box(node, true);
+}
+
+Reader::LayoutBox Reader::layout_box(unsigned node, bool fragments, PseudoBox pseudo, bool untransformed, bool metrics) const
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || !node) return {};
+    return impl_->measure(impl_->layout_node(node),fragments,pseudo,untransformed,metrics);
+}
+
+Reader::LayoutBox Reader::Impl::measure(litehtml::element::ptr el, bool fragments, PseudoBox pseudo,
+                                       bool untransformed, bool metrics) const
+{
+    if(!el) return {};
+    const bool marker = pseudo == PseudoBox::Marker || pseudo == PseudoBox::BeforeMarker || pseudo == PseudoBox::AfterMarker;
+    const bool before = pseudo == PseudoBox::Before || pseudo == PseudoBox::BeforeMarker;
+    if(before || pseudo == PseudoBox::After || pseudo == PseudoBox::AfterMarker) {
+        const auto tag = before ? litehtml::__tag_before_ : litehtml::__tag_after_;
+        const auto& children = el->children();
+        const auto it = std::find_if(children.begin(), children.end(), [tag](const auto& n) { return n->tag() == tag; });
+        if(it == children.end()) return {};
+        el = *it;
+    }
+    LayoutBox result;
+    auto& bounds = result.bounds;
+    auto& layout = result.layout_bounds;
+    const auto edges = [](const litehtml::margins& m) -> Rect {
+        return {m.left.value(), m.top.value(), m.right.value(), m.bottom.value()};
+    };
+    const auto include_item = [&](const auto& item) {
+        if(item->skip()) return true;
+        if(metrics && !result.present) {
+            result.border = edges(item->get_borders());
+            result.padding = edges(item->get_paddings());
+            result.margin = edges(item->get_margins());
+            result.inline_box = el->css().get_display() == litehtml::display_inline && !el->is_replaced();
+            result.visible = item->is_visible();
+            result.fixed = item->is_viewport_fixed();
+            result.scroll_left = item->get_scroll_left().value();
+            result.scroll_top = item->get_scroll_top().value();
+            const auto range = item->get_scroll_range();
+            result.scroll_width = range.width.value();
+            result.scroll_height = range.height.value();
+            const bool table_parent = !el->is_positioned();
+            const bool has_offset_parent = !result.fixed && !el->is_root() && !el->is_body();
+            for(auto a = el; a; a = a->parent()) {
+                if(a->css().get_opacity() == 0) result.transparent = true;
+                if(a == el || !has_offset_parent || result.offset_parent) continue;
+                const auto d = a->css().get_display();
+                if(a->is_body() || a->is_positioned() || (a->get_render_item() && a->get_render_item()->establishes_positioning_context()) ||
+                   (table_parent && (d == litehtml::display_table_cell || d == litehtml::display_table)))
+                    result.offset_parent = Impl::marker(a);
+            }
+        }
+        auto pos = viewport_box(item, offset);
+        const auto transform = doc->layout_has_transforms()
+            ? litehtml::project_item(*item, pos.x-item->pos().x, pos.y-item->pos().y) : litehtml::projection{};
+        if(!result.present) result.transform = transform.m;
+        const auto extend = [&](Rect& r, const litehtml::position& box) {
+            const Rect rect{box.left().value(),box.top().value(),box.right().value(),box.bottom().value()};
+            if(!result.present) r = rect;
+            else r = {std::min(r[0],rect[0]),std::min(r[1],rect[1]),std::max(r[2],rect[2]),std::max(r[3],rect[3])};
+        };
+        auto include = [&](const litehtml::position& original) {
+            extend(layout,original);
+            const auto box = !untransformed && doc->layout_has_transforms() ? transform.bounds(original) : original;
+            const double l = box.left().value(), t = box.top().value();
+            const double r = box.right().value(), b = box.bottom().value();
+            if(fragments && result.fragments.size() < 1024) result.fragments.push_back({l, t, r, b});
+            extend(bounds,box);
+            result.present = true;
+        };
+        if(marker) {
+            const auto rect = litehtml::marker_context::bounds(*el, pos, *item);
+            if(rect.width.value() > 0 && rect.height.value() > 0) {
+                result.border = result.padding = result.margin = {};
+                result.scroll_left = result.scroll_top = result.scroll_width = result.scroll_height = 0;
+                result.inline_box = true;
+                include(rect);
+            }
+            return true;
+        }
+        // Inline fragments already include their decorations and are relative to the parent.
+        if(!item->for_inline_boxes([&](litehtml::position box, bool, bool) {
+            box.x += pos.x - item->pos().x;
+            box.y += pos.y - item->pos().y;
+            include(box);
+            return true;
+        })) {
+            pos += item->get_paddings();
+            pos += item->get_borders();
+            include(pos);
+        }
+        return true;
+    };
+    if(pseudo >= PseudoBox::Selection && pseudo <= PseudoBox::Suffix) {
+        const unsigned mask = pseudo == PseudoBox::Selection ? 0 : 1u << (static_cast<unsigned>(pseudo) -
+            static_cast<unsigned>(PseudoBox::FirstLine));
+        unsigned visited = 0;
+        const auto selected = [&](const auto& self, const auto& n) -> void {
+            if(++visited > 4096 || result.fragments.size() >= 1024) return;
+            if(n->is_text() && (mask || doc->is_selected(n.get()))) {
+                n->run_on_renderers([&](const auto& run) {
+                    if(run->children().empty()) return mask ? true : include_item(run);
+                    for(const auto& child : run->children()) {
+                        if(mask) {
+                            const auto* part = dynamic_cast<const litehtml::pseudo_text_part*>(child.get());
+                            if(!part || !(part->pseudo_flags & mask) ||
+                               (mask == 1 ? part->line_origin : part->letter_origin) != el.get()) continue;
+                        }
+                        include_item(child);
+                        if(result.fragments.size() >= 1024) return false;
+                    }
+                    return true;
+                });
+                return;
+            }
+            for(const auto& child : n->children()) {
+                if(visited >= 4096 || result.fragments.size() >= 1024) break;
+                self(self, child);
+            }
+        };
+        selected(selected, el);
+        result.inline_box = result.present;
+    } else el->run_on_renderers(include_item);
+    if(metrics) {
+        result.scroll_width += std::max(0., layout[2] - layout[0] - result.border[0] - result.border[2]);
+        result.scroll_height += std::max(0., layout[3] - layout[1] - result.border[1] - result.border[3]);
+    }
+    return result;
+}
+
+void Reader::prepare_observations(const std::vector<unsigned>& nodes)
+{
+    PageNames::Scope scope(impl_->names);
+    auto& cache = impl_->observed_nodes;
+    if(!impl_->doc || nodes.empty() || nodes.size() > 2048) { cache.clear(); return; }
+    if(std::all_of(nodes.begin(),nodes.end(),[&](unsigned id) { return cache.contains(id); })) return;
+    // A missing marker stays absent until the next serialized DOM is loaded.
+    // Retain only weak pointers and cap the set even as targets rotate.
+    if(cache.size() + nodes.size() > 2048) cache.clear();
+    for(unsigned id : nodes) cache.try_emplace(id);
+    Impl::visit_nodes(impl_->doc->root(),[&](const auto& el, unsigned id) {
+        if(auto it = cache.find(id); it != cache.end() && it->second.expired()) it->second = el;
+    });
+}
+
+std::optional<Reader::Observation> Reader::observation(unsigned node, unsigned root, const Rect& scroll_margin,
+                                                      unsigned percent) const
+{
+    PageNames::Scope scope(impl_->names);
+    if(!node || !impl_->doc) return {};
+    const auto el = impl_->layout_node(node);
+    if(!el) return {};
+    const auto item = el->get_render_item();
+    if(!item) return {};
+    const auto box = impl_->measure(el,false,PseudoBox::None,false,false);
+    if(!box.present) return {};
+    Observation result{box.bounds,box.bounds,item->uses_overflow_scroll_view()};
+    auto& rect = result.clipped;
+    const auto port = [&](const auto& ancestor, bool padding) -> Rect {
+        auto pos = viewport_box(ancestor,impl_->offset);
+        const auto x = pos.x - ancestor->pos().x, y = pos.y - ancestor->pos().y;
+        if(padding) pos += ancestor->get_paddings();
+        else {
+            pos = ancestor->overflow_clip_box();
+            pos.x += x;
+            pos.y += y;
+        }
+        if(impl_->doc->layout_has_transforms()) pos = litehtml::project_item(*ancestor,x,y).bounds(pos);
+        return {pos.left().value(),pos.top().value(),pos.right().value(),pos.bottom().value()};
+    };
+    // An explicit root clips to its padding area when it clips overflow and
+    // to its bounding rectangle otherwise. The caller applies rootMargin.
+    if(node == root) {
+        if(item->clips_overflow_x() || item->clips_overflow_y()) rect = port(item,true);
+        return result;
+    }
+    auto position = item->css().get_position();
+    bool fixed = position == litehtml::element_position_fixed;
+    bool apply = !fixed && position != litehtml::element_position_absolute;
+    if(item->is_viewport_fixed()) return root ? std::nullopt : std::optional(result);
+    for(auto a = item->parent(); a; a = a->parent()) {
+        position = a->css().get_position();
+        if(a->establishes_positioning_context(fixed) || (!fixed && position != litehtml::element_position_static))
+            apply = true;
+        if(root && Impl::marker(a->src_el()) == root) return apply ? std::optional(result) : std::nullopt;
+        if(apply && (a->clips_overflow_x() || a->clips_overflow_y())) {
+            const auto edges = port(a,false);
+            const auto margin = [&](unsigned side) {
+                if(!a->uses_overflow_scroll_view()) return 0.;
+                return scroll_margin[side] * ((percent & (1u << side)) ? (edges[2] - edges[0]) / 100. : 1.);
+            };
+            if(a->clips_overflow_x()) {
+                rect[0] = std::max(rect[0],edges[0] - margin(3));
+                rect[2] = std::min(rect[2],edges[2] + margin(1));
+            }
+            if(a->clips_overflow_y()) {
+                rect[1] = std::max(rect[1],edges[1] - margin(0));
+                rect[3] = std::min(rect[3],edges[3] + margin(2));
+            }
+        }
+        if(a->is_viewport_fixed()) break;
+        if(apply && (position == litehtml::element_position_absolute || position == litehtml::element_position_fixed)) {
+            fixed = position == litehtml::element_position_fixed;
+            apply = false;
+        }
+    }
+    if(root) return {};
+    return result;
+}
+
+Reader::ScrollDestination Reader::scroll_destination(unsigned node, double left, double top, bool relative,
+                                                     unsigned target, int horizontal, int vertical) const
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || !std::isfinite(left) || !std::isfinite(top)) return {0, 0};
+    const auto root = impl_->doc->root();
+    return impl_->destination(node ? Impl::find_node(root, node) : root, left, top, relative,
+                              target ? Impl::find_node(root, target) : nullptr, horizontal, vertical);
+}
+
+bool Reader::wheel(int x, int y, int amount, bool horizontal, unsigned& moved, RECT* damage)
+{
+    PageNames::Scope scope(impl_->names);
+    moved = 0;
+    if(damage) *damage = {};
+    if(!impl_->doc || !amount || x < 0 || y < 0 || x >= impl_->width || y >= impl_->height) return false;
+    if(!impl_->doc->has_wheel_containers()) return false;
+    const load_profile::Span duration("wheel_hit_test");
+    const auto root = impl_->doc->root_render();
+    if(!root) return false;
+    const litehtml::pixel_t dx(x), dy(y + impl_->offset);
+    auto el = root->get_element_by_point(dx, dy, dx, litehtml::pixel_t(y), dx, dy, {});
+    for(; el && !el->is_root(); el = el->parent()) {
+        const auto item = el->get_render_item();
+        if(!item || !item->uses_overflow_scroll_view()) continue;
+        const auto overflow = horizontal ? el->css().get_overflow_x() : el->css().get_overflow_y();
+        if(overflow != litehtml::overflow_auto && overflow != litehtml::overflow_scroll) continue;
+        const litehtml::pixel_t step(amount);
+        if(horizontal ? item->is_h_scrollable(step) : item->is_v_scrollable(step)) {
+            const auto pos = impl_->destination(el, item->get_scroll_left().value() + (horizontal ? amount : 0),
+                                                 item->get_scroll_top().value() + (horizontal ? 0 : amount), true);
+            if(impl_->scroll_item(el, litehtml::pixel_t(static_cast<float>(pos.x)), litehtml::pixel_t(static_cast<float>(pos.y)))) {
+                const bool restyled = impl_->update_snap(el);
+                if(damage) *damage = restyled || !impl_->snapshot.pixels.empty()
+                    ? RECT{0,0,impl_->width,impl_->height}
+                    : scrollport_damage(item,impl_->offset,impl_->width,impl_->height);
+                moved = Impl::marker(el);
+                return true;
+            }
+        }
+        const auto behavior = litehtml::interaction_keyword(el.get(), horizontal ? litehtml::Interaction::overscroll_x :
+                                                                                  litehtml::Interaction::overscroll_y);
+        if(behavior == "contain" || behavior == "none") return true;
+    }
+    return false;
+}
+
+bool Reader::focus_element(unsigned node)
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || !impl_->live) return false;
+    const auto el = node ? Impl::find_node(impl_->doc->root(), node) : nullptr;
+    if(node && (!el || !el->can_be_focused() || !el->get_render_item() || !el->get_render_item()->is_visible())) return false;
+    if(impl_->doc->get_focused_element() == el) return false;
+    impl_->doc->set_focus(el, true, impl_->no_redraw());
+    return impl_->doc->get_focused_element() == el;
+}
+
+std::array<unsigned, 4> Reader::selector_states() const
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || !impl_->live) return {};
+    auto hover = std::const_pointer_cast<litehtml::element>(impl_->doc->get_over_element());
+    while(hover && !Impl::marker(hover)) hover = hover->parent();
+    const auto focus = impl_->doc->get_focused_element();
+    const auto state = [](const litehtml::element::ptr& el, const char* name) {
+        if(!el) return false;
+        litehtml::css_element_selector selector{};
+        selector.m_tag = litehtml::star_id;
+        selector.m_attrs.emplace_back(litehtml::select_pseudo_class, name);
+        return el->select(selector, true) != litehtml::select_no_match;
+    };
+    const auto hovered = Impl::marker(hover), focused = Impl::marker(focus);
+    return {hovered, state(hover, "active") ? hovered : 0,
+            focused, state(focus, "focus-visible") ? focused : 0};
+}
+
+std::vector<unsigned> Reader::snap_states() const
+{
+    PageNames::Scope scope(impl_->names);
+    std::vector<unsigned> states;
+    for(const auto& [port, pair] : impl_->snapped) {
+        if(const auto id = Impl::marker(pair.x)) states.insert(states.end(), {id, pair.x == pair.y ? 3u : 1u});
+        if(pair.y != pair.x) if(const auto id = Impl::marker(pair.y)) states.insert(states.end(), {id, 2u});
+    }
+    return states;
+}
+
+std::string Reader::interaction_style(unsigned node, const std::string& property) const
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || !node) return {};
+    const auto name = PageNames::builtin(property);
+    const int index = name ? litehtml::interaction_property_index(*name) : -1;
+    if(index < 0) return {};
+    const auto el = Impl::find_node(impl_->doc->root(), node);
+    const auto* value = litehtml::interaction_value(el.get(), static_cast<litehtml::Interaction>(index));
+    if(!value) return {};
+    if(value->is<std::string>()) return value->get<std::string>();
+    if(value->is<litehtml::web_color>()) return value->get<litehtml::web_color>().to_string();
+    if(value->is<litehtml::css_length>()) {
+        const auto& len = value->get<litehtml::css_length>();
+        return len.is_predefined() ? "auto" : len.to_string();
+    }
+    if(value->is<litehtml::length_vector>() && property.starts_with("overflow-clip-margin")) {
+        const auto& pair = value->get<litehtml::length_vector>();
+        const auto box = pair.back().predef();
+        const auto prefix = box == litehtml::background_box_border ? "border-box " :
+                            box == litehtml::background_box_content ? "content-box " : "";
+        return prefix + pair.front().to_string();
+    }
+    return {};
+}
+
+std::optional<bool> Reader::sample_opacity(const std::vector<std::pair<unsigned, float>>& samples, RECT* damage)
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || samples.empty() || samples.size() > 128) return std::nullopt;
+    // Resolve all new targets in a single walk. Weak entries expire on document
+    // replacement, and only the current set of animated elements is retained.
+    auto& cache = impl_->animation_targets;
+    std::unordered_map<unsigned, litehtml::html_tag::ptr> targets;
+    bool missing = false;
+    for(const auto& [id, value] : samples) {
+        auto it = cache.find(id);
+        auto tag = it == cache.end() ? nullptr : it->second.lock();
+        if(!tag || tag->get_document() != impl_->doc) { tag.reset(); missing = true; }
+        targets.emplace(id, std::move(tag));
+    }
+    if(missing) {
+        cache.clear();
+        Impl::visit_nodes(impl_->doc->root(), [&](const auto& el, unsigned id) {
+            if(auto it = targets.find(id); it != targets.end()) {
+                it->second = std::dynamic_pointer_cast<litehtml::html_tag>(el);
+                cache[id] = it->second;
+            }
+        });
+    }
+    // Check the entire batch before writing. Crossing opacity 1 can change
+    // stacking contexts, and an important declaration can beat a sample.
+    for(const auto& [id, value] : samples) {
+        const auto& tag = targets.at(id);
+        if(!tag || !(value >= 0 && value < 1) || tag->css().get_opacity() >= 1) return std::nullopt;
+        const auto* prop = tag->specified_property(litehtml::_opacity_);
+        if(!prop || prop->m_important || prop->m_cascade_scope != litehtml::cascade_scope_inline) return std::nullopt;
+        for(const auto& child : tag->children()) {
+            if(auto* element = dynamic_cast<litehtml::html_tag*>(child.get())) {
+                const auto* inherited = element->specified_property(litehtml::_opacity_);
+                if(inherited && inherited->is<litehtml::inherit>()) return std::nullopt;
+            }
+        }
+    }
+    const RECT viewport{0, 0, impl_->width, impl_->height};
+    RECT dirty{};
+    // Always update the computed value. A later scroll can reveal the target
+    // without another sample, even if none of its ink is currently visible.
+    auto include = [&](const auto& item) {
+        litehtml::position box;
+        if(!impl_->doc->viewport_ink(*item, box)) { dirty = viewport; return false; }
+        if(box.width.value() <= 0 || box.height.value() <= 0) return true;
+        const auto ink = viewport_damage(box,impl_->width,impl_->height);
+        UnionRect(&dirty, &dirty, &ink);
+        return !EqualRect(&dirty, &viewport);
+    };
+    for(const auto& [id, value] : samples) {
+        const auto& tag = targets.at(id);
+        if(tag->css().get_opacity() == value) continue;
+        tag->writable_css().set_opacity(value);
+        if(!EqualRect(&dirty, &viewport)) tag->run_on_renderers(std::ref(include));
+    }
+    if(damage) *damage = dirty;
+    return !IsRectEmpty(&dirty);
+}
+
+bool Reader::transition_state(std::string types, bool capture)
+{
+    PageNames::Scope scope(impl_->names);
+    auto& old = impl_->container.view_types;
+    if(!impl_->doc) { impl_->discard_transition(); return false; }
+    if(capture && !impl_->capture_transition()) return false;
+    if(old != types) {
+        if(types.empty()) impl_->discard_transition();
+        else old = std::move(types);
+        if(impl_->names.contains("active-view-transition")) impl_->doc->update_styles(impl_->no_redraw());
+    }
+    return true;
+}
+
+void Reader::transition_frame(double weight, std::vector<TransitionRegion> regions)
+{
+    impl_->snapshot.regions = std::move(regions);
+    impl_->snapshot.weight = Impl::alpha(weight);
+}
+
+bool Reader::scroll_element(unsigned node, double left, double top)
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || !std::isfinite(left) || !std::isfinite(top)) return false;
+    if(!node) {
+        const auto old = impl_->offset;
+        impl_->scroll_to(static_cast<int>(std::round(std::clamp(top, 0., double(impl_->max_offset())))));
+        return old != impl_->offset;
+    }
+    const auto value = [](double n) { return litehtml::pixel_t(static_cast<float>(std::clamp(n, -1e10, 1e10))); };
+    const auto el = Impl::find_node(impl_->doc->root(), node);
+    if(!impl_->scroll_item(el, value(left), value(top))) return false;
+    impl_->update_snap(el);
+    return true;
+}
+
+std::vector<unsigned> Reader::elements_at(double x, double y, bool first) const
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || !(x >= 0 && x < impl_->width && y >= 0 && y < impl_->height)) return {};
+    const auto root = impl_->doc->root_render();
+    if(!root) return {};
+    const litehtml::pixel_t cx(static_cast<float>(x)), cy(static_cast<float>(y));
+    const litehtml::pixel_t dy = cy + litehtml::pixel_t(impl_->offset);
+    std::vector<unsigned> result;
+    // The renderer already visits hit targets in front-to-back painting order,
+    // accounting for stacking contexts, overflow clipping and fixed elements.
+    root->get_element_by_point(cx, dy, cx, cy, cx, dy, [&](const auto& item) {
+        auto el = item->src_el();
+        while(el && !Impl::marker(el)) el = el->parent();
+        const unsigned id = Impl::marker(el);
+        if(id && std::find(result.begin(), result.end(), id) == result.end()) result.push_back(id);
+        return (first && !result.empty()) || result.size() >= 128;
+    });
+    return result;
+}
+
+std::vector<Reader::TextFragment> Reader::text_rects(unsigned parent, unsigned start, unsigned end, bool untransformed) const
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || !parent || end < start) return {};
+    const auto el = Impl::find_node(impl_->doc->root(), parent);
+    if(!el) return {};
+    std::vector<TextFragment> fragments;
+    unsigned offset = 0;
+    for(const auto& child : el->children()) {
+        if(!child->is_text()) continue;
+        std::string raw;
+        child->get_text(raw);
+        const auto len = static_cast<unsigned>(MultiByteToWideChar(CP_UTF8, 0, raw.c_str(), static_cast<int>(raw.size()), nullptr, 0));
+        const auto base = offset;
+        offset += len;
+        if(!len || start > offset || (start == offset && start != end)) continue;
+        if(base > end || (base == end && start != end)) break;
+        const auto append = [&](const auto& item, unsigned first, unsigned last, const std::string* rendered) {
+            if(item->skip()) return true;
+            if(first >= last || start > last || end < first || (start != end && (start == last || end == first))) return true;
+            const auto from = std::max(start, first), to = std::min(end, last);
+            const auto pos = viewport_box(item, impl_->offset);
+            const auto prefix = [&](unsigned index) -> double {
+                if(index == first) return 0;
+                if(index == last) return pos.width.value();
+                if(!rendered || rendered->size() > 65536) return double(pos.width.value()) * (index - first) / (last - first);
+                auto text = to_wide(*rendered);
+                auto cut = text.size() * (index - first) / (last - first);
+                if(cut && cut < text.size() && IS_LOW_SURROGATE(text[cut])) --cut;
+                // The final source offset includes a chosen hyphen marker via
+                // pos.width above. Earlier soft hyphens occupy no advance.
+                text.resize(cut);
+                text.erase(std::remove(text.begin(), text.end(), L'\u00ad'), text.end());
+                const auto bytes = to_utf8(text);
+                return impl_->container.text_width(bytes.c_str(), item->run_css().get_font()).value();
+            };
+            const double left = pos.left().value(), x = left + prefix(from);
+            litehtml::position box(float(x),pos.top(),float(from == to ? 0. : left+prefix(to)-x),pos.height);
+            if(!untransformed && impl_->doc->layout_has_transforms())
+                box = litehtml::project_item(*item,pos.x-item->pos().x,pos.y-item->pos().y).bounds(box);
+            fragments.push_back({{box.left().value(),box.top().value(),box.right().value(),box.bottom().value()},from,to});
+            return fragments.size() < 1024 && start != end;
+        };
+        child->run_on_renderers([&](const auto& item) {
+            if(item->children().empty()) return append(item, base, offset, child->rendered_text());
+            for(const auto& box : item->children()) {
+                const auto* part = dynamic_cast<const litehtml::render_text_part*>(box.get());
+                if(part && !append(box, base + std::min(len, part->start), base + std::min(len, part->end), &part->value)) return false;
+            }
+            return true;
+        });
+        if(fragments.size() >= 1024 || (start == end && !fragments.empty())) break;
+    }
+    return fragments;
+}
+
 std::vector<std::pair<unsigned, std::string>> Reader::edited_controls() const
 {
     PageNames::Scope scope(impl_->names);
@@ -2842,6 +5078,8 @@ std::vector<std::pair<unsigned, std::string>> Reader::edited_controls() const
 }
 
 std::vector<std::string> Reader::take_image_requests() { return impl_->container.take_image_requests(); }
+std::vector<std::string> Reader::take_style_requests() { return impl_->container.take_style_requests(); }
+const Stylesheet* Reader::loaded_stylesheet(std::string& url) const { return impl_->container.loaded_stylesheet(url); }
 HMENU Reader::take_select_menu(POINT& origin, unsigned& node)
 {
     PageNames::Scope scope(impl_->names);
@@ -2856,6 +5094,22 @@ bool Reader::select_option(unsigned node, int index)
 Action Reader::take_action()
 {
     return impl_ ? impl_->container.take_action() : Action{};
+}
+
+bool Reader::refresh_video(Action& action)
+{
+    if(!impl_ || !impl_->doc || !action.video || !action.node) return false;
+    PageNames::Scope scope(impl_->names);
+    bool found = false;
+    Impl::visit_nodes(impl_->doc->root(), [&](const auto& el, unsigned id) {
+        if(id != action.node) return;
+        const auto* video = dynamic_cast<const VideoControl*>(el.get());
+        if(video && video->can_be_focused()) {
+            video->snapshot(action);
+            found = true;
+        }
+    });
+    return found;
 }
 
 bool Reader::refresh_submission(Action& action)
@@ -2893,6 +5147,14 @@ bool Reader::scroll_anchor(const std::string& name)
     return impl_->scroll_anchor(name);
 }
 
+bool Reader::refresh_local_links()
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || !impl_->names.contains("local-link")) return false;
+    impl_->doc->update_styles(impl_->no_redraw());
+    return true;
+}
+
 void Reader::discard_surface()
 {
     if(impl_)
@@ -2913,16 +5175,73 @@ void Reader::paint(HDC target, RECT dirty)
     impl_->paint(target, dirty);
 }
 
-bool Reader::print_sheet(HDC target, int first_row, int output_width, int output_height)
+Reader::Pagination Reader::print_pages(int limit) const
 {
     PageNames::Scope scope(impl_->names);
-    return impl_->print_sheet(target, first_row, output_width, output_height);
+    Pagination result;
+    const int length = impl_->document_height(), height = impl_->height;
+    if(length <= 0 || height <= 0 || !impl_->doc || !impl_->doc->root()) return result;
+    const auto root = impl_->doc->root()->get_render_item();
+    if(!root) return result;
+    const auto pos = root->get_placement();
+    std::vector<litehtml::fragment_atom> atoms;
+    root->fragment_atoms(pos.x, pos.y, atoms);
+    litehtml::annotate_breaks(atoms, root.get(), true);
+    const bool rtl = root->css().get_direction() == litehtml::css_direction_rtl;
+    const auto row = [length](litehtml::pixel_t v) {
+        return static_cast<int>(std::clamp(std::round(double(v.value())), 0., double(length)));
+    };
+    size_t i = 0;
+    int start = 0;
+    using litehtml::forced_break;
+    while(start < length && static_cast<int>(result.sheets.size()) < limit) {
+        int end = start + std::min(height, length - start);
+        for(; i < atoms.size(); ++i) {
+            const auto& atom = atoms[i];
+            const int top = row(atom.top);
+            if(top >= end) break;
+            if(top == start && (atom.before == forced_break::left || atom.before == forced_break::right)) {
+                const bool left = ((result.sheets.size() % 2) != 0) != rtl;
+                if(left != (atom.before == forced_break::left)) {
+                    result.sheets.push_back({start, 0});
+                    if(static_cast<int>(result.sheets.size()) >= limit) break;
+                }
+            }
+            if(top <= start) continue;
+            const int bottom = row(atom.bottom), avoid_end = row(atom.keep_until);
+            if(atom.before != forced_break::none || (bottom > end && bottom - top <= height) ||
+               (avoid_end > end && avoid_end - top <= height)) {
+                end = top;
+                break;
+            }
+        }
+        if(static_cast<int>(result.sheets.size()) >= limit) break;
+        result.sheets.push_back({start, end - start});
+        start = end;
+    }
+    result.truncated = start < length;
+    return result;
+}
+
+bool Reader::print_sheet(HDC target, int first_row, int output_width, int output_height, int rows)
+{
+    PageNames::Scope scope(impl_->names);
+    return impl_->print_sheet(target, first_row, output_width, output_height, rows);
 }
 
 int Reader::height() const
 {
     PageNames::Scope scope(impl_->names);
     return impl_->document_height();
+}
+
+bool Reader::allows_user_scroll() const
+{
+    PageNames::Scope scope(impl_->names);
+    if (!impl_->doc || !impl_->doc->root()) return true;
+    const auto& source = litehtml::render_item::viewport_overflow_source(*impl_->doc->root());
+    const auto mode = source.css().get_overflow_y();
+    return mode != litehtml::overflow_hidden && mode != litehtml::overflow_clip;
 }
 
 int Reader::scroll() const
@@ -2934,6 +5253,41 @@ void Reader::scroll_to(int y)
 {
     PageNames::Scope scope(impl_->names);
     impl_->scroll_to(y);
+}
+
+Reader::ScrollUpdate Reader::scroll_viewport(int y)
+{
+    PageNames::Scope scope(impl_->names);
+    ScrollUpdate result;
+    if(!impl_->doc) return result;
+    const auto next = std::clamp(y, 0, impl_->max_offset());
+    result.dy = impl_->offset - next;
+    if(!result.dy) return result;
+    std::vector<litehtml::document::scroll_overlay> before, after;
+    result.repaint_all = std::abs(result.dy) >= impl_->height || !impl_->snapshot.pixels.empty() ||
+                         !impl_->doc->scroll_overlays(before);
+    if(impl_->scroll_to(next)) result.repaint_all = true;
+    if(result.repaint_all) return result;
+    if(!impl_->doc->scroll_overlays(after) || after.size() != before.size()) {
+        result.repaint_all = true;
+        return result;
+    }
+    const auto include = [&](const litehtml::position& box, int shift) {
+        RECT r = viewport_damage(box,impl_->width,impl_->height);
+        if(IsRectEmpty(&r)) return;
+        OffsetRect(&r, 0, shift);
+        if(r.bottom > 0 && r.top < impl_->height) result.overlays.push_back(r);
+    };
+    for(size_t i = 0; i < before.size(); ++i) {
+        const auto& old = before[i];
+        const auto& now = after[i];
+        // Until a sticky box actually sticks it moves with its parent. Its
+        // previous pixels are already correct after the ordinary scroll copy.
+        if(!old.fixed && !now.fixed && old.x == now.x && old.y == now.y) continue;
+        include(old.ink,result.dy);
+        include(now.ink,0);
+    }
+    return result;
 }
 
 bool Reader::mouse(UINT message, int x, int y)
@@ -2976,7 +5330,7 @@ void Reader::select_all()
 
 std::size_t Reader::peak_pixels_bytes() const
 {
-    return impl_ ? impl_->peak_bytes : 0;
+    return impl_ ? impl_->container.peak_bytes() : 0;
 }
 
 } // namespace sbl

@@ -1,0 +1,203 @@
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index e1c82cf..2552c59 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -358,6 +358,7 @@ namespace litehtml
+         const css_selector::ptr* anchor = nullptr;
+         bool* explicit_nesting = nullptr;
+         bool          dom = false;
++        bool          inside_has = false;
+     };
+ 
+     static css_selector::vector parse_list(const css_token_vector& tokens, int options, selector_context ctx);
+@@ -438,6 +439,10 @@ namespace litehtml
+         }
+         if(name == "has") // https://www.w3.org/TR/selectors-4/#relational
+         {
++            // A nested :has() invalidates its branch. An enclosing :is() or
++            // :where() can still accept the other branches of its list.
++            if(ctx.inside_has) return {};
++            ctx.inside_has = true;
+             css_attribute_selector selector(select_pseudo_class, name);
+             selector.selector_list = parse_relative_selector_list(token.value, ctx);
+             if(selector.selector_list.empty())
+@@ -627,7 +632,7 @@ namespace litehtml
+ 
+         case SQUARE_BLOCK:
+             selector = parse_attribute_selector(tok0);
+-            if((ctx.query || ctx.dom) && selector.prefix != empty_id && selector.prefix != star_id) return {};
++            if(selector.prefix != empty_id && selector.prefix != star_id) return {};
+             if(selector)
+             {
+                 index++;
+@@ -731,7 +736,9 @@ namespace litehtml
+ 
+         // <type-selector>?
+         wq_name wq_name    = parse_type_selector(tokens, index);
+-        if((ctx.query || ctx.dom) && !wq_name.prefix.empty() && wq_name.prefix != "*") return nullptr;
++        // No namespace bindings are available. Never silently match a
++        // qualified selector as though its prefix had been omitted.
++        if(!wq_name.prefix.empty() && wq_name.prefix != "*") return nullptr;
+         selector->m_prefix = _id(wq_name.prefix);
+         selector->m_tag    = _id(wq_name.name);
+ 
+@@ -742,6 +749,7 @@ namespace litehtml
+         }
+ 
+         // [ <pseudo-element-selector> <pseudo-class-selector>* ]*
++        string_id previous_pseudo = empty_id;
+         while(true)
+         {
+             auto sel = parse_pseudo_element(tokens, index);
+@@ -751,22 +759,16 @@ namespace litehtml
+             }
+             const auto& name = _s(sel.name);
+             if(ctx.query && is_one_of(name, "backdrop", "file-selector-button")) return nullptr;
+-            if(name == "marker")
+-            {
+-                // Only generated list items may have a nested marker.
+-                for(const auto& attr : selector->m_attrs)
+-                    if(attr.type == select_pseudo_element &&
+-                       (&attr != &selector->m_attrs.back() || !is_one_of(attr.name, _before_, _after_)))
+-                        return nullptr;
+-            } else if(!selector->m_attrs.empty() && selector->m_attrs.back().type == select_pseudo_element &&
+-                      _s(selector->m_attrs.back().name) == "marker") return nullptr;
+             const bool affix = is_one_of(name, "prefix", "suffix");
+             const bool typographic = affix || is_one_of(name, "first-line", "first-letter");
+-            if(affix && (selector->m_attrs.empty() || selector->m_attrs.back().type != select_pseudo_element ||
+-                         _s(selector->m_attrs.back().name) != "first-letter")) return nullptr;
+-            if(!affix && !selector->m_attrs.empty() && selector->m_attrs.back().type == select_pseudo_element &&
+-               (typographic || is_one_of(_s(selector->m_attrs.back().name), "first-line", "first-letter", "prefix", "suffix")))
+-                return nullptr;
++            if(affix && _s(previous_pseudo) != "first-letter") return nullptr;
++            if(previous_pseudo != empty_id && !affix)
++            {
++                // Only generated list items may have a nested marker.
++                if(name != "marker" || !is_one_of(previous_pseudo, _before_, _after_) ||
++                   selector->m_attrs.back().type != select_pseudo_element) return nullptr;
++            }
++            previous_pseudo = sel.name;
+             selector->m_attrs.push_back(sel);
+             if(typographic || name == "marker") continue; // these pseudo-elements have no independent UI states
+ 
+@@ -908,7 +910,12 @@ namespace litehtml
+ 
+         for(const auto& list : list_of_lists)
+         {
+-            css_selector::ptr selector = parse_complex_selector(list, ctx);
++            // An & from a discarded branch must not suppress the implicit
++            // parent of a nested rule.
++            auto branch = ctx;
++            bool explicit_nesting = false;
++            if(ctx.explicit_nesting) branch.explicit_nesting = &explicit_nesting;
++            css_selector::ptr selector = parse_complex_selector(list, branch);
+ 
+             // if selector is failed to parse or not allowed by the options
+             if(!selector || ((options & forbid_pseudo_elements) && has_selector(*selector, select_pseudo_element)))
+@@ -923,6 +930,7 @@ namespace litehtml
+                 return {};
+             }
+ 
++            if(ctx.explicit_nesting && explicit_nesting) *ctx.explicit_nesting = true;
+             result.push_back(selector);
+         }
+ 
+@@ -972,32 +980,11 @@ namespace litehtml
+         return parse_complex_selector(tokens, {no_quirks_mode, true}) != nullptr;
+     }
+ 
+-    bool contains_has_function(const css_token_vector& tokens)
+-    {
+-        for(const auto& token : tokens)
+-        {
+-            if(token.type == CV_FUNCTION && lowcase(token.name()) == "has")
+-            {
+-                return true;
+-            }
+-            if(contains_has_function(token.value))
+-            {
+-                return true;
+-            }
+-        }
+-        return false;
+-    }
+-
+     css_selector::vector parse_relative_selector_list(const css_token_vector& tokens, selector_context ctx)
+     {
+         css_selector::vector result;
+         for(const auto& relative_tokens : parse_comma_separated_list(tokens))
+         {
+-            if(contains_has_function(relative_tokens))
+-            {
+-                return {};
+-            }
+-
+             int index = 0;
+             skip_whitespace(relative_tokens, index);
+             if(index == static_cast<int>(relative_tokens.size()))
+diff --git a/src/el_input.cpp b/src/el_input.cpp
+index 58898b9..ee244e6 100644
+--- a/src/el_input.cpp
++++ b/src/el_input.cpp
+@@ -12,6 +12,18 @@ namespace litehtml
+ {
+     namespace
+     {
++        const char* placeholder_text(const el_input& input)
++        {
++            const auto* text = input.get_attr("placeholder");
++            if(!text || !input.is_text_control()) return nullptr;
++            // Some input types use the text control as a fallback widget,
++            // even though HTML does not allow a placeholder on them.
++            if(input.type() == input_type::text &&
++               is_one_of(lowcase(input.get_attr("type", "")), "date", "month", "week", "time",
++                         "datetime-local", "range", "color", "file")) return nullptr;
++            return text;
++        }
++
+         element::ptr find_form_ancestor(const element::ptr& el)
+         {
+             for(auto par = el ? el->parent() : nullptr; par; par = par->parent())
+@@ -99,9 +111,9 @@ namespace litehtml
+             m_initial_value = m_value;
+             m_text.text     = m_value;
+             m_text.caret    = m_text.text.size();
+-            if(m_type != input_type::number)
++            if(const auto* text = placeholder_text(*this))
+             {
+-                m_placeholder = get_attr("placeholder", "");
++                m_placeholder = text;
+             }
+             {
+                 int size = 20;
+@@ -157,7 +169,7 @@ namespace litehtml
+ 
+     bool el_input::is_placeholder_shown() const
+     {
+-        return !m_placeholder.empty() && m_text.text.empty();
++        return m_text.text.empty() && placeholder_text(*this) != nullptr;
+     }
+ 
+     control_type el_input::get_control_type() const
+@@ -515,7 +527,7 @@ namespace litehtml
+ 
+     void el_input::compute_placeholder_style()
+     {
+-        if(m_placeholder.empty() || !is_text_control() || m_type == input_type::number)
++        if(m_placeholder.empty() || !is_text_control())
+         {
+             m_placeholder_el.reset();
+             return;
+diff --git a/src/el_textarea.cpp b/src/el_textarea.cpp
+index 9e20bcb..f130073 100644
+--- a/src/el_textarea.cpp
++++ b/src/el_textarea.cpp
+@@ -95,7 +95,7 @@ namespace litehtml
+ 
+     bool el_textarea::is_placeholder_shown() const
+     {
+-        return !m_placeholder.empty() && m_text.text.empty();
++        return m_text.text.empty() && get_attr("placeholder") != nullptr;
+     }
+ 
+     control_data el_textarea::get_control_data() const

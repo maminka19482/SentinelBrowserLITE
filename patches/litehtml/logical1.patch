@@ -1,0 +1,88 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index b6741c4..e5e39ce 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -465,6 +465,9 @@ namespace litehtml
+ 
+     inline text_align css_properties::get_text_align() const
+     {
++        // A child inherits the keyword and may have a different direction from its parent.
++        if(m_text_align == text_align_start) return m_direction == css_direction_rtl ? text_align_right : text_align_left;
++        if(m_text_align == text_align_end) return m_direction == css_direction_rtl ? text_align_left : text_align_right;
+         return m_text_align;
+     }
+ 
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index c153e12..638e6c2 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -273,26 +273,30 @@ namespace litehtml
+     // ==========================================================
+     // CSS Property: float
+     // ==========================================================
+-    inline constexpr auto element_float_strings = split_css_values<3>("none;left;right");
++    inline constexpr auto element_float_strings = split_css_values<5>("none;left;right;inline-start;inline-end");
+ 
+     enum element_float
+     {
+         float_none,
+         float_left,
+-        float_right
++        float_right,
++        float_inline_start,
++        float_inline_end
+     };
+ 
+     // ==========================================================
+     // CSS Property: clear
+     // ==========================================================
+-    inline constexpr auto element_clear_strings = split_css_values<4>("none;left;right;both");
++    inline constexpr auto element_clear_strings = split_css_values<6>("none;left;right;both;inline-start;inline-end");
+ 
+     enum element_clear
+     {
+         clear_none,
+         clear_left,
+         clear_right,
+-        clear_both
++        clear_both,
++        clear_inline_start,
++        clear_inline_end
+     };
+ 
+     // ==========================================================
+@@ -399,14 +403,16 @@ namespace litehtml
+     // ==========================================================
+     // CSS Property: align
+     // ==========================================================
+-    inline constexpr auto text_align_strings = split_css_values<4>("left;right;center;justify");
++    inline constexpr auto text_align_strings = split_css_values<6>("left;right;center;justify;start;end");
+ 
+     enum text_align
+     {
+         text_align_left,
+         text_align_right,
+         text_align_center,
+-        text_align_justify
++        text_align_justify,
++        text_align_start,
++        text_align_end
+     };
+ 
+     // ==========================================================
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 7b2c7c0..b45a055 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -25,6 +25,11 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+         static_cast<visibility>(el->get_property<int>(_visibility_, true, visibility_visible, offset(m_visibility)));
+     m_float = static_cast<element_float>(el->get_property<int>(_float_, false, float_none, offset(m_float)));
+     m_clear = static_cast<element_clear>(el->get_property<int>(_clear_, false, clear_none, offset(m_clear)));
++    const bool rtl = m_direction == css_direction_rtl;
++    if(m_float == float_inline_start) m_float = rtl ? float_right : float_left;
++    if(m_float == float_inline_end) m_float = rtl ? float_left : float_right;
++    if(m_clear == clear_inline_start) m_clear = rtl ? clear_right : clear_left;
++    if(m_clear == clear_inline_end) m_clear = rtl ? clear_left : clear_right;
+     m_appearance =
+         static_cast<appearance>(el->get_property<int>(_appearance_, false, appearance_none, offset(m_appearance)));
+     m_box_sizing = static_cast<box_sizing>(

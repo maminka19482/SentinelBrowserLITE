@@ -1,0 +1,536 @@
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index 43da478..6f447d0 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -405,7 +405,7 @@ namespace litehtml
+     // ==========================================================
+     // CSS Property: position
+     // ==========================================================
+-    inline constexpr auto element_position_strings = split_css_values<4>("static;relative;absolute;fixed");
++    inline constexpr auto element_position_strings = split_css_values<5>("static;relative;absolute;fixed;sticky");
+ 
+     enum element_position
+     {
+@@ -413,6 +413,7 @@ namespace litehtml
+         element_position_relative,
+         element_position_absolute,
+         element_position_fixed,
++        element_position_sticky,
+     };
+ 
+     inline constexpr auto css_direction_strings = split_css_values<2>("ltr;rtl");
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 548e287..c259e03 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -75,6 +75,19 @@ namespace litehtml
+         litehtml::size                m_size;
+         std::optional<pixel_t>        m_render_width;
+         position::vector              m_fixed_boxes;
++        // Only sticky boxes need a remembered normal-flow origin. Entries are
++        // collected parent first by the existing positioned traversal.
++        struct sticky_box
++        {
++            std::weak_ptr<render_item> item;
++            pixel_t x, y;
++            position normal;
++        };
++        std::vector<sticky_box> m_sticky_boxes;
++        pixel_t m_scroll_x = 0_px, m_scroll_y = 0_px;
++        friend class render_item;
++        void reset_sticky_boxes();
++        void update_sticky_boxes();
+         std::shared_ptr<element>      m_over_element;
+         std::shared_ptr<element>      m_active_element;
+         std::weak_ptr<element>        m_focused_element;
+@@ -189,6 +202,10 @@ namespace litehtml
+         {
+             return m_has_fixed_boxes;
+         }
++        bool has_sticky_boxes() const { return !m_sticky_boxes.empty(); }
++        void set_viewport_scroll(pixel_t x, pixel_t y);
++        // Visual bounds including children, in viewport coordinates.
++        void get_sticky_boxes(position::vector& boxes) const;
+         // Marks the cached layout state stale after a style, DOM, media or font change, or after an
+         // image used by the layout finished loading.
+         void      invalidate_layout_cache();
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 4d28abb..e019a55 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -111,6 +111,8 @@ namespace litehtml
+         bool                     m_borders_overridden           = false;
+         bool                     m_skip                         = false;
+         bool                     m_ancestor_skipped             = false;
++        void scroll_changed();
++        virtual void move_sticky_box(pixel_t x, pixel_t y);
+         void propagate_skip(bool value);
+         bool                     m_anchor_hidden                = false;
+         unsigned char            m_trimmed_margins = 0;
+@@ -305,12 +307,16 @@ namespace litehtml
+ 
+         pixel_t h_scroll(pixel_t dx)
+         {
+-            return m_scroll_view ? m_scroll_view->h_scroll(dx) : 0_px;
++            const auto delta = m_scroll_view ? m_scroll_view->h_scroll(dx) : 0_px;
++            if(delta != 0_px) scroll_changed();
++            return delta;
+         }
+ 
+         virtual pixel_t v_scroll(pixel_t dy)
+         {
+-            return m_scroll_view ? m_scroll_view->v_scroll(dy) : 0_px;
++            const auto delta = m_scroll_view ? m_scroll_view->v_scroll(dy) : 0_px;
++            if(delta != 0_px) scroll_changed();
++            return delta;
+         }
+ 
+         bool is_h_scrollable(const pixel_t dx) const
+diff --git a/include/litehtml/render_table.h b/include/litehtml/render_table.h
+index bf9aa5a..28fe756 100644
+--- a/include/litehtml/render_table.h
++++ b/include/litehtml/render_table.h
+@@ -14,6 +14,7 @@ namespace litehtml
+         position::vector m_paint_boxes;
+         // The part's own box: the background is positioned in it, the cells above clip it.
+         position m_background_origin;
++        void move_sticky_box(pixel_t x, pixel_t y) override;
+ 
+         void calc_intrinsic_size() override {}
+ 
+@@ -65,6 +66,7 @@ namespace litehtml
+         std::unique_ptr<table_grid> m_grid;
+         pixel_t                     m_border_spacing_x;
+         pixel_t                     m_border_spacing_y;
++        bool                        m_sticky_parts = false;
+         // Column groups are painted below the columns, so they are kept apart.
+         std::vector<part_paint_area> m_column_group_areas;
+         std::vector<part_paint_area> m_column_areas;
+diff --git a/src/document.cpp b/src/document.cpp
+index e516af6..1d61994 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -810,6 +810,7 @@ namespace litehtml
+ 
+     pixel_t document::render_once(pixel_t max_width, render_type rt)
+     {
++        reset_sticky_boxes();
+         if(rt != render_fixed_only)
+         {
+             m_render_width = max_width;
+@@ -870,6 +871,8 @@ namespace litehtml
+             m_fixed_boxes.clear();
+         }
+ 
++        update_sticky_boxes();
++
+         // Only a complete render with a valid intrinsic size cache is a reusable state for
+         // render_if_needed(); a table may have invalidated the cache while it was laid out.
+         m_last_render.valid =
+@@ -2213,6 +2216,130 @@ namespace litehtml
+         return element_document_position(el);
+     }
+ 
++    void document::set_viewport_scroll(pixel_t x, pixel_t y)
++    {
++        if(x == m_scroll_x && y == m_scroll_y) return;
++        m_scroll_x = x;
++        m_scroll_y = y;
++        update_sticky_boxes();
++    }
++
++    void document::reset_sticky_boxes()
++    {
++        for(const auto& box : m_sticky_boxes)
++        {
++            if(auto item = box.item.lock()) item->move_sticky_box(box.x, box.y);
++        }
++        m_sticky_boxes.clear();
++    }
++
++    void document::get_sticky_boxes(position::vector& boxes) const
++    {
++        boxes.clear();
++        for(const auto& box : m_sticky_boxes)
++        {
++            auto item = box.item.lock();
++            if(!item || !item->paints_subtree()) continue;
++            auto bounds = item->m_bounds;
++            if(item->has_transform()) bounds = project_item(*item, 0_px, 0_px, false).bounds(bounds);
++            const auto outline = item->css().outline_extent();
++            bounds += margins{outline, outline, outline, outline};
++            bool fixed = false;
++            for(auto parent = item->parent(); parent; parent = parent->parent())
++            {
++                bounds.x += parent->m_pos.x - parent->get_scroll_left();
++                bounds.y += parent->m_pos.y - parent->get_scroll_top();
++                if(parent->has_transform()) bounds = project_item(*parent, 0_px, 0_px, false).bounds(bounds);
++                if(parent->is_viewport_fixed()) { fixed = true; break; }
++            }
++            if(!fixed)
++            {
++                bounds.x -= m_scroll_x;
++                bounds.y -= m_scroll_y;
++            }
++            boxes.push_back(bounds);
++        }
++    }
++
++    void document::update_sticky_boxes()
++    {
++        if(m_sticky_boxes.empty()) return;
++        position viewport;
++        m_container->get_viewport(viewport);
++        viewport.x = m_scroll_x;
++        viewport.y = m_scroll_y;
++
++        // The insets constrain the border box. Margins limit how far the
++        // box can move within its containing block in either direction.
++        const auto shift = [](pixel_t edge, pixel_t extent, pixel_t margin_start, pixel_t margin_end,
++                              pixel_t cb_start, pixel_t cb_end, pixel_t port_start, pixel_t port_size,
++                              const css_length& start, const css_length& end, bool reverse) {
++            if(start.is_predefined() && end.is_predefined()) return 0_px;
++            pixel_t low  = port_start + start.calc_percent(port_size);
++            pixel_t high = port_start + port_size - end.calc_percent(port_size) - extent;
++            if(!start.is_predefined() && !end.is_predefined() && low > high)
++            {
++                if(reverse) low = high;
++                else high = low;
++            }
++            if(!start.is_predefined() && edge < low)
++                return std::min(low - edge, std::max(0_px, cb_end - edge - extent - margin_end));
++            if(!end.is_predefined() && edge > high)
++                return std::max(high - edge, std::min(0_px, cb_start + margin_start - edge));
++            return 0_px;
++        };
++        for(const auto& box : m_sticky_boxes)
++        {
++            auto item = box.item.lock();
++            if(!item || item->skip()) continue;
++            auto block = item->parent();
++            if(!block) continue;
++            // Express the nearest scrollport in the coordinate system of the
++            // normal-flow box. This includes shifts of sticky ancestors, while
++            // movement outside a nested scrollport cancels out.
++            position port = viewport;
++            pixel_t x = 0_px, y = 0_px;
++            for(auto ancestor = block; ancestor; ancestor = ancestor->parent())
++            {
++                if(ancestor->uses_overflow_scroll_view())
++                {
++                    port = {ancestor->get_scroll_left(), ancestor->get_scroll_top(),
++                            ancestor->m_pos.width, ancestor->m_pos.height};
++                    break;
++                }
++                x += ancestor->m_pos.x;
++                y += ancestor->m_pos.y;
++                if(ancestor->is_viewport_fixed())
++                {
++                    port.x = port.y = 0_px;
++                    break;
++                }
++            }
++            port.x -= x;
++            port.y -= y;
++            // Table cells, rows and row groups share the table's coordinates.
++            // Inlines are laid out in their nearest block container.
++            while(is_one_of(block->css().get_display(), display_table_row, display_table_row_group,
++                             display_table_header_group, display_table_footer_group, display_inline) && block->parent())
++                block = block->parent();
++            position cb{0_px, 0_px, block->m_pos.width, block->m_pos.height};
++            if(block->m_scroll_view)
++            {
++                cb.x += block->m_scroll_view->get_min_h_scroll();
++                cb.width += block->get_scroll_range().width;
++                cb.height += block->get_scroll_range().height;
++            }
++            const auto& inset = item->css().get_offsets();
++            const auto dx = shift(box.normal.x, box.normal.width,
++                                  item->margin_left(), item->margin_right(), cb.left(), cb.right(), port.x, port.width,
++                                  inset.left, inset.right, block->css().get_direction() == css_direction_rtl);
++            const auto dy = shift(box.normal.y, box.normal.height,
++                                  item->margin_top(), item->margin_bottom(), cb.top(), cb.bottom(), port.y, port.height,
++                                  inset.top, inset.bottom, false);
++            item->move_sticky_box(box.x + dx, box.y + dy);
++        }
++    }
++
+     void document::get_fixed_boxes(position::vector& fixed_boxes)
+     {
+         fixed_boxes = m_fixed_boxes;
+@@ -2280,6 +2407,7 @@ namespace litehtml
+         {
+             save_scroll_views(save_scroll_views, m_root_render);
+         }
++        m_sticky_boxes.clear();
+         m_root_render.reset();
+         if(!m_root)
+         {
+@@ -2471,6 +2599,7 @@ namespace litehtml
+             return box;
+         };
+ 
++        reset_sticky_boxes();
+         // A style change may add a transform even when the document had none before; the flags are
+         // recomputed by the next full render.
+         m_has_transforms  = true;
+@@ -2507,6 +2636,7 @@ namespace litehtml
+         m_root_render->render_positioned(render_all);
+         m_size = {};
+         m_root_render->finalize_layout(m_size, render_all);
++        update_sticky_boxes();
+ 
+         // Report the new areas; the old ones were reported before the styles were recomputed.
+         for(const auto& root : roots)
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 9681c6e..d7fc949 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -961,6 +961,29 @@ bool litehtml::render_item::is_viewport_fixed() const
+     return true;
+ }
+ 
++void litehtml::render_item::scroll_changed()
++{
++    if(auto doc = src_el()->get_document()) doc->update_sticky_boxes();
++}
++
++void litehtml::render_item::move_sticky_box(pixel_t x, pixel_t y)
++{
++    const auto dx = x - m_pos.x, dy = y - m_pos.y;
++    if(dx == 0_px && dy == 0_px) return;
++    if(css().get_display() == display_inline)
++    {
++        for(size_t i = 0; auto* fragment = inline_box_at(i); ++i)
++        {
++            fragment->x += dx;
++            fragment->y += dy;
++        }
++    }
++    m_bounds.x += dx;
++    m_bounds.y += dy;
++    m_pos.x = x;
++    m_pos.y = y;
++}
++
+ void litehtml::render_item::register_fixed_boxes(render_type rt)
+ {
+     for(const auto& child : m_children) child->register_fixed_boxes(rt);
+@@ -1007,6 +1030,24 @@ void litehtml::render_item::render_positioned_children(render_item&
+         {
+             el->m_anchor_hidden = false;
+         }
++        if(el_position == element_position_sticky && !el->skip())
++        {
++            const auto& inset = el->css().get_offsets();
++            if(!inset.top.is_predefined() || !inset.bottom.is_predefined() || !inset.left.is_predefined() ||
++               !inset.right.is_predefined())
++            {
++                position normal{el->content_left(), el->content_top(), el->content_width(), el->content_height()};
++                if(!el->background_origin_box(normal) && el->css().get_display() == display_inline)
++                {
++                    el->for_inline_boxes([&](const position& fragment, bool first, bool) {
++                        if(first) normal = fragment;
++                        else normal.add_bounds(fragment);
++                        return true;
++                    });
++                }
++                src_el()->get_document()->m_sticky_boxes.push_back({el, el->m_pos.x, el->m_pos.y, normal});
++            }
++        }
+         // https://drafts.csswg.org/css-color-4/#propdef-opacity: an element with opacity less than 1
+         // is painted in the layer of positioned elements with stack level 0, even when it is not
+         // positioned. creates_stacking_context() covers that case (and the flex/grid z-index one).
+@@ -1646,7 +1687,7 @@ bool litehtml::render_item::creates_stacking_context() const
+     }
+ 
+     const auto& css = src_el()->css();
+-    if(css.get_position() == element_position_fixed)
++    if(is_one_of(css.get_position(), element_position_fixed, element_position_sticky))
+     {
+         return true;
+     }
+diff --git a/src/render_table.cpp b/src/render_table.cpp
+index 833c3a2..d097002 100644
+--- a/src/render_table.cpp
++++ b/src/render_table.cpp
+@@ -306,8 +306,10 @@ litehtml::pixel_t litehtml::render_item_table::_render(pixel_t x, pixel_t y,
+     // caption. Captions are rendered as wide as the table's border box, so widen the table when it is narrower
+     // than its caption.
+     pixel_t caption_min_width = 0_px;
++    m_sticky_parts = false;
+     for(const auto& caption : m_grid->captions())
+     {
++        m_sticky_parts |= caption->css().get_position() == element_position_sticky;
+         caption_min_width = std::max(caption_min_width, caption->get_intrinsic_min_size().width);
+     }
+     if(const pixel_t required_width = caption_min_width - (m_padding.width() + m_borders.width());
+@@ -660,7 +662,6 @@ litehtml::pixel_t litehtml::render_item_table::_render(pixel_t x, pixel_t y,
+         // Move the table grid below the captions.
+         for(int row = 0; row < m_grid->rows_count(); row++)
+         {
+-            m_grid->row(row).el_row->pos().y = m_grid->row(row).top + top_captions;
+             for(int col = 0; col < m_grid->cols_count(); col++)
+             {
+                 table_cell* cell = m_grid->cell(col, row);
+@@ -854,6 +855,7 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_table::init()
+     const auto footer_group = first_group_of_display(display_table_footer_group);
+ 
+     const auto add_row = [&](const table_row_entry& entry) {
++        entry.row->src_el()->add_render(entry.row);
+         m_grid->begin_row(entry.row);
+ 
+         elements_iterator cell_iter(true, &table_selector, &cell_selector);
+@@ -890,6 +892,9 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_table::init()
+ 
+     for(auto& el : m_children)
+     {
++        // Table parts are initialized by the grid, bypassing render_item::init().
++        if(is_one_of(el->css().get_display(), display_table_row_group, display_table_header_group,
++                     display_table_footer_group)) el->src_el()->add_render(el);
+         if(el->src_el()->css().get_display() == display_table_caption)
+         {
+             el = el->init();
+@@ -971,6 +976,18 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_table::init()
+     return shared_from_this();
+ }
+ 
++namespace
++{
++    bool sticky_row(const std::shared_ptr<litehtml::render_item>& row)
++    {
++        using namespace litehtml;
++        if(row->css().get_position() == element_position_sticky) return true;
++        const auto group = row->parent();
++        return group && is_one_of(group->css().get_display(), display_table_row_group, display_table_header_group,
++                                  display_table_footer_group) && group->css().get_position() == element_position_sticky;
++    }
++}
++
+ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip,
+                                                 draw_flag flag, int zindex, const render_item* stacking_context,
+                                                 const clipping* cur_clipping, const clipping* abs_clipping,
+@@ -981,6 +998,14 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+         return;
+     }
+ 
++    // Sticky cells and row groups paint atomically in the positioned pass.
++    // Leave their normal-flow grid slots in place for sizing and backgrounds.
++    if(m_sticky_parts && flag == draw_positioned)
++    {
++        render_item::draw_children(hdc, x, y, clip, flag, zindex, stacking_context, cur_clipping,
++                                   abs_clipping, fixed_clipping);
++        return;
++    }
+     position pos  = m_pos;
+     pos.x        += x;
+     pos.y        += y;
+@@ -997,7 +1022,7 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+ 
+     for(auto& caption : m_grid->captions())
+     {
+-        if(!caption->paints_subtree())
++        if(!caption->paints_subtree() || caption->css().get_position() == element_position_sticky)
+         {
+             continue;
+         }
+@@ -1026,11 +1051,13 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+         }
+         for(const auto& area : m_row_group_areas)
+         {
+-            draw_part_background(hdc, area, pos, clip, child_clipping);
++            if(area.el->css().get_position() != element_position_sticky)
++                draw_part_background(hdc, area, pos, clip, child_clipping);
+         }
+         for(int row = 0; row < m_grid->rows_count(); row++)
+         {
+             const auto& row_el = m_grid->row(row).el_row;
++            if(m_sticky_parts && row_el && sticky_row(row_el)) continue;
+             if(row_el && row_el->is_visible() && row_el->src_el()->get_background())
+             {
+                 row_el->src_el()->draw_background(hdc, pos.x, pos.y, clip, child_clipping, row_el);
+@@ -1041,11 +1068,12 @@ void litehtml::render_item_table::draw_children(uint_ptr hdc, pixel_t x, pixel_t
+     for(int row = 0; row < m_grid->rows_count(); row++)
+     {
+         const auto& row_el = m_grid->row(row).el_row;
++        if(m_sticky_parts && sticky_row(row_el)) continue;
+         const bool row_visible = row_el->paints_subtree() && row_el->css().get_visibility() != visibility_collapse;
+         for(int col = 0; col < m_grid->cols_count(); col++)
+         {
+             table_cell* cell = m_grid->cell(col, row);
+-            if(cell->el && row_visible && cell->el->paints_subtree())
++            if(cell->el && row_visible && cell->el->paints_subtree() && cell->el->css().get_position() != element_position_sticky)
+             {
+                 if(flag == draw_block && cell->el->is_visible() && !cell_is_transparent(*cell))
+                 {
+@@ -1085,6 +1113,7 @@ bool litehtml::render_item_table::cell_is_transparent(const table_cell& cell) co
+ 
+ void litehtml::render_item_table::fill_part_paint_boxes(const part_paint_area& area, pixel_t top_offset)
+ {
++    m_sticky_parts |= area.el->css().get_position() == element_position_sticky;
+     position::vector& boxes = area.el->paint_boxes();
+     boxes.clear();
+     area.el->set_background_origin(position());
+@@ -1115,6 +1144,7 @@ void litehtml::render_item_table::fill_part_paint_boxes(const part_paint_area& a
+         for(int col = first_column; col < last_column; col++)
+         {
+             const table_cell* cell = m_grid->cell(col, row);
++            if(cell->el) m_sticky_parts |= cell->el->css().get_position() == element_position_sticky;
+             if(!cell->el || cell_is_transparent(*cell))
+             {
+                 continue;
+@@ -1142,6 +1172,10 @@ std::shared_ptr<litehtml::element> litehtml::render_item_table::get_child_by_poi
+         return nullptr;
+     }
+ 
++    if(m_sticky_parts && flag == draw_positioned)
++        return render_item::get_child_by_point(x, y, client_x, client_y, doc_x, doc_y, flag, zindex, check,
++                                               stacking_context);
++
+     if(flag != draw_positioned)
+     {
+         auto scrolled_bounds  = m_bounds;
+@@ -1192,11 +1226,12 @@ std::shared_ptr<litehtml::element> litehtml::render_item_table::get_child_by_poi
+         for(int row = m_grid->rows_count() - 1; row >= 0 && !ret; row--)
+         {
+             const auto& row_el = m_grid->row(row).el_row;
++            if(m_sticky_parts && sticky_row(row_el)) continue;
+             const bool row_visible = row_el->paints_subtree() && row_el->css().get_visibility() != visibility_collapse;
+             for(int col = m_grid->cols_count() - 1; col >= 0 && !ret; col--)
+             {
+                 table_cell* cell = m_grid->cell(col, row);
+-                if(cell->el && row_visible && cell->el->paints_subtree())
++                if(cell->el && row_visible && cell->el->paints_subtree() && cell->el->css().get_position() != element_position_sticky)
+                 {
+                     try_child(cell->el, local_x + get_scroll_left(), local_y + get_scroll_top());
+                 }
+@@ -1206,7 +1241,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item_table::get_child_by_poi
+ 
+     for(auto caption = m_grid->captions().rbegin(); caption != m_grid->captions().rend() && !ret; ++caption)
+     {
+-        if((*caption)->paints_subtree())
++        if((*caption)->paints_subtree() && (*caption)->css().get_position() != element_position_sticky)
+         {
+             try_child(*caption, local_x, local_y);
+         }
+@@ -1280,6 +1315,20 @@ litehtml::pixel_t litehtml::render_item_table::captions_height() const
+     return m_grid->top_captions_height() + m_grid->bottom_captions_height();
+ }
+ 
++void litehtml::render_item_table_part::move_sticky_box(pixel_t x, pixel_t y)
++{
++    const auto dx = x - m_pos.x, dy = y - m_pos.y;
++    if(dx == 0_px && dy == 0_px) return;
++    m_background_origin.x += dx;
++    m_background_origin.y += dy;
++    for(auto& box : m_paint_boxes)
++    {
++        box.x += dx;
++        box.y += dy;
++    }
++    render_item::move_sticky_box(x, y);
++}
++
+ bool litehtml::render_item_table_part::for_inline_boxes(
+     const std::function<bool(const position& box, bool first, bool last)>& process) const
+ {

@@ -1,0 +1,430 @@
+diff --git a/include/litehtml/css_selector.h b/include/litehtml/css_selector.h
+index b383bf0..50e871d 100644
+--- a/include/litehtml/css_selector.h
++++ b/include/litehtml/css_selector.h
+@@ -116,6 +116,7 @@ namespace litehtml
+         select_attr,
+         select_pseudo_class,
+         select_pseudo_element,
++        select_nesting,
+     };
+ 
+     // https://www.w3.org/TR/selectors-4/#attribute-selectors
+@@ -201,6 +202,10 @@ namespace litehtml
+ 
+         selector_specificity       m_specificity;
+         int                        m_order = 0;
++        // Zero until specificity has been computed. Includes shared parent
++        // branches so repeating & cannot create unbounded matching work.
++        unsigned                   m_match_cost = 0;
++        static constexpr unsigned max_nesting_cost = 4096;
+         css_selector::ptr          m_left;
+         css_element_selector       m_right;
+         css_combinator             m_combinator = combinator_descendant;
+diff --git a/include/litehtml/stylesheet.h b/include/litehtml/stylesheet.h
+index 35b9cc0..0aceaa7 100644
+--- a/include/litehtml/stylesheet.h
++++ b/include/litehtml/stylesheet.h
+@@ -43,6 +43,7 @@ namespace litehtml
+         enum rule_type
+         {
+             qualified,
++            declarations,
+             at
+         };
+ 
+@@ -99,8 +100,11 @@ namespace litehtml
+         std::uint32_t order = 0;
+     };
+ 
++    struct nesting_context;
+     class css
+     {
++        const nesting_context* m_nesting = nullptr;
++        raw_rule::vector parse_group_contents(css_token_vector&& body);
+         css_selector::vector m_selectors;
+         std::shared_ptr<const container_query> m_current_query;
+         std::unordered_map<string_id, std::vector<registered_property>> m_registrations;
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index 275806b..d6542c3 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -1,6 +1,7 @@
+ #include "html.h"
+ #include "css_selector.h"
+ #include "css_parser.h"
++#include "css_nesting.h"
+ #include "internal.h"
+ #include "document.h"
+ #include <algorithm>
+@@ -11,42 +12,36 @@ namespace litehtml
+ 
+     void css_selector::calc_specificity()
+     {
+-        if(m_right.m_tag != star_id)
+-        {
+-            m_specificity.d = 1;
+-        }
++        // Parent selectors are shared by all occurrences of &. Compute their
++        // contribution once, including for parent lists and nested :is().
++        if(m_match_cost) return;
++        m_match_cost = 1;
++        auto charge = [&](const css_selector::ptr& child) {
++            child->calc_specificity();
++            m_match_cost = std::min(max_nesting_cost + 1, m_match_cost + child->m_match_cost);
++        };
++        if(m_right.m_tag != star_id) ++m_specificity.d;
+         for(const auto& attr : m_right.m_attrs)
+         {
+-            // :where() and its arguments add nothing  https://www.w3.org/TR/selectors-4/#zero-matches
+-            if(attr.type == select_pseudo_class && attr.name == _where_)
++            if(attr.type == select_pseudo_class || attr.type == select_nesting)
+             {
+-                continue;
+-            }
+-            if(attr.type == select_pseudo_class && is_one_of(attr.name, _is_, _not_, _has_))
+-            {
+-                selector_specificity max_specificity;
++                selector_specificity highest;
+                 for(const auto& argument : attr.selector_list)
+                 {
+-                    argument->calc_specificity();
+-                    if(argument->m_specificity > max_specificity)
+-                    {
+-                        max_specificity = argument->m_specificity;
+-                    }
++                    charge(argument);
++                    if(argument->m_specificity > highest) highest = argument->m_specificity;
+                 }
+-                m_specificity += max_specificity;
+-                continue;
+-            }
+-            if(attr.type == select_id)
+-            {
+-                m_specificity.b++;
+-            } else
+-            {
+-                m_specificity.c++;
++                if(attr.name == _where_) continue;
++                m_specificity += highest;
++                if(attr.type == select_nesting || is_one_of(attr.name, _is_, _not_, _has_)) continue;
+             }
++            if(attr.type == select_id) ++m_specificity.b;
++            else if(attr.type == select_pseudo_element) ++m_specificity.d;
++            else ++m_specificity.c;
+         }
+         if(m_left)
+         {
+-            m_left->calc_specificity();
++            charge(m_left);
+             m_specificity += m_left->m_specificity;
+         }
+     }
+@@ -383,13 +378,15 @@ namespace litehtml
+         document_mode mode;
+         bool          query = false;
+         unsigned      depth = 0;
++        const css_selector::ptr* anchor = nullptr;
++        bool* explicit_nesting = nullptr;
+     };
+ 
+     static css_selector::vector parse_list(const css_token_vector& tokens, int options, selector_context ctx);
+ 
+     // :nth-child(An+B [of S]?)      https://www.w3.org/TR/selectors-4/#the-nth-child-pseudo
+     // :nth-last-child(An+B [of S]?)
+-    //    where S is a forgiving <complex-selector-list>
++    //    where S is a <complex-real-selector-list>
+     //
+     // :nth-of-type(An+B)            https://www.w3.org/TR/selectors-4/#the-nth-of-type-pseudo
+     // :nth-last-of-type(An+B)
+@@ -411,8 +408,8 @@ namespace litehtml
+             // "The structural pseudo-classes only apply to elements in the document tree;
+             // they must never match pseudo-elements." https://www.w3.org/TR/selectors-4/#structural-pseudos
+             // So I parse as if they were not allowed.
+-            selector.selector_list = parse_list(selector_tokens, forgiving_mode | forbid_pseudo_elements, ctx);
+-            if(ctx.query && selector.selector_list.empty()) return {};
++            selector.selector_list = parse_list(selector_tokens, strict_mode | forbid_pseudo_elements, ctx);
++            if(selector.selector_list.empty()) return {};
+         }
+ 
+         // get string representation of everything between "nth-child(" and "of" or ")", except for comments
+@@ -440,7 +437,7 @@ namespace litehtml
+ 
+     css_attribute_selector parse_function_pseudo_class(const css_token& token, selector_context ctx)
+     {
+-        if(ctx.query && ++ctx.depth > 32) return {};
++        if(++ctx.depth > 32) return {};
+         std::string name = lowcase(token.name());
+         if(name == "nth-child" || name == "nth-last-child")
+         {
+@@ -578,8 +575,9 @@ namespace litehtml
+                 return {};
+             }
+ 
++            if(ctx.query && b.ident() == "host") return {};
+             index += 2;
+-            return {select_pseudo_class, b.ident()};
++            return {select_pseudo_class, b.ident() == "scope" ? "root" : b.ident()};
+         }
+         if(b.type == CV_FUNCTION)
+         {
+@@ -606,6 +604,14 @@ namespace litehtml
+ 
+         switch(tok0.type)
+         {
++        case AMPERSAND:
++            ++index;
++            if(ctx.explicit_nesting) *ctx.explicit_nesting = true;
++            if(!ctx.anchor || !*ctx.anchor) return {select_pseudo_class, "root"};
++            selector = {select_nesting, "is"};
++            selector.selector_list.push_back(*ctx.anchor);
++            return selector;
++
+         case HASH:
+             if(tok0.hash_type == css_hash_id)
+             {
+@@ -763,6 +769,8 @@ namespace litehtml
+             {
+                 break;
+             }
++            if(ctx.query && is_one_of(_s(sel.name), "first-line", "first-letter", "marker", "backdrop",
++                                      "file-selector-button")) return nullptr;
+             selector->m_attrs.push_back(sel);
+ 
+             while((sel = parse_pseudo_class(tokens, index, ctx)))
+@@ -929,6 +937,32 @@ namespace litehtml
+         return parse_list(tokens, options, {mode});
+     }
+ 
++    css_selector::vector parse_nested_selector_list(const css_token_vector& tokens,
++                                                    const css_selector::ptr& anchor, document_mode mode)
++    {
++        css_selector::vector result;
++        for(auto& member : parse_comma_separated_list(tokens))
++        {
++            int i = 0;
++            skip_whitespace(member, i);
++            const int leading = at(member, i).ch;
++            const bool relative = is_one_of(leading, '>', '+', '~');
++            if(relative) member.erase(member.begin(), member.begin() + i + 1);
++            bool explicit_nesting = false;
++            auto selector = parse_complex_selector(member, {mode, false, 0, &anchor, &explicit_nesting});
++            if(!selector) return {};
++            if(anchor && (relative || !explicit_nesting))
++            {
++                auto* first = selector.get();
++                while(first->m_left) first = first->m_left.get();
++                first->m_left = anchor;
++                first->m_combinator = relative ? static_cast<css_combinator>(leading) : combinator_descendant;
++            }
++            result.emplace_back(std::move(selector));
++        }
++        return result;
++    }
++
+     bool supports_selector(const css_token_vector& tokens)
+     {
+         return parse_complex_selector(tokens, {no_quirks_mode, true}) != nullptr;
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index e90817b..d218782 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -792,6 +792,15 @@ namespace litehtml
+                     return select_no_match;
+                 }
+                 break;
++            case select_nesting:
++                {
++                    // Preserve static filtering in the first matching pass.
++                    // Recheck dynamic parent states on hover/focus changes.
++                    int matched = select(*attr.selector_list.front(), apply_pseudo);
++                    if(!matched) return select_no_match;
++                    res |= matched & select_match_pseudo_class;
++                    break;
++                }
+             case select_pseudo_class:
+                 if(apply_pseudo)
+                 {
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 7320472..9409c8b 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -1,6 +1,7 @@
+ #include "html.h"
+ #include "stylesheet.h"
+ #include "css_parser.h"
++#include "css_nesting.h"
+ #include "css_queries.h"
+ #include "document.h"
+ #include "document_container.h"
+@@ -158,7 +159,7 @@ namespace litehtml
+         {
+             return false;
+         }
+-        name.push_back(token.ident());
++        name.push_back(token.str());
+         index++;
+         while(at(tokens, index).type == '.')
+         {
+@@ -168,7 +169,7 @@ namespace litehtml
+             {
+                 return false;
+             }
+-            name.push_back(segment.ident());
++            name.push_back(segment.str());
+             index++;
+         }
+         return true;
+@@ -191,6 +192,11 @@ namespace litehtml
+                                             const std::shared_ptr<document>&  doc,
+                                             const media_query_list_list::ptr& media, bool top_level, css_layer* layer);
+ 
++    raw_rule::vector css::parse_group_contents(css_token_vector&& body)
++    {
++        return m_nesting ? parse_style_contents(std::move(body)) : css_parser::parse_stylesheet(std::move(body), false);
++    }
++
+     // rules must be owned by the caller exclusively: nested block tokens are moved out of them.
+     void css::parse_raw_rules(const raw_rule::vector& rules, const std::string& baseurl,
+                               const std::shared_ptr<document>& doc, const media_query_list_list::ptr& media,
+@@ -209,7 +215,7 @@ namespace litehtml
+         // to its grammar or context, it's a parse error. Discard that rule.
+         for(const auto& rule : rules)
+         {
+-            if(rule->type == raw_rule::qualified)
++            if(rule->type != raw_rule::at)
+             {
+                 if(parse_style_rule(rule, baseurl, doc, media, layer))
+                 {
+@@ -218,6 +224,9 @@ namespace litehtml
+                 continue;
+             }
+ 
++            // Only grouping rules can inherit a style rule's selector context.
++            if(m_nesting && (rule->block.type != CURLY_BLOCK ||
++               !is_one_of(lowcase(rule->name), "media", "supports", "layer", "container"))) continue;
+             // Otherwise: at-rule
+             switch(_id(lowcase(rule->name)))
+             {
+@@ -251,7 +260,7 @@ namespace litehtml
+                         new_media = std::make_shared<media_query_list_list>(media ? *media : media_query_list_list());
+                         new_media->add(mq_list);
+                     }
+-                    parse_raw_rules(css_parser::parse_stylesheet(std::move(rule->block.value), false), baseurl, doc,
++                    parse_raw_rules(parse_group_contents(std::move(rule->block.value)), baseurl, doc,
+                                     new_media, false, layer);
+                     import_allowed = false;
+                     break;
+@@ -268,7 +277,7 @@ namespace litehtml
+                     auto condition = normalize(rule->prelude, f_componentize);
+                     if(evaluate_supports_condition(condition, doc->container()).value_or(false))
+                     {
+-                        parse_raw_rules(css_parser::parse_stylesheet(std::move(rule->block.value), false), baseurl, doc,
++                        parse_raw_rules(parse_group_contents(std::move(rule->block.value)), baseurl, doc,
+                                         media, false, layer);
+                     }
+                     import_allowed = false;
+@@ -322,7 +331,7 @@ namespace litehtml
+                     if(auto query = parse_container_query(rule->prelude, doc, previous))
+                     {
+                         m_current_query = std::move(query);
+-                        parse_raw_rules(css_parser::parse_stylesheet(std::move(rule->block.value), false), baseurl,
++                        parse_raw_rules(parse_group_contents(std::move(rule->block.value)), baseurl,
+                                         doc, media, false, layer);
+                         m_current_query = std::move(previous);
+                         import_allowed = false;
+@@ -427,7 +436,7 @@ namespace litehtml
+             layer = find_or_create_layer(parent, name);
+         }
+ 
+-        parse_raw_rules(css_parser::parse_stylesheet(std::move(rule->block.value), false), baseurl, doc, media, false,
++        parse_raw_rules(parse_group_contents(std::move(rule->block.value)), baseurl, doc, media, false,
+                         layer);
+         import_allowed = false;
+     }
+@@ -477,8 +486,7 @@ namespace litehtml
+     }
+ 
+     // https://drafts.csswg.org/css-cascade-5/#at-import
+-    // `supports` is not supported
+-    // @import [ <url> | <string> ] [ layer | layer(<layer-name>) ]? <media-query-list>?
++    // @import [ <url> | <string> ] [ layer | layer(<layer-name>) ]? supports(...)? <media-query-list>?
+     bool css::parse_import_rule(const raw_rule::ptr& rule, const std::string& baseurl,
+                                 const std::shared_ptr<document>& doc, const media_query_list_list::ptr& media,
+                                 css_layer* layer)
+@@ -533,6 +541,16 @@ namespace litehtml
+         }
+ 
+         document_container* container = doc->container();
++        skip_whitespace(tokens, index);
++        const auto& condition = at(tokens, index);
++        if(condition.type == CV_FUNCTION && equal_i(condition.name(), "supports"))
++        {
++            auto supported = evaluate_supports_condition(condition.value, container, true);
++            if(!supported) return false;
++            if(!*supported) return true;
++            ++index;
++            skip_whitespace(tokens, index);
++        }
+         std::string         css_text;
+         std::string         css_baseurl = baseurl;
+         container->import_css(css_text, url, css_baseurl);
+@@ -554,26 +572,46 @@ namespace litehtml
+                                const std::shared_ptr<document>& doc, const media_query_list_list::ptr& media,
+                                css_layer* layer)
+     {
+-        // The prelude of the qualified rule is parsed as a <selector-list>. If this returns failure, the entire style
+-        // rule is invalid.
+-        auto list = parse_selector_list(rule->prelude, strict_mode, doc->mode());
+-        if(list.empty())
++        css_selector::vector list;
++        if(rule->type == raw_rule::declarations)
+         {
+-            css_parse_error("invalid selector");
+-            return false;
++            // A declaration run matches the parent *exactly*, including its
++            // pseudo-elements and the specificity of each individual selector.
++            if(!m_nesting) return false;
++            for(const auto& parent : m_nesting->parents) list.push_back(std::make_shared<css_selector>(*parent));
++        } else
++        {
++            list = m_nesting ? parse_nested_selector_list(rule->prelude, m_nesting->anchor, doc->mode())
++                             : parse_selector_list(rule->prelude, strict_mode, doc->mode());
++            if(list.empty()) return false;
++            for(const auto& sel : list)
++            {
++                sel->calc_specificity();
++                if(m_nesting && sel->m_match_cost > css_selector::max_nesting_cost) return false;
++            }
++            // Flat stylesheets stay on the original declaration-only path.
++            auto& body = rule->block.value;
++            if(std::any_of(body.begin(), body.end(), [](const css_token& t) { return t.type == CURLY_BLOCK; }))
++            {
++                const auto* previous = m_nesting;
++                nesting_context nested{list, nesting_anchor(list), previous ? previous->depth + 1 : 1};
++                if(nested.depth > 32) return false;
++                m_nesting = &nested;
++                parse_raw_rules(parse_style_contents(std::move(body)), baseurl, doc, media, false, layer);
++                m_nesting = previous;
++                return true;
++            }
+         }
+ 
+-        style::ptr style = std::make_shared<litehtml::style>(); // style block
+-        // The content of the qualified rule's block is parsed as a style block's contents.
+-        style->add(rule->block.value, baseurl, doc->container());
+-
++        auto declarations = std::make_shared<litehtml::style>();
++        declarations->add(rule->block.value, baseurl, doc->container());
++        if(declarations->empty()) return true;
+         for(const auto& sel : list)
+         {
+-            sel->m_style       = style;
++            sel->m_style       = declarations;
+             sel->m_media_query = media;
+             sel->m_container_query = m_current_query;
+             sel->m_layer       = layer;
+-            sel->calc_specificity();
+             add_selector(sel);
+         }
+         return true;

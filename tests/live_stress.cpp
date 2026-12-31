@@ -94,6 +94,103 @@ const char* kHtml = R"(<html><head><title>Live Start</title></head><body style="
   });
 </script></body></html>)";
 
+void offscreen_opacity() {
+    sbl::PageData data;
+    sbl::Reader view;
+    Dib dib(400,120);
+    view.resize(400,120);
+    std::string html = "<style>body{margin:0}main{height:240px}div{height:40px;opacity:.5;background:black}</style><main></main>";
+    for (int i = 0; i < 1000; ++i) html += "<div></div>";
+    CHECK(view.load_page(html, data, 16));
+    dib.paint(view,400,120);
+    CHECK(dib.at(20,115) == kWhite);
+    // Traversing invisible groups must not allocate a single before-image.
+    CHECK(view.peak_pixels_bytes() == 400u * 120 * 4);
+    view.scroll_to(240);
+    dib.paint(view,400,120);
+    CHECK(dib.at(20,15) == 0x7f7f7f && dib.at(20,115) == 0x7f7f7f);
+    CHECK(view.peak_pixels_bytes() <= kStripCap);
+}
+
+void underscore_elements() {
+    const auto doc = sbl::parse_document("<body><main>Before</main><script>0</script></body>");
+    sbl::Script script;
+    const auto up = script.start("https://live.test/", "", doc.nodes, {R"JS(
+        const probe = document.createElement('_'), nested = document.createElement('_Foo');
+        probe.setAttribute('data-foo', 'bar');
+        nested.textContent = 'Visible';
+        probe.appendChild(nested);
+        document.body.appendChild(probe);
+        if (probe.outerHTML === '<_ data-foo="bar"><_foo>Visible</_foo></_>' && probe.innerHTML === '<_foo>Visible</_foo>' &&
+            nested.tagName === '_FOO') document.title = 'preserved';
+    )JS"});
+    CHECK(up.title == "preserved");
+    sbl::PageData data;
+    sbl::Reader view;
+    view.resize(kSoftW, kSoftH);
+    CHECK(view.load_page(up.html, data, 16));
+    view.select_all();
+    const auto text = view.selection();
+    CHECK(text.find("Before") != text.npos && text.find("Visible") != text.npos);
+    CHECK(text.find("<_") == text.npos && text.find("data-sbl") == text.npos && text.find("data-foo") == text.npos);
+}
+
+void media_queries() {
+    const auto doc = sbl::parse_document("<body><script>0</script></body>");
+    sbl::PageData data;
+    sbl::Reader view;
+    view.resize(800, 400);
+    CHECK(view.load_page(doc.markup, data, 16));
+    sbl::Script script(std::make_shared<sbl::SiteData>(), {}, &view);
+    const auto up = script.start("https://live.test/", "", doc.nodes, {R"JS(
+        const wide = matchMedia('screen and (min-width: 45em)');
+        if (wide.media !== 'screen and (min-width: 45em)' || matchMedia('print').matches ||
+            matchMedia('screen and').media !== 'not all' || matchMedia('(min-width: 1px').matches ||
+            !matchMedia('print, (orientation: landscape)').matches || !matchMedia('').matches ||
+            matchMedia('(made-up: 1)').matches || matchMedia('('.repeat(50) + ')'.repeat(50)).matches)
+            throw Error('media');
+        function measure() { document.title = [wide.matches, matchMedia('(max-width: 650px)').matches].join('/'); }
+        window.onresize = measure;
+        measure();
+    )JS"}, {800,400,96});
+    CHECK(up.title == "true/false");
+    view.resize(600, 300);
+    CHECK(script.resize({600,300,96}).title == "false/true");
+}
+
+void layout_queries() {
+    const auto doc = sbl::parse_document(R"(<style>
+        body{margin:0;height:2500px} main{width:50%;height:30px;border:2px solid red;padding:3px;margin-left:14px}
+        aside{position:fixed;top:17px;left:10px} footer{display:none}
+        </style><main><span>Text</span></main><aside><div>Fixed</div></aside><footer></footer><script>0</script>)");
+    sbl::PageData data;
+    sbl::Reader view;
+    view.resize(800, 400);
+    CHECK(view.load_page(doc.markup, data, 16));
+    sbl::Script script(std::make_shared<sbl::SiteData>(), {}, &view);
+    auto up = script.start("https://live.test/", "", doc.nodes, {R"JS(
+        const main = document.querySelector('main');
+        function measure() {
+            const r = main.getBoundingClientRect();
+            const fixed = document.querySelector('aside div').getBoundingClientRect();
+            document.title = [r.x,r.y,r.left,r.top,r.right,r.bottom,r.width,r.height,fixed.top].join(',');
+        }
+        window.onresize = measure;
+        addEventListener('DOMContentLoaded', measure);
+        window.onload = () => {
+            if (document.querySelector('span').getBoundingClientRect().width <= 0 ||
+                document.querySelector('footer').getBoundingClientRect().height !== 0 ||
+                document.createElement('div').getBoundingClientRect().right !== 0) document.title = 'bad boxes';
+        };
+        setTimeout(() => { main.remove(); document.title = String(main.getBoundingClientRect().width); }, 0);
+    )JS"}, {800,400,96});
+    CHECK(up.title == "14,0,14,0,424,40,410,40,17");
+    view.resize(600, 300);
+    view.scroll_to(90);
+    CHECK(script.resize({600,300,96}).title == "14,-90,14,-90,324,-50,310,40,17");
+    CHECK(script.tick().title == "0");
+}
+
 void page(Dib& dib) {
     sbl::PageData data;
     sbl::Reader view;
@@ -134,6 +231,10 @@ void page(Dib& dib) {
 int main()
 {
     CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
+    offscreen_opacity();
+    underscore_elements();
+    media_queries();
+    layout_queries();
     Dib dib(kBigW, kBigH);
     std::printf("live_stress: caller test DIB %zu bytes excluded from browser figures\n",
                 static_cast<std::size_t>(kBigW) * kBigH * 4u);
@@ -142,6 +243,18 @@ int main()
     for (int i = 1; i <= kRounds; ++i) {
         page(dib);
         if (i % 30 == 0) { char tag[16]; std::snprintf(tag, sizeof tag, "round %d", i); judge(tag, base); }
+    }
+    const char* translucent = "<style>body{margin:0}div{opacity:.5;height:2160px}</style>"
+                              "<div><div style='background:black'></div></div>";
+    {
+        sbl::PageData data;
+        sbl::Reader view;
+        view.resize(250, 100);
+        CHECK(view.load_page(translucent, data, 16));
+        dib.paint(view, 250, 100);
+        CHECK(dib.at(12, 88) == 0xbfbfbf);
+        // Both before-images are live at the same time as the 100,000-byte DIB.
+        CHECK(view.peak_pixels_bytes() >= 300'000 && view.peak_pixels_bytes() <= kStripCap);
     }
     {
         sbl::PageData big;
@@ -171,7 +284,23 @@ int main()
         CHECK(printer.load_page(html, big, 16) && printer.print_sheet(dib.dc, 0, 900, 1200));
         const auto combined = big.pixel_bytes + strip + printer.peak_pixels_bytes();
         std::printf("Display and print: %zu pixel bytes, including %zu print strip bytes\n", combined, printer.peak_pixels_bytes());
-        CHECK(printer.peak_pixels_bytes() > 0 && combined < 10'000'000);
+        CHECK(printer.peak_pixels_bytes() > 0 && printer.peak_pixels_bytes() <= 524'288 && combined <= 9'572'864);
+        // Reusing a previously full strip must still leave room for group opacity.
+        CHECK(view.load_page(translucent, big, 16));
+        view.paint(dib.dc, {0, 540, kBigW, 551});
+        GdiFlush();
+        CHECK(dib.at(1800, 550) == 0xbfbfbf && dib.at(1800, 551) == kWhite);
+        dib.paint(view, kBigW, kBigH);
+        for (int y : {0, 11, 67, 1234, 2159}) CHECK(dib.at(kBigW-1, y) == 0xbfbfbf);
+        CHECK(printer.load_page(translucent, big, 16));
+        PatBlt(dib.dc, 0, 0, 900, 1200, BLACKNESS);
+        CHECK(printer.print_sheet(dib.dc, 0, 900, 1200));
+        GdiFlush();
+        for (int y : {1, 47, 145, 1199}) CHECK(dib.at(440, y) == 0xbfbfbf);
+        const auto peak = big.pixel_bytes + view.peak_pixels_bytes() + printer.peak_pixels_bytes();
+        std::printf("Nested opacity: display %zu, print %zu, total %zu bytes including images\n",
+                    view.peak_pixels_bytes(), printer.peak_pixels_bytes(), peak);
+        CHECK(view.peak_pixels_bytes() <= kStripCap && printer.peak_pixels_bytes() <= 524'288 && peak <= 9'572'864);
     }
     CoUninitialize();
     std::printf("live_stress: pass\n");

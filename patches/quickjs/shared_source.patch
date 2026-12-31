@@ -1,0 +1,168 @@
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -854,6 +854,21 @@
+     JS_FUNC_ASYNC_GENERATOR = (JS_FUNC_GENERATOR | JS_FUNC_ASYNC),
+ } JSFunctionKindEnum;
+ 
++/* An outer function and its nested closures can keep one immutable copy of
++   their source. Never retain a pointer into the caller's eval input. */
++typedef struct JSFunctionSource {
++    int refs, len;
++    char text[];
++} JSFunctionSource;
++
++static void release_function_source(JSRuntime *rt, JSFunctionSource *owner, char *text)
++{
++    if (!owner)
++        js_free_rt(rt, text);
++    else if (--owner->refs == 0)
++        js_free_rt(rt, owner);
++}
++
+ typedef struct JSFunctionBytecode {
+     JSGCObjectHeader header; /* must come first */
+     uint8_t is_strict_mode : 1;
+@@ -890,6 +905,7 @@
+     int pc2line_len;
+     uint8_t *pc2line_buf;
+     char *source;
++    JSFunctionSource *source_owner;
+ } JSFunctionBytecode;
+ 
+ typedef struct JSBoundFunction {
+@@ -7555,7 +7571,10 @@
+         hp->js_func_code_size += b->byte_code_len;
+     }
+     memory_used_count++;
+-    js_func_size += b->source_len + 1;
++    if (b->source_owner)
++        js_func_size += (sizeof(JSFunctionSource) + b->source_owner->len + 1) / b->source_owner->refs;
++    else
++        js_func_size += b->source_len + 1;
+     if (b->pc2line_len) {
+         memory_used_count++;
+         hp->js_func_pc2line_count += 1;
+@@ -22392,6 +22411,8 @@
+     int col_num;
+     DynBuf pc2line;
+ 
++    const char *source_start; /* borrowed during parsing only */
++    JSFunctionSource *source_owner;
+     char *source;  /* raw source, utf-8 encoded */
+     int source_len;
+ 
+@@ -25982,11 +26003,8 @@
+     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
+ 
+     /* store the class source code in the constructor. */
+-    js_free(ctx, ctor_fd->source);
+     ctor_fd->source_len = s->buf_ptr - class_start_ptr;
+-    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
+-    if (!ctor_fd->source)
+-        goto fail;
++    ctor_fd->source_start = (const char *)class_start_ptr;
+ 
+     /* consume the '}' */
+     if (next_token(s))
+@@ -33173,7 +33191,7 @@
+     JS_FreeAtom(ctx, fd->filename);
+     dbuf_free(&fd->pc2line);
+ 
+-    js_free(ctx, fd->source);
++    release_function_source(ctx->rt, fd->source_owner, fd->source);
+ 
+     if (fd->parent) {
+         /* remove in parent list */
+@@ -37015,6 +37033,42 @@
+     return 0;
+ }
+ 
++/* Called before compiling children. A closure can outlive its parent, even
++   if compilation fails later. Keep just the source, never the parent's other
++   constants. Debug dumps need terminated strings. Other consumers use lengths. */
++static int retain_function_source(JSContext *ctx, JSFunctionDef *fd)
++{
++    JSFunctionDef *parent = fd->parent;
++    JSFunctionSource *owner;
++    if (!fd->source_start)
++        return 0;
++    if (fd->source_len < 0) {
++        JS_ThrowOutOfMemory(ctx);
++        return -1;
++    }
++    if (parent && parent->source_owner && fd->source_start >= parent->source_start &&
++        fd->source_start + fd->source_len <= parent->source_start + parent->source_len) {
++        fd->source_owner = parent->source_owner;
++        fd->source_owner->refs++;
++        fd->source = parent->source + (fd->source_start - parent->source_start);
++        return 0;
++    }
++    if (list_empty(&fd->child_list) || ctx->rt->dump_flags) {
++        fd->source = js_strndup(ctx, fd->source_start, fd->source_len);
++        return fd->source ? 0 : -1;
++    }
++    owner = js_malloc(ctx, sizeof(*owner) + (size_t)fd->source_len + 1);
++    if (!owner)
++        return -1;
++    owner->refs = 1;
++    owner->len = fd->source_len;
++    memcpy(owner->text, fd->source_start, fd->source_len);
++    owner->text[fd->source_len] = '\0';
++    fd->source_owner = owner;
++    fd->source = owner->text;
++    return 0;
++}
++
+ /* create a function object from a function definition. The function
+    definition is freed. All the child functions are also created. It
+    must be done this way to resolve all the variables. */
+@@ -37067,6 +37121,9 @@
+         if (add_module_variables(ctx, fd))
+             goto fail;
+     }
++
++    if (retain_function_source(ctx, fd))
++        goto fail;
+ 
+     /* first create all the child functions */
+     list_for_each_safe(el, el1, &fd->child_list) {
+@@ -37174,6 +37231,7 @@
+         b->pc2line_buf = fd->pc2line.buf;
+     b->pc2line_len = fd->pc2line.size;
+     b->source = fd->source;
++    b->source_owner = fd->source_owner;
+     b->source_len = fd->source_len;
+ 
+     if (fd->scopes != fd->def_scope_array)
+@@ -37247,7 +37305,7 @@
+     JS_FreeAtomRT(rt, b->func_name);
+     JS_FreeAtomRT(rt, b->filename);
+     js_free_rt(rt, b->pc2line_buf);
+-    js_free_rt(rt, b->source);
++    release_function_source(rt, b->source_owner, b->source);
+ 
+     remove_gc_object(&b->header);
+     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
+@@ -37847,9 +37905,7 @@
+             /* the end of the function source code is after the last
+                 token of the function source stored into s->last_ptr */
+             fd->source_len = s->last_ptr - ptr;
+-            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
+-            if (!fd->source)
+-                goto fail;
++            fd->source_start = (const char *)ptr;
+ 
+             goto done;
+         }
+@@ -37885,9 +37941,7 @@
+ 
+         /* save the function source code */
+         fd->source_len = s->buf_ptr - ptr;
+-        fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
+-        if (!fd->source)
+-            goto fail;
++        fd->source_start = (const char *)ptr;
+ 
+         if (next_token(s)) {
+             /* consume the '}' */

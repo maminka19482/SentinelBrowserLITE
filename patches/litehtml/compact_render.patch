@@ -1,0 +1,738 @@
+diff --git a/include/litehtml/line_box.h b/include/litehtml/line_box.h
+index 323264e..94da290 100644
+--- a/include/litehtml/line_box.h
++++ b/include/litehtml/line_box.h
+@@ -164,7 +164,7 @@ namespace litehtml
+         pixel_t           m_right;
+         pixel_t           m_height;
+         pixel_t           m_width;
+-        css_line_height_t m_default_line_height;
++        pixel_t           m_default_line_height;
+         font_metrics      m_font_metrics;
+         pixel_t           m_baseline;
+         text_align        m_text_align;
+@@ -174,8 +174,6 @@ namespace litehtml
+ 
+         std::vector<line_box_item>     m_items;
+         std::vector<inline_box_record> m_inline_boxes;
+-        // Nested vertical-align contexts of finish(); kept so repeated lines do not allocate.
+-        std::vector<va_context> m_contexts;
+ 
+       public:
+         line_box(pixel_t top, pixel_t left, pixel_t right, const css_line_height_t& line_height, const font_metrics& fm,
+@@ -185,7 +183,7 @@ namespace litehtml
+             m_right(right),
+             m_height(0),
+             m_width(0),
+-            m_default_line_height(line_height),
++            m_default_line_height(line_height.computed_value),
+             m_font_metrics(fm),
+             m_baseline(0),
+             m_text_align(align),
+@@ -203,7 +201,7 @@ namespace litehtml
+             m_right               = right;
+             m_height              = 0_px;
+             m_width               = 0_px;
+-            m_default_line_height = line_height;
++            m_default_line_height = line_height.computed_value;
+             m_font_metrics        = fm;
+             m_baseline            = 0_px;
+             m_text_align          = align;
+diff --git a/include/litehtml/render_inline_context.h b/include/litehtml/render_inline_context.h
+index 509e20d..f9b838c 100644
+--- a/include/litehtml/render_inline_context.h
++++ b/include/litehtml/render_inline_context.h
+@@ -40,8 +40,9 @@ namespace litehtml
+         template <class Callback> void for_each_inline_impl(Callback&& callback, bool const_process) const;
+ 
+         std::vector<litehtml::line_box> m_line_boxes;
+-        // Line boxes recycled from a previous layout pass, so their item storage is reused.
+-        std::vector<litehtml::line_box> m_line_pool;
++        // During layout the active lines are a prefix of the previous pass's storage.
++        size_t m_line_count = 0;
++        line_box& last_line() { return m_line_boxes[m_line_count - 1]; }
+         pixel_t                         m_max_line_width;
+ 
+         void    calc_intrinsic_size() override;
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 3ebde9c..d4bdbde 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -2,7 +2,7 @@
+ #define LITEHTML_RENDER_ITEM_H
+ 
+ #include <memory>
+-#include <list>
++#include <vector>
+ #include <unordered_map>
+ #include <optional>
+ #include <tuple>
+@@ -62,36 +62,54 @@ namespace litehtml
+       protected:
+         std::shared_ptr<element>                  m_element;
+         std::weak_ptr<render_item>                m_parent;
+-        std::list<std::shared_ptr<render_item>>   m_children;
+-        std::vector<std::shared_ptr<render_item>> m_stacking_contexts;
+-        std::weak_ptr<render_item>                m_stacking_context;
+-        // Rebuilt with stacking membership; includes fixed descendants outside this box's bounds.
+-        bool                         m_has_stacked_descendants = false;
++        std::vector<std::shared_ptr<render_item>> m_children;
++
++        // Keep stacking membership off the common, unpositioned path.
++        struct stacking_data
++        {
++            std::vector<std::shared_ptr<render_item>> children;
++            std::weak_ptr<render_item>                owner;
++        };
++        std::unique_ptr<stacking_data> m_stacking;
++        stacking_data& stacking()
++        {
++            if(!m_stacking) m_stacking = std::make_unique<stacking_data>();
++            return *m_stacking;
++        }
++        std::shared_ptr<render_item> stacking_owner() const
++        {
++            return m_stacking ? m_stacking->owner.lock() : nullptr;
++        }
+         std::shared_ptr<scroll_view> m_scroll_view;
+ 
+         // Border boxes the box is painted in when it is split across columns.
+-        position::vector m_fragment_boxes;
++        std::unique_ptr<position::vector> m_fragment_boxes;
+ 
+         margins m_margins;
+         margins m_padding;
+         margins m_borders;
+         // The borders the box is laid out with; the collapsed ones while the table renders a cell.
+-        bool                   m_borders_overridden = false;
+         std::unique_ptr<borders> m_paint_borders;
+         position               m_pos;
+         // Applied only after layout; removed before any subsequent layout pass.
+         size m_translation;
+-        // Arguments of the last render(): the item can be laid out again in place without the
+-        // parent once its own box is known to be definite.
+-        containing_block_context m_cb_context;
+-        position                 m_render_origin;
+-        bool                     m_outer_floats = false;
++        // Only containers eligible for independent relayout need to retain their inputs.
++        struct relayout_inputs
++        {
++            containing_block_context context;
++            position                 origin;
++            bool                     outer_floats;
++        };
++        std::unique_ptr<relayout_inputs> m_relayout;
+         size                     m_intrinsic_min_size;
+         size                     m_intrinsic_max_size;
+         pixel_t                  m_intrinsic_content_min_width = 0_px;
+         pixel_t                  m_intrinsic_content_max_width = 0_px;
+         pixel_t                  m_intrinsic_content_height    = 0_px;
+         position                 m_bounds; // bounding box of the element
++        // Rebuilt with stacking membership, including fixed descendants outside this box.
++        bool                     m_has_stacked_descendants      = false;
++        bool                     m_borders_overridden           = false;
+         bool                     m_skip                         = false;
+         bool                     m_height_dependent             = false;
+         uint64_t                 m_height_dependency_generation = 0;
+@@ -247,19 +265,21 @@ namespace litehtml
+ 
+         const containing_block_context& cb_context() const
+         {
+-            return m_cb_context;
++            static const containing_block_context empty;
++            return m_relayout ? m_relayout->context : empty;
+         }
+ 
+         const position& render_origin() const
+         {
+-            return m_render_origin;
++            static const position empty;
++            return m_relayout ? m_relayout->origin : empty;
+         }
+ 
+         // The formatting context this item was laid out in had floats, so it cannot be laid out
+         // again with a fresh context without changing where its content flows.
+         bool has_outer_floats() const
+         {
+-            return m_outer_floats;
++            return m_relayout && m_relayout->outer_floats;
+         }
+ 
+         // Called before descendants are changed outside of the item's render().
+@@ -305,12 +325,12 @@ namespace litehtml
+                    m_scroll_view->is_v_scrollable(dy);
+         }
+ 
+-        std::list<std::shared_ptr<render_item>>& children()
++        std::vector<std::shared_ptr<render_item>>& children()
+         {
+             return m_children;
+         }
+ 
+-        const std::list<std::shared_ptr<render_item>>& children() const
++        const std::vector<std::shared_ptr<render_item>>& children() const
+         {
+             return m_children;
+         }
+@@ -889,15 +909,18 @@ namespace litehtml
+         // box is not fragmented.
+         const position::vector& fragment_boxes() const
+         {
+-            return m_fragment_boxes;
++            static const position::vector empty;
++            return m_fragment_boxes ? *m_fragment_boxes : empty;
+         }
+         void set_fragment_boxes(position::vector boxes)
+         {
+-            m_fragment_boxes = std::move(boxes);
++            if(boxes.empty()) clear_fragment_boxes();
++            else if(m_fragment_boxes) *m_fragment_boxes = std::move(boxes);
++            else m_fragment_boxes = std::make_unique<position::vector>(std::move(boxes));
+         }
+         void clear_fragment_boxes()
+         {
+-            m_fragment_boxes.clear();
++            m_fragment_boxes.reset();
+         }
+         // The column rules of a multi-column container: the left border box of every rule,
+         // relative to pos(). nullptr when the box has no rules.
+@@ -918,7 +941,7 @@ namespace litehtml
+         // Whether this element is a stacked child of a stacking context.
+         bool is_stacked_member() const
+         {
+-            return !m_stacking_context.expired();
++            return m_stacking && !m_stacking->owner.expired();
+         }
+         // Calculate the bounding box of the element, including its children.
+         void calc_bounds();
+diff --git a/include/litehtml/render_text.h b/include/litehtml/render_text.h
+index 0c127bb..15a3afb 100644
+--- a/include/litehtml/render_text.h
++++ b/include/litehtml/render_text.h
+@@ -1,26 +1,34 @@
+ #ifndef LITEHTML_RENDER_TEXT_H
+ #define LITEHTML_RENDER_TEXT_H
+ 
+-#include "render_inline.h"
++#include "render_item.h"
+ 
+ namespace litehtml
+ {
+-    class render_text : public render_item_inline
++    class render_text : public render_item
+     {
+       protected:
+         void calc_intrinsic_size() override;
+ 
+       public:
+         explicit render_text(std::shared_ptr<element> src_el) :
+-            render_item_inline(std::move(src_el))
++            render_item(std::move(src_el))
+         {
+         }
+ 
+-        bool for_inline_boxes([[maybe_unused]] const std::function<bool(const position& box, bool first, bool last)>&
+-                                  process) const override
++        // Text occupies m_pos directly. Its parent inline owns the per-line rectangles.
++        pixel_t get_first_baseline() override
+         {
+-            return false;
++            const auto& fm = css().get_font_metrics();
++            return fm.height - fm.base_line();
+         }
++        pixel_t get_last_baseline() override { return get_first_baseline(); }
++        std::shared_ptr<render_item> clone() override
++        {
++            return std::make_shared<render_text>(src_el());
++        }
++        // Text hit testing uses m_pos and returns the enclosing element.
++        bool is_point_inside(pixel_t, pixel_t) const override { return false; }
+     };
+ } // namespace litehtml
+ 
+diff --git a/src/line_box.cpp b/src/line_box.cpp
+index ddcf23c..05b1641 100644
+--- a/src/line_box.cpp
++++ b/src/line_box.cpp
+@@ -298,7 +298,7 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+ 
+     if(is_empty())
+     {
+-        m_height   = m_default_line_height.computed_value;
++        m_height   = m_default_line_height;
+         m_baseline = m_font_metrics.base_line();
+         return ret_items;
+     }
+@@ -338,14 +338,13 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+     float cixx    = 0.0f;
+ 
+     va_context current_context;
+-    // The line box is reused from the pool, so the context storage is too.
+-    auto& contexts = m_contexts;
+-    contexts.clear();
++    // Nested vertical-align contexts are only needed while finishing this line.
++    std::vector<va_context> contexts;
+ 
+     current_context.baseline    = 0;
+     current_context.fm          = m_font_metrics;
+     current_context.start_item  = std::nullopt;
+-    current_context.line_height = m_default_line_height.computed_value;
++    current_context.line_height = m_default_line_height;
+ 
+     m_min_width = 0_px;
+ 
+@@ -388,7 +387,7 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+     // In standards mode every non-empty line includes the block strut, atomic-only lines too.
+     if(m_mode == no_quirks_mode && !m_items.empty())
+     {
+-        const pixel_t half_leading = (m_default_line_height.computed_value - m_font_metrics.height) / 2_px;
++        const pixel_t half_leading = (m_default_line_height - m_font_metrics.height) / 2_px;
+         line_max_height.add_item(-m_font_metrics.ascent - half_leading, m_font_metrics.base_line() + half_leading);
+     }
+ 
+diff --git a/src/render_block.cpp b/src/render_block.cpp
+index ddb5a13..1655b79 100644
+--- a/src/render_block.cpp
++++ b/src/render_block.cpp
+@@ -169,14 +169,14 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_block::init()
+             new_children.push_back(anon_ri);
+             anon_ri->parent(ret);
+         }
+-        ret->children() = new_children;
++        ret->children() = std::move(new_children);
+     }
+ 
+     if(!ret)
+     {
+         ret = std::make_shared<render_item_inline_context>(src_el());
+         ret->parent(parent());
+-        ret->children() = children();
++        ret->children() = std::move(children());
+         for(const auto& el : ret->children())
+         {
+             el->parent(ret);
+diff --git a/src/render_flex.cpp b/src/render_flex.cpp
+index 3dac815..cddce17 100644
+--- a/src/render_flex.cpp
++++ b/src/render_flex.cpp
+@@ -590,7 +590,7 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_flex::init()
+         }
+     }
+     convert_inlines();
+-    children() = new_children;
++    children() = std::move(new_children);
+ 
+     src_el()->add_render(shared_from_this());
+ 
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index ccf942a..19d4e4e 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -126,12 +126,8 @@ litehtml::pixel_t litehtml::render_item_inline_context::_render_content(pixel_t
+                                                                         const containing_block_context& self_size,
+                                                                         formatting_context*             fmt_ctx)
+ {
+-    // Keep the previous pass's line boxes for their item storage instead of destroying them.
+-    for(auto& line : m_line_boxes)
+-    {
+-        m_line_pool.push_back(std::move(line));
+-    }
+-    m_line_boxes.clear();
++    // Reuse each previous line in place, including its item capacity.
++    m_line_count = 0;
+     m_max_line_width = 0;
+ 
+     for_each_inline_impl(
+@@ -162,6 +158,7 @@ litehtml::pixel_t litehtml::render_item_inline_context::_render_content(pixel_t
+         /*const_process=*/false);
+ 
+     finish_last_box(true, self_size);
++    m_line_boxes.erase(m_line_boxes.begin() + m_line_count, m_line_boxes.end());
+ 
+     m_pos.width = self_size.render_width;
+     if(!m_line_boxes.empty())
+@@ -191,9 +188,9 @@ litehtml::pixel_t litehtml::render_item_inline_context::_render_content(pixel_t
+ void litehtml::render_item_inline_context::fix_line_width(element_float flt, const containing_block_context& self_size,
+                                                           formatting_context* fmt_ctx)
+ {
+-    if(!m_line_boxes.empty())
++    if(m_line_count != 0)
+     {
+-        auto el_front = m_line_boxes.back().get_first_text_part();
++        auto el_front = last_line().get_first_text_part();
+ 
+         std::vector<std::shared_ptr<render_item>> els;
+         bool                                      was_cleared = false;
+@@ -214,9 +211,8 @@ void litehtml::render_item_inline_context::fix_line_width(element_float flt, con
+ 
+         if(!was_cleared)
+         {
+-            auto items = std::move(m_line_boxes.back().items());
+-            m_line_pool.push_back(std::move(m_line_boxes.back()));
+-            m_line_boxes.pop_back();
++            auto items = std::move(last_line().items());
++            --m_line_count;
+ 
+             for(auto& item : items)
+             {
+@@ -225,13 +221,13 @@ void litehtml::render_item_inline_context::fix_line_width(element_float flt, con
+         } else
+         {
+             pixel_t line_top = 0_px;
+-            line_top         = m_line_boxes.back().top();
++            line_top         = last_line().top();
+ 
+             pixel_t line_left  = 0_px;
+             pixel_t line_right = self_size.render_width;
+             fmt_ctx->get_line_left_right(line_top, self_size.render_width, line_left, line_right);
+ 
+-            if(m_line_boxes.size() == 1)
++            if(m_line_count == 1)
+             {
+                 if(src_el()->css().get_list_style_position() == list_style_position_inside)
+                 {
+@@ -246,7 +242,7 @@ void litehtml::render_item_inline_context::fix_line_width(element_float flt, con
+                 }
+             }
+ 
+-            auto items = m_line_boxes.back().new_width(line_left, line_right);
++            auto items = last_line().new_width(line_left, line_right);
+             for(auto& item : items)
+             {
+                 place_inline(std::move(item), self_size, fmt_ctx);
+@@ -260,17 +256,17 @@ std::vector<litehtml::line_box_item> litehtml::render_item_inline_context::finis
+ {
+     std::vector<line_box_item> ret;
+ 
+-    if(!m_line_boxes.empty())
++    if(m_line_count != 0)
+     {
+-        ret = m_line_boxes.back().finish(end_of_render, self_size);
++        ret = last_line().finish(end_of_render, self_size);
+ 
+-        if(m_line_boxes.back().is_empty() && end_of_render)
++        if(last_line().is_empty() && end_of_render)
+         {
+             // remove the last empty line
+-            m_line_boxes.pop_back();
++            --m_line_count;
+         } else
+         {
+-            m_max_line_width = std::max(m_max_line_width, m_line_boxes.back().min_width());
++            m_max_line_width = std::max(m_max_line_width, last_line().min_width());
+         }
+     }
+     return ret;
+@@ -282,15 +278,15 @@ litehtml::pixel_t litehtml::render_item_inline_context::new_box(const line_box_i
+ {
+     auto    items    = finish_last_box(false, self_size);
+     pixel_t line_top = 0_px;
+-    if(!m_line_boxes.empty())
++    if(m_line_count != 0)
+     {
+-        line_top = m_line_boxes.back().bottom();
++        line_top = last_line().bottom();
+     }
+     line_top = fmt_ctx->get_cleared_top(el.get_el(), line_top);
+ 
+     pixel_t first_line_margin = 0_px;
+     pixel_t text_indent       = 0_px;
+-    if(m_line_boxes.empty())
++    if(m_line_count == 0)
+     {
+         if(src_el()->css().get_list_style_position() == list_style_position_inside)
+         {
+@@ -312,26 +308,25 @@ litehtml::pixel_t litehtml::render_item_inline_context::new_box(const line_box_i
+     el_pos.el_pos.width    += text_indent + first_line_margin;
+     auto new_pos            = fmt_ctx->place_to_left(el_pos);
+ 
+-    if(m_line_pool.empty())
++    if(m_line_count == m_line_boxes.size())
+     {
+         m_line_boxes.emplace_back(new_pos.top, new_pos.left + first_line_margin + text_indent,
+                                   new_pos.left + new_pos.width, css().line_height(), css().get_font_metrics(),
+                                   css().get_text_align(), src_el()->get_document()->mode());
+     } else
+     {
+-        line_box& line = m_line_pool.back();
++        line_box& line = m_line_boxes[m_line_count];
+         line.reset(new_pos.top, new_pos.left + first_line_margin + text_indent, new_pos.left + new_pos.width,
+                    css().line_height(), css().get_font_metrics(), css().get_text_align(),
+                    src_el()->get_document()->mode());
+-        m_line_boxes.push_back(std::move(line));
+-        m_line_pool.pop_back();
+     }
++    ++m_line_count;
+ 
+     // Add items returned by finish_last_box function into the new line
+-    m_line_boxes.back().items().reserve(items.size() + 1);
++    last_line().items().reserve(items.size() + 1);
+     for(auto& it : items)
+     {
+-        m_line_boxes.back().add_item(std::move(it));
++        last_line().add_item(std::move(it));
+     }
+ 
+     return new_pos.top;
+@@ -348,9 +343,9 @@ void litehtml::render_item_inline_context::place_inline(line_box_item item, cons
+     if(item.get_el()->src_el()->is_float())
+     {
+         pixel_t line_top = 0_px;
+-        if(!m_line_boxes.empty())
++        if(m_line_count != 0)
+         {
+-            line_top = m_line_boxes.back().top();
++            line_top = last_line().top();
+         }
+         auto rw          = place_float(item.get_el(), line_top, self_size, fmt_ctx);
+         m_max_line_width = std::max(m_max_line_width, rw);
+@@ -382,9 +377,9 @@ void litehtml::render_item_inline_context::place_inline(line_box_item item, cons
+ 
+     bool add_box = true;
+ 
+-    if(!m_line_boxes.empty())
++    if(m_line_count != 0)
+     {
+-        if(m_line_boxes.back().can_hold(item, src_el()->css().get_white_space()))
++        if(last_line().can_hold(item, src_el()->css().get_white_space()))
+         {
+             add_box = false;
+         }
+@@ -396,21 +391,21 @@ void litehtml::render_item_inline_context::place_inline(line_box_item item, cons
+ 
+     if(!item.get_el()->src_el()->is_inline())
+     {
+-        if(m_line_boxes.size() == 1)
++        if(m_line_count == 1)
+         {
+             if(collapse_top_margin())
+             {
+                 pixel_t shift = item.get_el()->margin_top();
+                 if(shift >= 0_px)
+                 {
+-                    m_line_boxes.back().y_shift(-shift);
++                    last_line().y_shift(-shift);
+                 }
+             }
+         } else
+         {
+             pixel_t shift = 0_px;
+ 
+-            pixel_t prev_margin = m_line_boxes[m_line_boxes.size() - 2].bottom_margin();
++            pixel_t prev_margin = m_line_boxes[m_line_count - 2].bottom_margin();
+ 
+             if(prev_margin > item.get_el()->margin_top())
+             {
+@@ -421,12 +416,12 @@ void litehtml::render_item_inline_context::place_inline(line_box_item item, cons
+             }
+             if(shift >= 0_px)
+             {
+-                m_line_boxes.back().y_shift(-shift);
++                last_line().y_shift(-shift);
+             }
+         }
+     }
+ 
+-    m_line_boxes.back().add_item(std::move(item));
++    last_line().add_item(std::move(item));
+ }
+ 
+ void litehtml::render_item_inline_context::apply_vertical_align(vertical_align va, pixel_t baseline_shift)
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 6c5324f..8cde386 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -480,10 +480,17 @@ litehtml::pixel_t litehtml::render_item::render(pixel_t x, pixel_t y,
+                                                 const containing_block_context& containing_block_size,
+                                                 formatting_context* fmt_ctx, bool second_pass)
+ {
+-    // Remember the inputs so the item can be laid out again in place after a style change.
+-    m_cb_context    = containing_block_size;
+-    m_render_origin = position(x, y, 0_px, 0_px);
+-    m_outer_floats  = fmt_ctx && fmt_ctx->has_floats();
++    // A style change can only be contained by a definite-size ancestor. Flex and grid
++    // items depend on their parent, and the document always lays out the root in full.
++    // A subtree relayout may pass m_relayout->context itself as the input.
++    if(m_relayout || (!m_children.empty() && !css().get_width().is_predefined() && !css().get_height().is_predefined() &&
++                      !is_root() && !is_flex_item() && !is_grid_item()))
++    {
++        if(!m_relayout) m_relayout = std::make_unique<relayout_inputs>();
++        m_relayout->context      = containing_block_size;
++        m_relayout->origin       = position(x, y, 0_px, 0_px);
++        m_relayout->outer_floats = fmt_ctx && fmt_ctx->has_floats();
++    }
+ 
+     if(src_el()->is_block_formatting_context() || (fmt_ctx == nullptr))
+     {
+@@ -664,6 +671,7 @@ std::optional<litehtml::pixel_t> litehtml::render_item::get_first_in_flow_baseli
+ 
+ bool litehtml::render_item::has_definite_size() const
+ {
++    if(!m_relayout) return false;
+     const auto& style = css();
+     if(style.get_width().is_intrinsic_sizing() || style.get_height().is_intrinsic_sizing())
+     {
+@@ -675,14 +683,14 @@ bool litehtml::render_item::has_definite_size() const
+     {
+         return false;
+     }
+-    const containing_block_context self_size = calculate_containing_block_context(m_cb_context);
++    const containing_block_context self_size = calculate_containing_block_context(m_relayout->context);
+     const auto                     definite  = [](const containing_block_context::typed_pixel& value,
+                                                   const containing_block_context::typed_pixel& base) {
+         return value.type == containing_block_context::cbc_value_type_absolute ||
+                (value.type == containing_block_context::cbc_value_type_percentage &&
+                 base.type == containing_block_context::cbc_value_type_absolute);
+     };
+-    return definite(self_size.width, m_cb_context.width) && definite(self_size.height, m_cb_context.height);
++    return definite(self_size.width, m_relayout->context.width) && definite(self_size.height, m_relayout->context.height);
+ }
+ 
+ void litehtml::render_item::calc_outlines(pixel_t parent_width)
+@@ -906,10 +914,13 @@ void litehtml::render_item::reset_translations()
+ {
+     m_pos.x -= m_translation.width;
+     m_pos.y -= m_translation.height;
+-    for(auto& fragment : m_fragment_boxes)
++    if(m_fragment_boxes)
+     {
+-        fragment.x -= m_translation.width;
+-        fragment.y -= m_translation.height;
++        for(auto& fragment : *m_fragment_boxes)
++        {
++            fragment.x -= m_translation.width;
++            fragment.y -= m_translation.height;
++        }
+     }
+     m_translation = {};
+     for(const auto& child : m_children)
+@@ -930,10 +941,13 @@ void litehtml::render_item::apply_translation()
+         }
+         m_pos.x += m_translation.width;
+         m_pos.y += m_translation.height;
+-        for(auto& fragment : m_fragment_boxes)
++        if(m_fragment_boxes)
+         {
+-            fragment.x += m_translation.width;
+-            fragment.y += m_translation.height;
++            for(auto& fragment : *m_fragment_boxes)
++            {
++                fragment.x += m_translation.width;
++                fragment.y += m_translation.height;
++            }
+         }
+     }
+ }
+@@ -957,7 +971,7 @@ void litehtml::render_item::render_positioned_children(render_item&
+                                                        const std::shared_ptr<render_item>& stacking_parent,
+                                                        const position& view_port, render_type rt)
+ {
+-    m_stacking_contexts.clear();
++    if(m_stacking) m_stacking->children.clear();
+     m_has_stacked_descendants = false;
+ 
+     for(auto& el : m_children)
+@@ -988,11 +1002,11 @@ void litehtml::render_item::render_positioned_children(render_item&
+         const bool stacked         = el->src_el()->is_positioned() || creates_context;
+         if(stacked)
+         {
+-            stacking_parent->m_stacking_contexts.push_back(el);
+-            el->m_stacking_context = stacking_parent;
+-        } else
++            stacking_parent->stacking().children.push_back(el);
++            el->stacking().owner = stacking_parent;
++        } else if(el->m_stacking)
+         {
+-            el->m_stacking_context.reset();
++            el->m_stacking->owner.reset();
+         }
+ 
+         el->render_positioned_children(el_position == element_position_static && !el->establishes_positioning_context() ? containing_block
+@@ -1883,9 +1897,9 @@ void litehtml::render_item::draw_stacking_context(uint_ptr hdc, pixel_t x, pixel
+     }
+ 
+     std::map<int, bool> z_indexes;
+-    if(with_positioned)
++    if(with_positioned && m_stacking)
+     {
+-        for(const auto& idx : m_stacking_contexts)
++        for(const auto& idx : m_stacking->children)
+         {
+             z_indexes[idx->stacking_z_index()];
+         }
+@@ -2043,7 +2057,7 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+             case draw_positioned:
+                 {
+                     const bool creates_context = el->creates_stacking_context();
+-                    auto       owner           = el->m_stacking_context.lock();
++                    auto       owner           = el->stacking_owner();
+                     if(owner.get() == stacking_context)
+                     {
+                         if(el->stacking_z_index() == zindex)
+@@ -2190,7 +2204,7 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_child_by_point(
+             {
+             case draw_positioned:
+                 {
+-                    auto owner = el->m_stacking_context.lock();
++                    auto owner = el->stacking_owner();
+                     if(owner.get() == stacking_context)
+                     {
+                         if(el->stacking_z_index() == zindex)
+@@ -2413,9 +2427,12 @@ std::shared_ptr<litehtml::element> litehtml::render_item::get_element_by_point(
+ 
+     std::map<int, bool> z_indexes;
+ 
+-    for(const auto& i : m_stacking_contexts)
++    if(m_stacking)
+     {
+-        z_indexes[i->stacking_z_index()];
++        for(const auto& i : m_stacking->children)
++        {
++            z_indexes[i->stacking_z_index()];
++        }
+     }
+ 
+     for(auto iter = z_indexes.rbegin(); iter != z_indexes.rend(); ++iter)
+@@ -2647,11 +2664,11 @@ void litehtml::render_item::get_rendering_boxes(const std::function<void(const p
+ 
+     if(!inline_processed)
+     {
+-        if(!m_fragment_boxes.empty())
++        if(m_fragment_boxes)
+         {
+             // A box split across columns is painted once per column, so every fragment has to be
+             // redrawn; its own box only covers the first one.
+-            for(const auto& fragment : m_fragment_boxes)
++            for(const auto& fragment : *m_fragment_boxes)
+             {
+                 position box = fragment;
+                 scroll_box(box);
+@@ -3138,9 +3155,9 @@ void litehtml::render_item::clip_to_first_column(const fragment_shifts& shifts,
+         return; // no content of its own, or the whole content is in one column
+     }
+     // The box is cut at the column it starts in; the rest of it is painted as further fragments.
+-    if(css().get_box_decoration_break() == box_decoration_break_clone && !m_fragment_boxes.empty())
++    if(css().get_box_decoration_break() == box_decoration_break_clone && m_fragment_boxes)
+     {
+-        m_pos.height = std::max(0_px, m_fragment_boxes.front().bottom() - m_padding.bottom - m_borders.bottom);
++        m_pos.height = std::max(0_px, m_fragment_boxes->front().bottom() - m_padding.bottom - m_borders.bottom);
+     } else
+     {
+         m_pos.height = std::max(0_px, column_bottom - y);
+diff --git a/src/render_multicol.cpp b/src/render_multicol.cpp
+index 6b9d51a..571a6c0 100644
+--- a/src/render_multicol.cpp
++++ b/src/render_multicol.cpp
+@@ -439,10 +439,10 @@ litehtml::pixel_t litehtml::render_item_multicol::_render_content(pixel_t x, pix
+     struct group
+     {
+         bool                                    spanning = false;
+-        std::list<std::shared_ptr<render_item>> children;
++        std::vector<std::shared_ptr<render_item>> children;
+     };
+     std::vector<group>                      groups;
+-    std::list<std::shared_ptr<render_item>> all_children;
++    std::vector<std::shared_ptr<render_item>> all_children;
+     all_children.swap(m_children);
+     for(const auto& child : all_children)
+     {

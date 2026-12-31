@@ -1,0 +1,52 @@
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index b89613c..9cf4c64 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -1058,10 +1058,13 @@ namespace litehtml
+                                    const render_item* stacking_context = nullptr,
+                                    const clipping* cur_clipping = nullptr, const clipping* abs_clipping = nullptr,
+                                    const clipping* fixed_clipping = nullptr);
+-        bool         uses_element_overflow() const
++        static const element& viewport_overflow_source(const element& root);
++        bool uses_element_overflow() const
+         {
+-            // The host manages the viewport; the root is not an element scrollport.
+-            return !is_root() && css().get_display() != display_inline;
++            if(is_root() || css().get_display() == display_inline) return false;
++            if(!src_el()->is_body()) return true;
++            const auto root = src_el()->parent();
++            return !root || !root->is_root() || &viewport_overflow_source(*root) != src_el().get();
+         }
+         bool clips_overflow_x() const
+         {
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 7a029e8..1ac14ca 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -1811,6 +1811,26 @@ void litehtml::render_item::finalize_layout(litehtml::size& sz, render_type rt)
+     calc_document_size_impl(sz, 0_px, 0_px, false, nullptr, &options);
+ }
+ 
++// CSS Overflow 3, viewport propagation. An absolute child can be taller
++// than its auto-height body. In that case its overflow belongs to the
++// viewport, not to a separate zero-height scroll box on the body.
++const litehtml::element& litehtml::render_item::viewport_overflow_source(const element& root)
++{
++    auto contained = [](const css_properties& style) {
++        return style.isolates_layout() || style.contains_style() || style.contains_size(true);
++    };
++    if(root.css().get_overflow_x() != overflow_visible || root.css().get_overflow_y() != overflow_visible ||
++       contained(root.css()) || !root.get_tagName() || strcmp(root.get_tagName(), "html") != 0)
++        return root;
++    for(const auto& child : root.children())
++    {
++        if(!child->is_body()) continue;
++        if(!child->css().has_principal_box() || contained(child->css())) break;
++        return *child;
++    }
++    return root;
++}
++
+ void litehtml::render_item::calc_document_size(litehtml::size& sz, pixel_t x, pixel_t y, bool transformed_ancestor,
+                                                pixel_t* min_x)
+ {

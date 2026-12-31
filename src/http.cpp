@@ -1,5 +1,7 @@
 #include "http.h"
+#include "load_profile.h"
 #include "navigation.h"
+#include "site_data.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,13 +20,15 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 
 namespace sbl {
 namespace {
 
-// Native page fetches go through WinHTTP: HTTP(S) only, no cookies, no stored
+// Native page fetches go through WinHTTP: HTTP(S) only, no automatic cookies, no stored
 // credentials, no automatic redirects and no relaxed certificate checks.
 constexpr wchar_t agent[] = L"SentinelBrowserLITE/1.0 (Windows NT 10.0; Win64; x64)";
 constexpr wchar_t accept[] = L"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
@@ -92,10 +96,10 @@ std::wstring idn_host(std::wstring_view host) {
     wchar_t buffer[256] = {};
     const int written = ::IdnToAscii(IDN_USE_STD3_ASCII_RULES, input.c_str(),
                                      static_cast<int>(input.size()), buffer, 256);
-    if (written <= 0) return input;
+    if (written <= 0) return {};
     std::size_t length = 0;
     while (length < 256 && buffer[length] != L'\0') ++length;
-    if (length == 0 || length >= 256) return input;
+    if (length == 0 || length >= 256) return {};
     return std::wstring(buffer, length);
 }
 
@@ -224,7 +228,20 @@ Address parse_target(std::wstring_view raw, Target& out) {
     out = Target{};
     out.secure = scheme == L"https";
     out.port = port;
-    out.connect_host = ipv6 ? std::wstring(host) : idn_host(host);
+    if (ipv6) {
+        IN6_ADDR ip{};
+        wchar_t canonical[INET6_ADDRSTRLEN]{};
+        if (InetPtonW(AF_INET6, std::wstring(host).c_str(), &ip) != 1 ||
+            !InetNtopW(AF_INET6, &ip, canonical, INET6_ADDRSTRLEN)) return Address::invalid;
+        out.connect_host = canonical;
+    } else {
+        out.connect_host = lower_ascii(idn_host(host));
+        if (out.connect_host.empty()) return Address::invalid;
+        if (out.connect_host.find_first_not_of(L"0123456789.") == std::wstring::npos) {
+            IN_ADDR ip{};
+            if (InetPtonW(AF_INET, out.connect_host.c_str(), &ip) != 1) return Address::invalid;
+        }
+    }
     out.url = std::move(url);
     out.path = std::move(target);
     if (const auto hash = tail.find(L'#'); hash != tail.npos) out.fragment = tail.substr(hash);
@@ -408,6 +425,55 @@ std::wstring clean_type(std::wstring value) {
     return value;
 }
 
+// Validate again at the host boundary. Only a small set of content and cache
+// preferences may cross it, even when a script invokes the bridge directly.
+std::wstring author_headers(std::string_view lines) {
+    std::wstring result;
+    bool has_accept = false;
+    while (!lines.empty()) {
+        const auto end = lines.find('\n');
+        const auto line = lines.substr(0,end);
+        lines.remove_prefix(end == lines.npos ? lines.size() : end + 1);
+        const auto colon = line.find(':');
+        if (colon == line.npos) continue;
+        const auto key = line.substr(0,colon);
+        if (key != "accept" && key != "accept-language" && key != "cache-control" && key != "if-modified-since" &&
+            key != "if-none-match" && key != "x-requested-with" && key != "content-type") continue;
+        if (!std::all_of(line.begin(),line.end(),[](unsigned char c) { return c >= 32 && c <= 126; })) continue;
+        has_accept |= key == "accept";
+        result.append(line.begin(),line.end());
+        result += L"\r\n";
+    }
+    if (!has_accept) result += L"Accept: */*\r\n";
+    return result;
+}
+
+// Read the final same-origin HTTP response only. Do not pass cookie headers
+// or raw continuation lines through to the page, even transiently.
+std::string response_headers(HINTERNET handle) {
+    auto block = query_header(handle,WINHTTP_QUERY_RAW_HEADERS_CRLF,32 * 1024);
+    std::wstring_view lines(block);
+    std::wstring filtered;
+    while (!lines.empty()) {
+        const auto end = lines.find(L'\n');
+        auto line = lines.substr(0,end);
+        lines.remove_prefix(end == lines.npos ? lines.size() : end + 1);
+        if (line.ends_with(L'\r')) line.remove_suffix(1);
+        const auto colon = line.find(L':');
+        if (!colon || colon == line.npos || colon > 128) continue;
+        const auto name = lower_ascii(line.substr(0,colon));
+        if (name == L"set-cookie" || name == L"set-cookie2" || name == L"content-type" ||
+            name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+.^_|~\x60-") != name.npos) continue;
+        auto value = line.substr(colon + 1);
+        if (std::any_of(value.begin(),value.end(),[](wchar_t c) { return (c < 32 && c != L'\t') || c > 255; })) continue;
+        filtered += name;
+        filtered += L':';
+        filtered += value;
+        filtered += L'\n';
+    }
+    return utf8(filtered);
+}
+
 Reply decline(std::wstring_view target, const wchar_t* message) {
     Reply reply;
     reply.url.assign(target.data(), target.size());
@@ -424,6 +490,15 @@ Reply denied(std::wstring_view target) {
 
 }  // namespace
 
+std::optional<WebAddress> web_address(std::wstring_view url) {
+    Target target;
+    if (parse_target(url, target) != Address::valid) return {};
+    auto host = target.connect_host;
+    if (host.find(L':') != host.npos) host = L"[" + host + L"]";
+    auto origin = (target.secure ? L"https://" : L"http://") + host + L":" + std::to_wstring(target.port);
+    return WebAddress{std::move(origin), std::move(host), target.path.substr(0, target.path.find(L'?')), target.secure};
+}
+
 bool same_web_origin(std::wstring_view a, std::wstring_view b) {
     Target first, second;
     return parse_target(a, first) == Address::valid && parse_target(b, second) == Address::valid &&
@@ -431,7 +506,9 @@ bool same_web_origin(std::wstring_view a, std::wstring_view b) {
 }
 
 Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
-              const Permit& permit, std::optional<std::string_view> post, std::atomic_size_t* remaining, bool head_only) {
+              const Permit& permit, std::optional<std::string_view> post, std::atomic_size_t* remaining, bool head_only,
+              CookieContext cookies, const FetchOptions* fetch, FetchMetadata* metadata) {
+    if (metadata) *metadata = {};
     Target current;
     switch (parse_target(url, current)) {
         case Address::unsupported:
@@ -446,6 +523,8 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
         return decline(current.url, message_form);
     }
     bool send_body = post.has_value() && !head_only;
+    bool crossed = cookies.initiator.empty() ? !cookies.navigation || send_body :
+                   !same_web_origin(cookies.initiator, current.url);
     int redirects = 0;
     const auto deadline = Clock::now() + request_timeout;
 
@@ -480,14 +559,19 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
             return decline(current.url, message_network);
 
         std::wstring headers;
-        headers.append(L"Accept: ");
-        headers.append(accept);
-        headers.append(L"\r\n");
+        if (fetch && !crossed) headers = author_headers(fetch->headers);
+        else headers.append(L"Accept: ").append(accept).append(L"\r\n");
         DWORD encoding = WINHTTP_DECOMPRESSION_FLAG_ALL;
         if (::WinHttpSetOption(handle.get(), WINHTTP_OPTION_DECOMPRESSION, &encoding, sizeof(encoding))) {
             headers.append(L"Accept-Encoding: gzip, deflate\r\n");
         }
         if (send_body) headers.append(L"Content-Type: application/x-www-form-urlencoded\r\n");
+        // A cross-origin hop taints the rest of the chain, including a POST rewritten to GET.
+        const bool credentials = cookies.data && !(fetch && fetch->omit_credentials) && (!crossed || (cookies.navigation && !post));
+        if (credentials) {
+            const auto value = cookies.data->cookies(current.url, true, crossed);
+            if (!value.empty()) headers += L"Cookie: " + value + L"\r\n";
+        }
 
         if (cancel.stop_requested()) return decline(current.url, message_stopped);
         std::string body;
@@ -495,12 +579,16 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
         if (!transfer.attach()) return decline(current.url, message_network);
         const DWORD length = send_body ? static_cast<DWORD>(post->size()) : 0;
         LPVOID data = length ? const_cast<char*>(post->data()) : WINHTTP_NO_REQUEST_DATA;
-        if (const auto error = transfer.finish(WinHttpSendRequest(handle.get(), headers.c_str(),
-                static_cast<DWORD>(headers.size()), data, length, length, transfer.context()),
-                WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE)) return decline(current.url, describe(error));
-        if (const auto error = transfer.finish(WinHttpReceiveResponse(handle.get(), nullptr),
-                WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE)) return decline(current.url, describe(error));
+        {
+            const load_profile::Span wait("http_headers");
+            if (const auto error = transfer.finish(WinHttpSendRequest(handle.get(), headers.c_str(),
+                    static_cast<DWORD>(headers.size()), data, length, length, transfer.context()),
+                    WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE)) return decline(current.url, describe(error));
+            if (const auto error = transfer.finish(WinHttpReceiveResponse(handle.get(), nullptr),
+                    WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE)) return decline(current.url, describe(error));
+        }
 
+        const auto headers_received = Clock::now();
         DWORD status = 0;
         DWORD status_size = static_cast<DWORD>(sizeof(status));
         if (!::WinHttpQueryHeaders(handle.get(),
@@ -511,10 +599,36 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
             return decline(current.url, describe(::GetLastError()));
         }
 
+        if (credentials) {
+            std::vector<std::wstring> lines;
+            for (DWORD i = 0; i < 64; ++i) {
+                if (cancel.stop_requested()) return decline(current.url, message_stopped);
+                if (Clock::now() >= deadline) return decline(current.url, message_timeout);
+                DWORD index = i;
+                wchar_t line[4097];
+                DWORD bytes = sizeof(line);
+                if (!WinHttpQueryHeaders(handle.get(), WINHTTP_QUERY_SET_COOKIE, WINHTTP_HEADER_NAME_BY_INDEX,
+                                         line, &bytes, &index)) {
+                    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) continue;
+                    break;
+                }
+                lines.emplace_back(line, bytes / sizeof(wchar_t));
+            }
+            if (!lines.empty()) cookies.data->set_cookies(current.url, lines, true, cancel, deadline);
+            if (cancel.stop_requested()) return decline(current.url, message_stopped);
+            if (Clock::now() >= deadline) return decline(current.url, message_timeout);
+        }
+
         if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
             const std::wstring location = query_header(handle.get(), static_cast<DWORD>(WINHTTP_QUERY_LOCATION),
                                                        max_location_bytes);
             if (!location.empty()) {
+                if (fetch && fetch->redirect != FetchOptions::Redirect::Follow) {
+                    if (fetch->redirect == FetchOptions::Redirect::Error || !metadata)
+                        return decline(current.url,message_redirect);
+                    metadata->opaque_redirect = true;
+                    return {current.url, {}, {}, {}, status};
+                }
                 if (redirects >= max_redirects) return decline(current.url, message_redirects);
                 Target next;
                 const std::wstring resolved = resolve_link(current.url, location);
@@ -535,6 +649,7 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
                 } else if (send_body && !same_origin(current, next)) {
                     send_body = false;
                 }
+                crossed = crossed || !same_origin(current, next);
                 ++redirects;
                 current = std::move(next);
                 continue;
@@ -544,7 +659,12 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
         std::wstring type = query_header(handle.get(), static_cast<DWORD>(WINHTTP_QUERY_CONTENT_TYPE),
                                          max_type_bytes);
 
+        if (metadata) {
+            metadata->status_text = utf8(clean_type(query_header(handle.get(),WINHTTP_QUERY_STATUS_TEXT,1024)));
+            metadata->headers = response_headers(handle.get());
+        }
         if (head_only) return {current.url + current.fragment, clean_type(std::move(type)), {}, {}, status};
+        load_profile::Span read_body("http_body");
         body.reserve(std::min<std::size_t>(cap, 8192));
         for (;;) {
             if (cancel.stop_requested()) return decline(current.url, message_stopped);
@@ -555,13 +675,19 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
             if (const auto error = transfer.finish(WinHttpQueryDataAvailable(handle.get(), nullptr),
                     WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE, &available)) return decline(current.url, describe(error));
             if (available == 0) break;
-            if (body.size() >= cap) return decline(current.url, L"This response exceeds the browser's size limit.");
+            if (body.size() >= cap) {
+                load_profile::mark("response_limit", body.size());
+                return decline(current.url, L"This response exceeds the browser's size limit.");
+            }
             std::size_t want =
                 std::min<std::size_t>({static_cast<std::size_t>(available), read_chunk, cap - body.size()});
             if (remaining) {
                 auto left = remaining->load();
                 do {
-                    if (!left) return decline(current.url, L"This page exceeds the download limit.");
+                    if (!left) {
+                        load_profile::mark("transfer_exhausted", body.size());
+                        return decline(current.url, L"This page exceeds the download limit.");
+                    }
                     want = std::min(want, left);
                 } while (!remaining->compare_exchange_weak(left, left - want));
             }
@@ -573,6 +699,7 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
                 return decline(current.url, describe(error));
             if (remaining && received < want) *remaining += want - received;
             body.resize(old_size + received);
+            read_body.size(body.size());
             if (received == 0) break;
         }
 
@@ -581,6 +708,7 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
         reply.type = clean_type(std::move(type));
         reply.body = std::move(body);
         reply.status = static_cast<unsigned>(status);
+        reply.headers_received = headers_received;
         return reply;
     }
 }

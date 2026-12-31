@@ -1,0 +1,173 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 57b04e9..a3e0e79 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -6,6 +6,7 @@
+ #include "internal.h"
+ #include <algorithm>
+ #include <cmath>
++#include <iterator>
+ #include <set>
+ #include "html_tag.h"
+ #include "document.h"
+@@ -31,6 +32,7 @@ namespace litehtml
+ 
+     // Browsers cap the used value of column-count; a larger count only creates degenerate columns.
+     constexpr double max_column_count = 10000;
++    constexpr size_t max_env_budget   = 512;
+ 
+     namespace
+     {
+@@ -353,6 +355,137 @@ namespace litehtml
+         return false;
+     }
+ 
++    // env() substitution is bounded in both depth and token count so nested or
++    // malformed fallbacks cannot expand without limit.
++    constexpr int max_env_depth = 16;
++
++    static bool has_env(const css_token_vector& tokens, int depth = 0)
++    {
++        if(depth > 128)
++        {
++            return false;
++        }
++        for(const auto& tok : tokens)
++        {
++            if(tok.type == CV_FUNCTION && equal_i(tok.name(), "env"))
++            {
++                return true;
++            }
++            if(tok.is_component_value() && has_env(tok.value, depth + 1))
++            {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    static bool is_zero_inset(const std::string& name)
++    {
++        return name == "safe-area-inset-top" || name == "safe-area-inset-right" ||
++               name == "safe-area-inset-bottom" || name == "safe-area-inset-left" ||
++               name == "safe-area-max-inset-top" || name == "safe-area-max-inset-right" ||
++               name == "safe-area-max-inset-bottom" || name == "safe-area-max-inset-left";
++    }
++
++    static bool resolve_env_tokens(css_token_vector& tokens, int depth, size_t& budget);
++
++    static bool substitute_env(css_token& tok, int depth, size_t& budget, css_token_vector& out)
++    {
++        if(depth >= max_env_depth)
++        {
++            return false;
++        }
++        auto& args = tok.value;
++        if(args.empty() || args.front().type != IDENT) return false;
++        const auto& name = args.front().name();
++        if(is_one_of(args.front().ident(), "initial", "inherit", "unset", "revert", "revert-layer", "default"))
++            return false;
++        size_t comma = 1;
++        for(; comma < args.size() && args[comma].type != COMMA; ++comma)
++        {
++            const auto& index = args[comma];
++            if(index.type != NUMBER || index.n.number_type != css_number_integer ||
++               !std::isfinite(index.n.number) || index.n.number < 0) return false;
++        }
++        // Environment variable names, including the desktop insets, are case-sensitive.
++        if(comma == 1 && is_zero_inset(name))
++        {
++            if(budget == 0)
++            {
++                return false;
++            }
++            --budget;
++            out.emplace_back(DIMENSION, 0.f, css_number_integer, "px");
++            return true;
++        }
++        if(comma == args.size())
++        {
++            return false;
++        }
++        args.erase(args.begin(), args.begin() + comma + 1);
++        out = std::move(args);
++        return resolve_env_tokens(out, depth + 1, budget);
++    }
++
++    static bool resolve_env_tokens(css_token_vector& tokens, int depth, size_t& budget)
++    {
++        if(depth > max_env_depth || tokens.size() > budget)
++        {
++            return false;
++        }
++        budget -= tokens.size();
++        css_token_vector result;
++        result.reserve(tokens.size());
++        bool        dropped_ws = false;
++        for(auto& tok : tokens)
++        {
++            if(tok.type == CV_FUNCTION && equal_i(tok.name(), "env"))
++            {
++                css_token_vector replacement;
++                if(!substitute_env(tok, depth, budget, replacement))
++                {
++                    return false;
++                }
++                if(replacement.empty())
++                {
++                    dropped_ws = dropped_ws || tok.whitespace_before || tok.whitespace_after;
++                    if(!result.empty())
++                    {
++                        result.back().whitespace_after = true;
++                    }
++                    continue;
++                }
++                replacement.front().whitespace_before =
++                    replacement.front().whitespace_before || tok.whitespace_before || dropped_ws;
++                if(!result.empty() && result.back().whitespace_after)
++                {
++                    replacement.front().whitespace_before = true;
++                }
++                dropped_ws = false;
++                replacement.back().whitespace_after = replacement.back().whitespace_after || tok.whitespace_after;
++                result.insert(result.end(), std::make_move_iterator(replacement.begin()),
++                              std::make_move_iterator(replacement.end()));
++            } else
++            {
++                if(tok.is_component_value() && !tok.value.empty())
++                {
++                    if(!resolve_env_tokens(tok.value, depth + 1, budget))
++                    {
++                        return false;
++                    }
++                }
++                if(dropped_ws)
++                {
++                    tok.whitespace_before = true;
++                    dropped_ws            = false;
++                }
++                result.push_back(std::move(tok));
++            }
++        }
++        tokens = std::move(result);
++        return true;
++    }
++
+     void style::inherit_property(string_id name, bool important)
+     {
+         auto atomic_properties = at(shorthands, name);
+@@ -398,6 +531,14 @@ namespace litehtml
+     void style::add_property(string_id name, const css_token_vector& value, const std::string& baseurl, bool important,
+                              document_container* container)
+     {
++        if(has_env(value))
++        {
++            if(value.size() > max_env_budget) return;
++            auto resolved = value;
++            size_t budget = max_env_budget;
++            if(resolve_env_tokens(resolved, 0, budget)) add_property(name, resolved, baseurl, important, container);
++            return;
++        }
+         if(name == _grid_gap_)
+         {
+             name = _gap_;

@@ -1,0 +1,91 @@
+diff --git a/quickjs.c b/quickjs.c
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -36044,7 +36044,7 @@
+     }
+ 
+     if (s->source_loc_size) {
+-        s->source_loc_slots = js_mallocz(s->ctx, sizeof(*s->source_loc_slots) * s->source_loc_size);
++        s->source_loc_slots = js_malloc(s->ctx, sizeof(*s->source_loc_slots) * s->source_loc_size);
+         if (s->source_loc_slots == NULL)
+             return -1;
+         s->line_number_last = s->line_num;
+@@ -36802,16 +36802,16 @@
+     s->jump_slots = NULL;
+     js_free(ctx, s->label_slots);
+     s->label_slots = NULL;
+-    /* XXX: should delay until copying to runtime bytecode function */
+-    if (compute_pc2line_info(s))
+-        return abort_bytecode_pass(s, &bc_out, bc_len, true);
+-    js_free(ctx, s->source_loc_slots);
+-    s->source_loc_slots = NULL;
+-    /* set the new byte code */
++    /* The last rewrite owns every atom now. Release its input before
++       allocating the debug table, including on the interrupt path. */
+     dbuf_free(&s->byte_code);
+     s->byte_code = bc_out;
+     s->use_short_opcodes = true;
+-    if (dbuf_error(&s->byte_code)) {
++    if (!dbuf_error(&s->byte_code) && compute_pc2line_info(s))
++        return -1;
++    js_free(ctx, s->source_loc_slots);
++    s->source_loc_slots = NULL;
++    if (dbuf_error(&s->byte_code) || dbuf_error(&s->pc2line)) {
+         JS_ThrowOutOfMemory(ctx);
+         return -1;
+     }
+@@ -37160,6 +37160,19 @@
+     return 0;
+ }
+ 
++/* A finished pass can have up to 50% spare capacity. Shrinking a large
++   buffer is optional, so a failed shrink must leave no exception. */
++static void trim_bytecode(JSContext *ctx, DynBuf *code)
++{
++    if (code->size && code->allocated_size - code->size >= 16384) {
++        uint8_t *smaller = js_realloc_rt(ctx->rt, code->buf, code->size);
++        if (smaller) {
++            code->buf = smaller;
++            code->allocated_size = code->size;
++        }
++    }
++}
++
+ /* create a function object from a function definition. The function
+    definition is freed. All the child functions are also created. It
+    must be done this way to resolve all the variables. */
+@@ -37226,7 +37239,10 @@
+             goto fail;
+     }
+ 
+-    if (!scan && retain_function_source(ctx, fd))
++    trim_bytecode(ctx, &fd->byte_code);
++    /* A leaf needs no source copy until its scratch tables are gone. */
++    if (!scan && (!list_empty(&fd->child_list) || ctx->rt->dump_flags) &&
++        retain_function_source(ctx, fd))
+         goto fail;
+ 
+     /* first create all the child functions */
+@@ -37282,10 +37298,13 @@
+     }
+ #endif
+ 
++    trim_bytecode(ctx, &fd->byte_code);
+     if (resolve_labels(ctx, fd))
+         goto fail;
+ 
+     if (compute_stack_size(ctx, fd, &stack_size) < 0)
++        goto fail;
++    if (!fd->source && fd->source_start && retain_function_source(ctx, fd))
+         goto fail;
+ 
+     function_size = sizeof(*b);
+@@ -37350,7 +37369,7 @@
+         memcpy(b->pc2line_buf, fd->pc2line.buf, fd->pc2line.size);
+         dbuf_free(&fd->pc2line);
+     } else if (fd->pc2line.size) {
+-        b->pc2line_buf = js_realloc(ctx, fd->pc2line.buf, fd->pc2line.size);
++        b->pc2line_buf = js_realloc_rt(ctx->rt, fd->pc2line.buf, fd->pc2line.size);
+         if (!b->pc2line_buf)
+             b->pc2line_buf = fd->pc2line.buf;
+     } else {

@@ -1,0 +1,135 @@
+diff --git a/include/litehtml/element.h b/include/litehtml/element.h
+index 63f5e87..67bdc0a 100644
+--- a/include/litehtml/element.h
++++ b/include/litehtml/element.h
+@@ -52,7 +52,14 @@ namespace litehtml
+         element::ptr _add_before_after(int type, const style& style);
+ 
+       private:
+-        std::map<string_id, int> m_counter_values;
++        std::unique_ptr<std::map<string_id, int>> m_counter_values;
++
++        bool local_counter(string_id name, std::map<string_id, int>::iterator& found)
++        {
++            if(!m_counter_values) return false;
++            found = m_counter_values->find(name);
++            return found != m_counter_values->end();
++        }
+ 
+       public:
+         explicit element(const std::shared_ptr<document>& doc);
+@@ -289,6 +296,7 @@ namespace litehtml
+ 
+         std::string get_counter_value(const std::string& counter_name);
+         std::string get_counters_value(const std::vector<std::string>& parameters);
++        void        clear_counters() { m_counter_values.reset(); }
+         void        increment_counter(const string_id& counter_name_id, int increment = 1);
+         void        reset_counter(const string_id& counter_name_id, int value = 0);
+ 
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 65537b6..55a8742 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -71,7 +71,7 @@ namespace litehtml
+         margins m_borders;
+         // The borders the box is laid out with; the collapsed ones while the table renders a cell.
+         bool                   m_borders_overridden = false;
+-        std::optional<borders> m_paint_borders;
++        std::unique_ptr<borders> m_paint_borders;
+         position               m_pos;
+         // Applied only after layout; removed before any subsequent layout pass.
+         size m_translation;
+@@ -544,14 +544,15 @@ namespace litehtml
+         borders css_styled_borders() const;
+ 
+         // The collapsed borders the table resolved for this item, painted instead of the element's own ones.
+-        const std::optional<borders>& paint_borders() const
++        const borders* paint_borders() const
+         {
+-            return m_paint_borders;
++            return m_paint_borders.get();
+         }
+ 
+         void set_paint_borders(const borders& val)
+         {
+-            m_paint_borders = val;
++            if(m_paint_borders) *m_paint_borders = val;
++            else m_paint_borders = std::make_unique<borders>(val);
+         }
+ 
+         void reset_paint_borders()
+diff --git a/src/element.cpp b/src/element.cpp
+index bfc409d..521c4de 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -8,6 +8,7 @@
+ #include "render_table.h"
+ #include "el_before_after.h"
+ #include "render_text.h"
++#include <climits>
+ 
+ namespace litehtml
+ {
+@@ -1042,8 +1043,8 @@ namespace litehtml
+             element::ptr current = shared_from_this();
+             while(current != nullptr)
+             {
+-                auto map_iterator = current->m_counter_values.find(counter_name_id);
+-                if(map_iterator != current->m_counter_values.end())
++                std::map<string_id, int>::iterator map_iterator;
++                if(current->local_counter(counter_name_id, map_iterator))
+                 {
+                     values.push_back(std::to_string(map_iterator->second));
+                 }
+@@ -1052,7 +1053,7 @@ namespace litehtml
+             if(values.empty())
+             {
+                 // if no counter is found, instance one with value '0'
+-                shared_from_this()->m_counter_values[counter_name_id] = 0;
++                reset_counter(counter_name_id);
+                 result                                                = "0";
+             } else
+             {
+@@ -1069,8 +1070,7 @@ namespace litehtml
+ 
+         while(current != nullptr)
+         {
+-            map_iterator = current->m_counter_values.find(counter_name_id);
+-            if(map_iterator != current->m_counter_values.end())
++            if(current->local_counter(counter_name_id, map_iterator))
+             {
+                 return true;
+             }
+@@ -1080,8 +1080,7 @@ namespace litehtml
+             std::reverse(siblings.begin(), siblings.end());
+             for(const element::ptr& sibling : siblings)
+             {
+-                map_iterator = sibling->m_counter_values.find(counter_name_id);
+-                if(map_iterator != sibling->m_counter_values.end())
++                if(sibling->local_counter(counter_name_id, map_iterator))
+                 {
+                     return true;
+                 }
+@@ -1134,17 +1133,19 @@ namespace litehtml
+         std::map<string_id, int>::iterator i;
+         if(find_counter(counter_name_id, i))
+         {
+-            i->second = i->second + increment;
++            i->second = static_cast<int>(std::clamp<long long>(
++                static_cast<long long>(i->second) + increment, INT_MIN, INT_MAX));
+         } else
+         {
+             // if counter is not found, initialize one on this element
+-            m_counter_values[counter_name_id] = increment;
++            reset_counter(counter_name_id, increment);
+         }
+     }
+ 
+     void litehtml::element::reset_counter(const string_id& counter_name_id, int value)
+     {
+-        m_counter_values[counter_name_id] = value;
++        if(!m_counter_values) m_counter_values = std::make_unique<std::map<string_id, int>>();
++        (*m_counter_values)[counter_name_id] = value;
+     }
+ 
+     pixel_t litehtml::element::v_scroll(pixel_t dy) const

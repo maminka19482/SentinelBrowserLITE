@@ -1,0 +1,264 @@
+diff --git a/include/litehtml/background.h b/include/litehtml/background.h
+index 0f9d3d0..11e1ea3 100644
+--- a/include/litehtml/background.h
++++ b/include/litehtml/background.h
+@@ -29,6 +29,7 @@ namespace litehtml
+         border_radiuses border_radius;
+         // clip_box defines clipping rectangle. Works like border_box. Container must set additional clipping.
+         position clip_box;
++        background_box clip_mode = background_box_border;
+         // origin_box defines origin rectangle.
+         position origin_box;
+         // Distance between tile origins. Zero means a single tile on this axis.
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index 0665a8b..7fdeab3 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -382,11 +382,16 @@ namespace litehtml
+     // ==========================================================
+     inline constexpr auto background_box_strings = split_css_values<3>("border-box;padding-box;content-box");
+ 
++    inline constexpr auto background_clip_strings = split_css_values<5>("border-box;padding-box;content-box;text;border-area");
++
+     enum background_box
+     {
+         background_box_border,
+         background_box_padding,
+-        background_box_content
++        background_box_content,
++        background_box_text,
++        background_box_border_area,
++        background_box_border_area_text
+     };
+ 
+     // ==========================================================
+diff --git a/include/litehtml/el_text.h b/include/litehtml/el_text.h
+index b4225f4..d51dc3d 100644
+--- a/include/litehtml/el_text.h
++++ b/include/litehtml/el_text.h
+@@ -38,8 +38,13 @@ namespace litehtml
+             return true;
+         }
+ 
+-        void        draw(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, const clipping* clip_chain,
+-                         const std::shared_ptr<render_item>& ri) override;
++        void draw_run(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, const clipping* clip_chain,
++                      const std::shared_ptr<render_item>& ri, bool background_mask);
++        void draw(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, const clipping* clip_chain,
++                  const std::shared_ptr<render_item>& ri) override
++        {
++            draw_run(hdc, x, y, clip, clip_chain, ri, false);
++        }
+         std::string dump_get_name() override;
+ 
+         std::vector<std::tuple<std::string, std::string>> dump_get_attrs() override;
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index c5cc0c4..19854ad 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -213,7 +213,8 @@ namespace litehtml
+         // Draws the background, borders and outline of one box of the element. `border_box` is in
+         // document coordinates. A box split across columns is drawn once per fragment, where the
+         // top border belongs to the first fragment and the bottom border to the last one.
+-        void draw_background_box(uint_ptr hdc, const position& border_box, bool first, bool last, bool inline_box,
++        void draw_background_box(uint_ptr hdc, pixel_t x, pixel_t y, const position& border_box,
++                                 bool first, bool last, bool inline_box,
+                                  const position* clip, const clipping* clip_chain,
+                                  const std::shared_ptr<render_item>& ri, const margins& border_widths,
+                                  bool paint_own_borders, const position* part_box,
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 6625de6..9009422 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -1026,6 +1026,8 @@ namespace litehtml
+         {
+             return nullptr;
+         }
++        void draw_background_text(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip,
++                                  const clipping* clip_chain) const;
+         void draw_stacking_context(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, bool with_positioned,
+                                    const clipping* cur_clipping = nullptr, const clipping* abs_clipping = nullptr,
+                                    const clipping* fixed_clipping = nullptr);
+diff --git a/src/background.cpp b/src/background.cpp
+index 058b7ca..8e08f5d 100644
+--- a/src/background.cpp
++++ b/src/background.cpp
+@@ -95,6 +95,7 @@ namespace litehtml
+             }
+         }
+ 
++        layer.clip_mode = static_cast<background_box>(clip);
+         switch(clip)
+         {
+         case background_box_padding:
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index 791e958..4dc3e12 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -376,8 +376,8 @@ namespace
+     }
+ } // namespace
+ 
+-void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, const clipping* clip_chain,
+-                             const std::shared_ptr<render_item>& ri)
++void litehtml::el_text::draw_run(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, const clipping* clip_chain,
++                                 const std::shared_ptr<render_item>& ri, bool background_mask)
+ {
+     element::ptr el_parent = parent();
+     if(!el_parent)
+@@ -406,14 +406,14 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+ 
+     document::ptr doc = get_document();
+ 
+-    if(part && part->formatting && styled.get_bg().m_color.alpha)
++    if(!background_mask && part && part->formatting && styled.get_bg().m_color.alpha)
+     {
+         background_layer layer;
+         layer.border_box = layer.clip_box = layer.origin_box = pos;
+         layer.repeat = background_repeat_no_repeat;
+         doc->container()->draw_solid_fill(hdc, layer, styled.get_bg().m_color, clip_chain);
+     }
+-    const bool selected = doc->is_selected(this);
++    const bool selected = !background_mask && doc->is_selected(this);
+ 
+     selection_style_values sel;
+     if(selected)
+@@ -492,7 +492,7 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+     }
+ 
+     const auto& text_shadows = styled.get_text_shadows();
+-    if(!text_shadows.empty())
++    if(!background_mask && !text_shadows.empty())
+     {
+         // CSS Text Decor 3: paint shadows back-to-front (last in list underneath first).
+         for(auto it = text_shadows.rbegin(); it != text_shadows.rend(); ++it)
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 56fcb2e..215496a 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -7,6 +7,7 @@
+ #include "document.h"
+ #include "css_borders.h"
+ #include "css_filters.h"
++#include "css_background_clip.h"
+ #include "css_sharing.h"
+ #include "css_queries.h"
+ #include "document_container.h"
+@@ -1485,8 +1486,9 @@ namespace litehtml
+         }
+     }
+ 
+-    void litehtml::html_tag::draw_background_box(uint_ptr hdc, const position& border_box_in, bool first, bool last,
+-                                                 bool inline_box, const position* clip, const clipping* clip_chain,
++    void litehtml::html_tag::draw_background_box(uint_ptr hdc, pixel_t x, pixel_t y, const position& border_box_in,
++                                                 bool first, bool last, bool inline_box,
++                                                 const position* clip, const clipping* clip_chain,
+                                                  const std::shared_ptr<render_item>& ri, const margins& border_widths,
+                                                  bool paint_own_borders, const position* part_box,
+                                                  const position* sliced_box)
+@@ -1673,8 +1675,18 @@ namespace litehtml
+                 layer.border_box.round();
+                 layer.clip_box.round();
+ 
++                auto* container = get_document()->container();
+                 blends.begin(i);
+-                bg->draw_layer(hdc, i, layer, get_document()->container(), clip_chain);
++                if(!is_root() && layer.clip_mode >= background_box_text)
++                {
++                    if(auto* host = dynamic_cast<background_clip_host*>(container))
++                    {
++                        host->draw_clipped_background(hdc, {*bg, i, layer, clip_chain, *ri, x, y, bdr, shadow_box, clip});
++                    }
++                } else
++                {
++                    bg->draw_layer(hdc, i, layer, container, clip_chain);
++                }
+                 blends.end();
+             }
+         }
+@@ -1743,7 +1755,7 @@ namespace litehtml
+             unbroken.x        -= inline_offset;
+             unbroken.width     = inline_width;
+             inline_offset     += box.width;
+-            draw_background_box(hdc, box, first, last, /*inline_box=*/true, clip, clip_chain, ri, border_widths,
++            draw_background_box(hdc, x, y, box, first, last, /*inline_box=*/true, clip, clip_chain, ri, border_widths,
+                                 paint_own_borders, has_part_box ? &part_box : nullptr,
+                                 slice_inline && inline_count > 1 ? &unbroken : nullptr);
+             return true;
+@@ -1767,7 +1779,7 @@ namespace litehtml
+             const position::vector& fragments = ri->fragment_boxes();
+             if(fragments.empty())
+             {
+-                draw_background_box(hdc, border_box, true, true, /*inline_box=*/false, clip, clip_chain, ri,
++                draw_background_box(hdc, x, y, border_box, true, true, /*inline_box=*/false, clip, clip_chain, ri,
+                                     border_widths, paint_own_borders, has_part_box ? &part_box : nullptr);
+             } else
+             {
+@@ -1790,7 +1802,7 @@ namespace litehtml
+                     unbroken.height    = total_height;
+                     offset            += box.height;
+                     draw_background_box(
+-                        hdc, box, i == 0, i + 1 == fragments.size(), /*inline_box=*/false, clip, clip_chain, ri,
++                        hdc, x, y, box, i == 0, i + 1 == fragments.size(), /*inline_box=*/false, clip, clip_chain, ri,
+                         border_widths, paint_own_borders, has_part_box ? &part_box : nullptr,
+                         !has_part_box && m_css->get_box_decoration_break() == box_decoration_break_slice ? &unbroken
+                                                                                                          : nullptr);
+diff --git a/src/style.cpp b/src/style.cpp
+index fec29f2..2004974 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -298,7 +298,7 @@ namespace litehtml
+ 
+         // these 4 properties are comma-separated lists of keywords, see parse_keyword_comma_list
+         {_background_attachment_,  background_attachment_strings       },
+-        {_background_clip_,        background_box_strings              },
++        {_background_clip_,        background_clip_strings             },
+         {_background_origin_,      background_box_strings              },
+ 
+         {_mask_origin_,            mask_box_strings                    },
+@@ -3565,6 +3565,13 @@ namespace litehtml
+         add_parsed_property(_background_clip_, property_value(clips, important));
+     }
+ 
++    // https://drafts.csswg.org/css-backgrounds-4/#background-clip
++    static bool combined_background_clip(const css_token& first, const css_token& second)
++    {
++        return (first.ident() == "text" && second.ident() == "border-area") ||
++               (first.ident() == "border-area" && second.ident() == "text");
++    }
++
+     // https://drafts.csswg.org/css-backgrounds/#typedef-bg-layer
+     // <bg-layer> = <bg-image> || <bg-position> [ / <bg-size> ]? || <repeat-style> || <attachment> || <visual-box> ||
+     // <visual-box> <final-bg-layer> =  <bg-layer> || <'background-color'>
+@@ -3614,10 +3621,17 @@ namespace litehtml
+             // value. If two values are present, then the first sets background-origin and the second background-clip.
+             else if(!origin_found && parse_keyword(tokens[i], bg.m_origin[0], background_box_strings))
+             {
+-                origin_found = true, bg.m_clip[0] = bg.m_origin[0];
+-            } else if(!clip_found && parse_keyword(tokens[i], bg.m_clip[0], background_box_strings))
++                origin_found = true;
++                if(!clip_found) bg.m_clip[0] = bg.m_origin[0];
++            } else if(!clip_found && parse_keyword(tokens[i], bg.m_clip[0], background_clip_strings))
+             {
+                 clip_found = true;
++                if(!origin_found) bg.m_origin[0] = background_box_border;
++                if(i + 1 < static_cast<int>(tokens.size()) && combined_background_clip(tokens[i], tokens[i + 1]))
++                {
++                    bg.m_clip[0] = background_box_border_area_text;
++                    ++i;
++                }
+             } else
+             {
+                 return false;
+@@ -3964,6 +3978,11 @@ namespace litehtml
+         for(const auto& layer : layers)
+         {
+             int idx;
++            if(name == _background_clip_ && layer.size() == 2 && combined_background_clip(layer[0], layer[1]))
++            {
++                vec.push_back(background_box_border_area_text);
++                continue;
++            }
+             if(layer.size() != 1)
+             {
+                 return;

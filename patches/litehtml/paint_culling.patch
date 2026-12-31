@@ -1,0 +1,260 @@
+diff --git a/include/litehtml/box_shadow.h b/include/litehtml/box_shadow.h
+index 3d01fb2..75a2d32 100644
+--- a/include/litehtml/box_shadow.h
++++ b/include/litehtml/box_shadow.h
+@@ -21,6 +21,7 @@ namespace litehtml
+         bool       inset = false;
+     };
+     using box_shadow_vector = std::vector<box_shadow>;
++    pixel_t box_shadow_reach(const box_shadow_vector& shadows);
+ 
+     // A box shadow in pixels, passed to document_container::draw_box_shadow.
+     struct shadow_paint
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index d4e0a0c..9915888 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -118,6 +118,14 @@ namespace litehtml
+         position                 m_bounds; // bounding box of the element
+         // Rebuilt with stacking membership, including fixed descendants outside this box.
+         bool                     m_has_stacked_descendants      = false;
++        // Keep ink overflow separate from scrollable/layout bounds. An extra
++        // byte fits in the existing padding. A saturated value disables pruning
++        // for branches whose geometry can change between layout and paint.
++        static constexpr unsigned char unbounded_paint = 255;
++        unsigned char            m_paint_reach = unbounded_paint;
++        pixel_t                  decoration_extent() const;
++        void                     reset_paint_reach();
++        bool                     intersects_paint(const position& clip, pixel_t x, pixel_t y) const;
+         bool                     m_borders_overridden           = false;
+         bool                     m_skip                         = false;
+         bool                     m_ancestor_skipped             = false;
+diff --git a/src/document.cpp b/src/document.cpp
+index b3ce29d..0d95bc1 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -2244,9 +2244,9 @@ namespace litehtml
+             auto item = box.item.lock();
+             if(!item || !item->paints_subtree()) continue;
+             auto bounds = item->m_bounds;
++            const auto extent = item->decoration_extent();
++            bounds += margins{extent, extent, extent, extent};
+             if(item->has_transform()) bounds = project_item(*item, 0_px, 0_px, false).bounds(bounds);
+-            const auto outline = item->css().outline_extent();
+-            bounds += margins{outline, outline, outline, outline};
+             bool fixed = false;
+             for(auto parent = item->parent(); parent; parent = parent->parent())
+             {
+diff --git a/src/element.cpp b/src/element.cpp
+index dd1e6e8..c0017c1 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -852,6 +852,8 @@ namespace litehtml
+         {
+             const size_t  first_changed_render     = update.changed_renders.size();
+             const pixel_t old_outline_extent       = css().outline_extent();
++            const pixel_t old_shadow_reach         = box_shadow_reach(css().get_box_shadows());
++            const auto    old_decoration           = css().get_borders().decoration;
+             const margins old_text_shadow_extents  = css().text_shadow_extents();
+ 
+             auto process_boxes = [&](const std::shared_ptr<element>& el, const auto& self) -> void {
+@@ -935,11 +937,11 @@ namespace litehtml
+                 new_text_shadow_extents.right != old_text_shadow_extents.right ||
+                 new_text_shadow_extents.top != old_text_shadow_extents.top ||
+                 new_text_shadow_extents.bottom != old_text_shadow_extents.bottom;
+-            if(text_shadow_changed)
+-            {
+-                update.bounds_changed = true;
+-            }
+-            if(!update.render_tree_changed && (css().outline_extent() != old_outline_extent || text_shadow_changed))
++            const bool ink_changed = text_shadow_changed || css().outline_extent() != old_outline_extent ||
++                                     old_shadow_reach != box_shadow_reach(css().get_box_shadows()) ||
++                                     old_decoration != css().get_borders().decoration;
++            if(ink_changed) update.bounds_changed = true;
++            if(!update.render_tree_changed && ink_changed)
+             {
+                 // Outlines and text shadows are painted outside the element's boxes. The old area was reported above;
+                 // also report the new area so paint-only changes are fully repainted and erased cleanly.
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 9f93e3c..409938d 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1433,7 +1433,7 @@ namespace litehtml
+     }
+ 
+     // The distance an outset shadow can paint outside the border box.
+-    static pixel_t box_shadow_reach(const box_shadow_vector& shadows)
++    pixel_t box_shadow_reach(const box_shadow_vector& shadows)
+     {
+         pixel_t reach = 0_px;
+         for(const auto& shadow : shadows)
+@@ -1481,8 +1481,8 @@ namespace litehtml
+     {
+         const background* bg = get_background();
+ 
+-        const pixel_t reach = std::max(box_shadow_reach(m_css->get_box_shadows()),
+-                                       image_border_reach(m_css->get_borders(), border_widths));
++        const pixel_t reach = std::max({box_shadow_reach(m_css->get_box_shadows()), m_css->outline_extent(),
++                                        image_border_reach(m_css->get_borders(), border_widths)});
+         position      reach_box  = border_box_in;
+         reach_box               += margins{reach, reach, reach, reach};
+         if(!reach_box.does_intersect(clip))
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 14ea95f..b24595e 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -11,6 +11,7 @@
+ #include "perf.h"
+ #include "types.h"
+ #include <algorithm>
++#include <cmath>
+ #include <memory>
+ #include <optional>
+ #include <typeinfo>
+@@ -1729,10 +1730,41 @@ bool litehtml::render_item::creates_stacking_context() const
+     return false;
+ }
+ 
++litehtml::pixel_t litehtml::render_item::decoration_extent() const
++{
++    return std::max({css().outline_extent(), box_shadow_reach(css().get_box_shadows()),
++                     image_border_reach(css().get_borders(), m_borders)});
++}
++
++void litehtml::render_item::reset_paint_reach()
++{
++    // Fixed boxes are omitted from ancestor bounds, sticky boxes move on
++    // scroll, and an ancestor can clip only some positioned descendants.
++    // Fall back to the ordinary traversal for these and for projections.
++    if(is_one_of(css().get_position(), element_position_fixed, element_position_sticky) ||
++       css().get_transform() || !fragment_boxes().empty() || clips_overflow_x() || clips_overflow_y() ||
++       (css().get_display() == display_list_item &&
++        (css().get_list_style_type() != list_style_type_none || css().marker_size().width > 0_px)))
++    {
++        m_paint_reach = unbounded_paint;
++        return;
++    }
++    m_paint_reach = static_cast<unsigned char>(std::min(255.f, std::ceil(decoration_extent().value())));
++}
++
++bool litehtml::render_item::intersects_paint(const position& clip, pixel_t x, pixel_t y) const
++{
++    if(m_paint_reach == unbounded_paint) return true;
++    const pixel_t reach(m_paint_reach);
++    return x + m_bounds.left() <= clip.right() + reach && x + m_bounds.right() >= clip.left() - reach &&
++           y + m_bounds.top() <= clip.bottom() + reach && y + m_bounds.bottom() >= clip.top() - reach;
++}
++
+ void litehtml::render_item::calc_bounds()
+ {
+     if(paints_subtree())
+     {
++        reset_paint_reach();
+         const margins shadow_extents = (src_el()->is_text() && src_el()->parent())
+                                            ? src_el()->parent()->css().text_shadow_extents()
+                                            : src_el()->css().text_shadow_extents();
+@@ -1748,18 +1780,17 @@ void litehtml::render_item::calc_bounds()
+             return true;
+         });
+ 
+-        if(!clips_overflow_x() || !clips_overflow_y())
++        const bool include_children = !clips_overflow_x() || !clips_overflow_y();
++        for(const auto& el : m_children)
+         {
+-            for(auto& el : m_children)
++            el->calc_bounds();
++            m_paint_reach = std::max(m_paint_reach, el->m_paint_reach);
++            if(include_children && !el->is_viewport_fixed())
+             {
+-                if(!el->is_viewport_fixed())
+-                {
+-                    el->calc_bounds();
+-                    auto child_bounds = el->has_transform() ? project_item(*el, 0_px, 0_px, false).bounds(el->m_bounds) : el->m_bounds;
+-                    child_bounds.x    += m_pos.x;
+-                    child_bounds.y    += m_pos.y;
+-                    m_bounds.add_bounds(child_bounds);
+-                }
++                auto child_bounds = el->has_transform() ? project_item(*el, 0_px, 0_px, false).bounds(el->m_bounds) : el->m_bounds;
++                child_bounds.x    += m_pos.x;
++                child_bounds.y    += m_pos.y;
++                m_bounds.add_bounds(child_bounds);
+             }
+         }
+     }
+@@ -1785,8 +1816,10 @@ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t
+     if(skip())
+     {
+         m_bounds = {};
++        m_paint_reach = 0;
+         return;
+     }
++    reset_paint_reach();
+     if(options != nullptr)
+     {
+         // Only a single render generation can reuse these measurements. Wait
+@@ -1830,6 +1863,7 @@ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t
+     auto inline_processed = for_inline_boxes(std::ref(add_inline_box));
+ 
+     auto add_bounds = [this](const std::shared_ptr<render_item>& el) {
++        m_paint_reach = std::max(m_paint_reach, el->m_paint_reach);
+         if(!el->is_viewport_fixed())
+         {
+             auto child_bounds = el->has_transform() ? project_item(*el, 0_px, 0_px, false).bounds(el->m_bounds) : el->m_bounds;
+@@ -1975,19 +2009,7 @@ void litehtml::render_item::draw_stacking_context(uint_ptr hdc, pixel_t x, pixel
+         }
+     }
+ 
+-    bool process = true;
+-    if(clip)
+-    {
+-        auto bounds  = m_bounds;
+-        bounds.x    += x - get_scroll_left();
+-        bounds.y    += y - get_scroll_top();
+-        if(!clip->does_intersect(&bounds))
+-        {
+-            process = false;
+-        }
+-    }
+-
+-    if(process)
++    if(!clip || intersects_paint(*clip, x, y))
+     {
+         draw_children(hdc, x, y, clip, draw_block, 0, this, cur_clipping, abs_clipping, fixed_clipping);
+         draw_children(hdc, x, y, clip, draw_floats, 0, this, cur_clipping, abs_clipping, fixed_clipping);
+@@ -2072,16 +2094,7 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+         return;
+     }
+ 
+-    if(clip && flag != draw_positioned)
+-    {
+-        auto bounds  = m_bounds;
+-        bounds.x    += x - get_scroll_left();
+-        bounds.y    += y - get_scroll_top();
+-        if(!clip->does_intersect(&bounds))
+-        {
+-            return;
+-        }
+-    }
++    if(clip && !intersects_paint(*clip, x, y)) return;
+ 
+     position pos  = m_pos;
+     pos.x        += x - get_scroll_left();
+@@ -2100,6 +2113,9 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+         {
+             continue;
+         }
++        // Test the whole branch before opening opacity/mask layers, visiting
++        // each z-index, or asking the container to paint the child's own box.
++        if(clip && !el->intersects_paint(*clip, pos.x, pos.y)) continue;
+         if(el->paints_subtree())
+         {
+             const auto      child_position = el->src_el()->css().get_position();
+@@ -2725,7 +2741,7 @@ void litehtml::render_item::get_rendering_boxes(const std::function<void(const p
+ 
+     // Outlines and text shadows are painted outside the border/text box, so they have to be part
+     // of the reported area when the boxes are used for redraw invalidation.
+-    const pixel_t outline_extent = include_outline ? src_el()->css().outline_extent() : 0_px;
++    const pixel_t outline_extent = include_outline ? decoration_extent() : 0_px;
+     const margins shadow_extents =
+         include_outline ? ((src_el()->is_text() && src_el()->parent()) ? src_el()->parent()->css().text_shadow_extents()
+                                                                        : src_el()->css().text_shadow_extents())

@@ -1,0 +1,17 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 9ba1e15..e9d6926 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -745,6 +745,12 @@ namespace litehtml
+         } else if(name == _grid_column_gap_)
+         {
+             name = _column_gap_;
++        } else if(name > _text_shadow_)
++        {
++            // Horizontal writing maps the inline axis to x and the block axis to y.
++            const auto& key = _s(name);
++            if(key == "overflow-inline") name = _overflow_x_;
++            else if(key == "overflow-block") name = _overflow_y_;
+         }
+ 
+         const auto alias = logical_property_alias(name);

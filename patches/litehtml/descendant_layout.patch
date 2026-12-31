@@ -1,0 +1,88 @@
+diff --git a/src/element.cpp b/src/element.cpp
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -10,6 +10,7 @@
+ #include "el_before_after.h"
+ #include "render_text.h"
+ #include <climits>
++#include <map>
+ 
+ namespace litehtml
+ {
+@@ -887,12 +888,7 @@
+             update.changed_elements.push_back(shared_from_this());
+ 
+             const size_t old_children = children().size();
+-            std::string  old_layout;
+-            if(!update.layout_changed)
+-            {
+-                if(css().get_float() != float_none && shapes::has_contour(*this)) update.layout_changed = true;
+-                else old_layout = css().layout_signature();
+-            }
++            if(css().get_float() != float_none && shapes::has_contour(*this)) update.layout_changed = true;
+ 
+             // refresh_styles() also walks descendants. A newly matched pseudo
+             // on a descendant can add a box without changing its parent's display.
+@@ -902,11 +898,21 @@
+                 return (children.front()->tag() == __tag_before_ ? 1 : 0) |
+                        (children.back()->tag() == __tag_after_ ? 2 : 0);
+             };
+-            std::vector<std::tuple<element::ptr, style_display, bool, unsigned char>> old_displays;
++            // refresh_styles() consumes the descendant selector changes as well.
++            // Hold the shared styles until the new cascade has been computed,
++            // so a paint-only change here cannot conceal a size change below.
++            struct previous_style
++            {
++                element::ptr node;
++                std::shared_ptr<css_properties> style;
++                unsigned char pseudos;
++            };
++            std::vector<previous_style> previous;
+             if(!update.render_tree_changed)
+             {
+                 const auto save_displays = [&](const auto& self, const element::ptr& el) -> void {
+-                    old_displays.emplace_back(el, el->css().computed_display(), el->css().skips_contents(), generated(el));
++                    if(el->is_text()) return; // Text metrics come from the originating element.
++                    previous.push_back({el, el->m_css, generated(el)});
+                     for(const auto& child : el->children())
+                     {
+                         self(self, child);
+@@ -921,25 +927,30 @@
+             const auto doc = get_document();
+             if(doc->has_text_pseudos || doc->has_marker_pseudos) update.layout_changed = true;
+ 
+-            for(const auto& [el, display, skipped, pseudos] : old_displays)
+-            {
+-                if(el->css().computed_display() != display || el->css().skips_contents() != skipped ||
++            // Identical style pairs recur in lists. Compare their layout inputs
++            // once, without retaining serialized signatures for a whole tree.
++            std::map<const css_properties*, const css_properties*> compared;
++            for(const auto& [el, old, pseudos] : previous)
++            {
++                const auto& current = el->css();
++                if(current.computed_display() != old->computed_display() || current.skips_contents() != old->skips_contents() ||
+                    generated(el) != pseudos)
+                 {
+                     update.render_tree_changed = true;
+                     break;
+                 }
++                if(update.layout_changed || old.get() == &current) continue;
++                const auto found = compared.find(old.get());
++                if(found != compared.end() && found->second == &current) continue;
++                if(current.layout_signature() != old->layout_signature()) update.layout_changed = true;
++                else if(compared.size() < 256) compared[old.get()] = &current;
+             }
+             if(children().size() != old_children)
+             {
+                 // ::before/::after elements can be added or removed by refresh_styles (content: none).
+                 update.render_tree_changed = true;
+             }
+-            if(!update.layout_changed && ((css().get_float() != float_none && shapes::has_contour(*this)) ||
+-                                          css().layout_signature() != old_layout))
+-            {
+-                update.layout_changed = true;
+-            }
++            if(css().get_float() != float_none && shapes::has_contour(*this)) update.layout_changed = true;
+             const margins new_text_shadow_extents = css().text_shadow_extents();
+             const bool    text_shadow_changed =
+                 new_text_shadow_extents.left != old_text_shadow_extents.left ||

@@ -1,0 +1,400 @@
+#include "check.h"
+#include "quickjs_scan.h"
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <string>
+
+namespace {
+void value_roundtrips() {
+#if defined(_WIN64) && defined(_M_X64)
+    static_assert(sizeof(JSValue) == 8);
+#endif
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // Sweep every exponent and every possible high tag word. This includes
+    // signed zero, infinities, subnormal numbers, and both signs of NaN.
+    for (uint64_t hi = 0; hi < (1u << 17); ++hi) {
+        for (uint64_t lo : {0ull, 1ull, 0x7fffffffffffull}) {
+            const uint64_t bits = (hi << 47) | lo;
+            const auto d = std::bit_cast<double>(bits);
+            const auto v = JS_NewFloat64(ctx, d);
+            CHECK(JS_IsNumber(v) && !JS_VALUE_HAS_REF_COUNT(v));
+            double result;
+            CHECK(JS_ToFloat64(ctx, &result, v) == 0);
+            CHECK(std::isnan(d) ? std::isnan(result) : std::bit_cast<uint64_t>(result) == bits);
+        }
+    }
+    const std::string source = R"JS((() => {
+        const values = [-0, -Infinity, Infinity, 1.7976931348623157e308, 5e-324,
+            2147483648, -2147483649, 9007199254740991, -9007199254740991, NaN];
+        const floats = new Float64Array(values), words = new BigUint64Array(floats.buffer);
+        if (!values.every((v,i) => Object.is(floats[i],v))) return false;
+        if (words[0] !== 0x8000000000000000n || words[4] !== 1n || 1/floats[0] !== -Infinity) return false;
+        for (const bits of [0x7ff0000000000001n, 0x7ff5000000000000n, 0xffffffffffffffffn]) {
+            words[0] = bits;
+            if (!Number.isNaN(floats[0]) || typeof floats[0] !== 'number') return false;
+        }
+        const big = 0xffffffffffffffffn;
+        if (BigInt.asIntN(64,big) !== -1n || (big + 1n) !== 2n ** 64n) return false;
+        return Object.is(-0,-(0)) && !Object.is(-0,0) && (2147483647n+1n) === 2147483648n;
+    })())JS";
+    auto code = JS_Eval(ctx, source.c_str(), source.size(), "values.js", JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(code));
+    size_t len = 0;
+    auto* bytes = JS_WriteObject(ctx, &len, code, JS_WRITE_OBJ_BYTECODE);
+    CHECK(bytes && len);
+    auto copy = JS_ReadObject(ctx, bytes, len, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, bytes);
+    CHECK(!JS_IsException(copy));
+    for (auto program : {code, copy}) {
+        auto v = JS_EvalFunction(ctx, program);
+        CHECK(JS_IsBool(v) && JS_ToBool(ctx, v) == 1);
+        JS_FreeValue(ctx, v);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+void property_transitions() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    const std::string source = R"JS((function () {
+        'use strict';
+        const obj = {x: 1}, get = () => obj.y, set = v => obj.y = v;
+        Object.defineProperty(obj, 'x', {get});
+        Object.defineProperty(obj, 'x', {set});
+        for (let i = 0; i < 64; ++i) obj[i + 'z'] = i;
+        for (let i = 0; i < 50; ++i) delete obj[i + 'z'];
+        obj.x = 10;
+        if (obj.x !== 10 || Object.getOwnPropertyDescriptor(obj, 'x').get !== get) return false;
+        Object.defineProperty(obj,'x',{value:43});
+        if (obj.x !== 43 || !delete obj.x) return false;
+        Object.defineProperty(obj, 'x', {get, set});
+        if (Reflect.defineProperty(obj, 'x', {get: () => 0})) return false;
+        const f = function() {};
+        if (f.prototype.constructor !== f || !(new f instanceof f)) return false;
+        const desc = Object.getOwnPropertyDescriptor(arguments, 'callee');
+        try { arguments.callee; } catch (e) { return e instanceof TypeError && desc.get === desc.set; }
+        return false;
+    })())JS";
+    for (int i = 0; i < 12; ++i) {
+        auto v = JS_Eval(ctx, source.c_str(), source.size(), "properties.js", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsBool(v) && JS_ToBool(ctx, v) == 1);
+        JS_FreeValue(ctx, v);
+        JS_RunGC(rt);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+void closure_storage() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    JS_SetMemoryLimit(rt, 12u * 1024 * 1024);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    auto obj = JS_NewObject(ctx);
+    const auto id = JS_GetClassID(obj);
+    JSClassID actual = 0;
+    CHECK(JS_SetPropertyStr(ctx, obj, "value", JS_NewInt32(ctx, 42)) > 0);
+    CHECK(!JS_GetAnyOpaque(obj, &actual) && actual == id && !JS_GetOpaque(obj, id));
+    CHECK(JS_SetOpaque(obj, &actual) < 0);
+    JS_FreeValue(ctx, obj);
+    const std::string source = R"JS((function () {
+        'use strict';
+        function make(x) { return function (y) { return x += y; }; }
+        const a = make(3), b = make(5), c = make(9), d = make(11);
+        const weak = new WeakMap([[a, 'a'], [b, 'b']]);
+        if (a === b || a(2) !== 5 || b(3) !== 8 || weak.get(b) !== 'b') return false;
+        if (Reflect.ownKeys(a).join(',') !== 'length,name,prototype') return false;
+        if (Reflect.set(a, 'name', 'bad') || Reflect.set(a, 'length', 5)) return false;
+        Object.defineProperty(a, 'length', {value: 20, writable: true});
+        a.length++;
+        Object.defineProperty(a, 'name', {get() { return 'only a'; }});
+        if (a.name !== 'only a' || a.length !== 21 || b.name !== '' || b.length !== 1) return false;
+        delete b.name;
+        if (Object.hasOwn(b, 'name') || !Object.hasOwn(c, 'name')) return false;
+        c.prototype = {x: 1};
+        if (new c(0).x !== 1 || new d(0).x || d.prototype.constructor !== d) return false;
+        const e = make(0), f = make(0), g = make(0);
+        Object.freeze(e);
+        f.extra = f;
+        Object.setPrototypeOf(g, null);
+        if ('extra' in g || !Object.isFrozen(e) || !Object.isExtensible(f)) return false;
+        if (g.prototype === e.prototype || g(2) !== 2) return false;
+        const shared = {a, b, c};
+        for (let i = 0; i < 30; i++) shared[i + 'k'] = () => i;
+        for (let i = 0; i < 27; i++) delete shared[i + 'k'];
+        if (shared.a(1) !== 6 || shared['29k']() !== 29) return false;
+        class Parent { get n() { return shared.b(1); } }
+        class Child extends Parent { get n() { return super.n + shared.a(1); } }
+        function* suspended(x) { yield () => ++x; return x; }
+        const iterator = suspended(6), increment = iterator.next().value;
+        return new Child().n === 16 && increment() === 7 && iterator.next().value === 7 && increment() === 8;
+    })())JS";
+    for (int i = 0; i < 8; ++i) {
+        auto result = JS_Eval(ctx, source.c_str(), source.size(), "closures.js", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+        JS_FreeValue(ctx, result);
+        JS_RunGC(rt);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+struct Checkpoints {
+    unsigned stop, seen = 0;
+    static int poll(JSContext*, void* opaque) {
+        auto& checks = *static_cast<Checkpoints*>(opaque);
+        return ++checks.seen == checks.stop;
+    }
+};
+
+// Count polls without a wall clock, then cancel at each one. Compile-only
+// keeps execution loop polls from hiding a missing parser checkpoint.
+enum class Input { Script, Json, Module };
+unsigned parse(const std::string& input, Input kind, unsigned stop = 0) {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    JS_SetMemoryLimit(rt, 12u * 1024 * 1024);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    JSMemoryUsage initial{};
+    JS_ComputeMemoryUsage(rt, &initial);
+    Checkpoints checks{stop};
+    JS_SetInterruptHandler(rt, Checkpoints::poll, &checks);
+    auto result = JS_UNDEFINED;
+    if (kind == Input::Json) result = JS_ParseJSON(ctx, input.c_str(), input.size(), "data.json");
+    else if (kind == Input::Module) {
+        if (SBL_ScanModule(ctx, input.c_str(), input.size()) < 0) result = JS_EXCEPTION;
+    } else result = JS_Eval(ctx, input.c_str(), input.size(), "bundle.js",
+                            JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    JS_SetInterruptHandler(rt, nullptr, nullptr);
+    if (JS_IsException(result) != (stop != 0))
+        std::fprintf(stderr, "input %d, stop %u, reached %u polls\n", int(kind), stop, checks.seen);
+    CHECK(JS_IsException(result) == (stop != 0));
+    if (stop) {
+        const auto error = JS_GetException(ctx);
+        CHECK(JS_IsUncatchableError(error));
+        JS_FreeValue(ctx, error);
+    }
+    JS_FreeValue(ctx, result);
+    JS_RunGC(rt);
+    JSMemoryUsage usage{};
+    JS_ComputeMemoryUsage(rt, &usage);
+    CHECK(usage.js_func_count == 0);
+    if (stop) CHECK(usage.atom_count == initial.atom_count);
+    const auto fresh = JS_Eval(ctx, "6*7", 3, "fresh.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsNumber(fresh) && JS_VALUE_GET_INT(fresh) == 42);
+    JS_FreeValue(ctx, fresh);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return checks.seen;
+}
+
+void single_function_checkpoints() {
+    // A single function has only two function boundaries (including the
+    // top-level wrapper). Force interrupts during each bytecode rewrite,
+    // as well as the debug-table and stack passes. Unique property names
+    // expose leaked atoms on either side of a partially rewritten buffer.
+    std::string input = "function bundle(obj,n){let x=0;try{\n";
+    for (int i = 0; i < 2400; ++i) {
+        input += "if(n){obj.k" + std::to_string(i) + "++;x+=obj?.value??0;}else{x--;}\n";
+    }
+    input += "}finally{obj.done=x;}return x}";
+    const auto scan = parse(input, Input::Module);
+    const auto full = parse(input, Input::Script);
+    std::printf("single function: %u scan polls, %u full polls\n", scan, full);
+    // The lexer sees fewer than 70,000 tokens. A scan finishes after
+    // resolving names, while a full compile must keep polling past that.
+    CHECK(scan > 8 && full > scan + 5);
+    for (unsigned i = 1; i <= scan; ++i) CHECK(parse(input, Input::Module, i) == i);
+    for (unsigned i = 1; i <= full; ++i) CHECK(parse(input, Input::Script, i) == i);
+}
+
+void module_validation() {
+    // Check the worker against normal compilation, including errors found
+    // during scope resolution after a successful parse.
+    for (std::string input : {
+        "export const answer = 42; throw new Error('must not run')",
+        "class C { #x = 1; m() { return () => this.#x } } export {C}",
+        "const f = (x = 1) => () => eval('x'); export default await f()?.()",
+        "let x; {let x; function y() { return x; }} export {x as default}",
+        "export default /(?<item>[a-z]+)/u; import('./dynamic.js')",
+        "export { missing };", "function f() { return this.#missing; }",
+        "class C { #x; get() { return () => this.#y } }", "class C { #x; #x; }",
+        "let x = 1; const x = 2;", "function f(a,a) {}", "export default /[/;",
+        "export default 1; export default 2;", "with ({}) {}", "return 1;"}) {
+        auto* rt = JS_NewRuntime();
+        CHECK(rt);
+        auto* ctx = JS_NewContextRaw(rt);
+        CHECK(ctx);
+        JS_AddIntrinsicRegExpCompiler(ctx);
+        const bool accepted = SBL_ScanModule(ctx, input.c_str(), input.size()) == 0;
+        if (!accepted) JS_FreeValue(ctx, JS_GetException(ctx));
+        JSMemoryUsage usage{};
+        JS_ComputeMemoryUsage(rt, &usage);
+        CHECK(!usage.js_func_count && !usage.js_func_code_size && !usage.js_func_pc2line_count);
+        JS_FreeContext(ctx);
+        ctx = JS_NewContext(rt);
+        CHECK(ctx);
+        auto full = JS_Eval(ctx, input.c_str(), input.size(), "full.js", JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        CHECK(accepted == !JS_IsException(full));
+        JS_FreeValue(ctx, full);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
+void branch_offsets() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    JS_SetMemoryLimit(rt, 12u * 1024 * 1024);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // Mix shortened forward jumps with backward loops, catch/finally,
+    // lexical closures and with-scope jumps whose operands follow an atom.
+    for (int count : {1, 6, 17, 31, 63, 128, 12000}) {
+        std::string input = R"JS((function test() {
+            let x = 0;
+            for (let i=0; i<3; ++i) {
+                try {
+                    if (i===1) throw 13;
+                    if (i===0) { x++;x++;x++;x++;x++;x++; }
+                    if (i===2) {
+        )JS";
+        for (int i = 0; i < count; ++i) input += "x++;\n";
+        input += R"JS(}
+                } catch(e) { x+=e; continue; }
+                finally { x+=2; }
+                with({n: 5}) { x += n; }
+            }
+            return (()=>x)();
+        })())JS";
+        auto code = JS_Eval(ctx, input.c_str(), input.size(), "branches.js", JS_EVAL_FLAG_COMPILE_ONLY);
+        CHECK(!JS_IsException(code));
+        size_t bytes = 0;
+        auto* data = JS_WriteObject(ctx, &bytes, code, JS_WRITE_OBJ_BYTECODE);
+        CHECK(data && bytes);
+        auto restored = JS_ReadObject(ctx, data, bytes, JS_READ_OBJ_BYTECODE);
+        js_free(ctx, data);
+        CHECK(!JS_IsException(restored));
+        for (auto program : {code, restored}) {
+            auto result = JS_EvalFunction(ctx, program);
+            CHECK(JS_IsNumber(result) && JS_VALUE_GET_INT(result) == count + 35);
+            JS_FreeValue(ctx, result);
+        }
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+void debug_positions(bool large) {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    JS_SetMemoryLimit(rt, 12u * 1024 * 1024);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    const int statements = large ? 3500 : 3;
+    std::string source = "(function outer(){\nfunction inner(n){\n";
+    for (int i = 0; i < statements; ++i) source += i % 10 ? "n += 1;\n" : "if(n) {n++;n++;n++;n++;n++;n++;}\n";
+    source += "throw new Error('marker');\n}\nreturn inner(0);\n})()";
+    auto code = JS_Eval(ctx, source.c_str(), source.size(), "lines.js",
+                        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(code));
+    JSMemoryUsage usage{};
+    JS_ComputeMemoryUsage(rt, &usage);
+    CHECK(usage.js_func_pc2line_count && (usage.js_func_pc2line_size > 4096) == large);
+    size_t bytes = 0;
+    auto* data = JS_WriteObject(ctx, &bytes, code, JS_WRITE_OBJ_BYTECODE);
+    CHECK(data && bytes);
+    auto restored = JS_ReadObject(ctx, data, bytes, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, data);
+    CHECK(!JS_IsException(restored));
+    // Deserialized functions own separate line tables. Both paths must retain
+    // the original line number and release all their storage after execution.
+    for (auto program : {code, restored}) {
+        CHECK(JS_IsException(JS_EvalFunction(ctx, program)));
+        auto error = JS_GetException(ctx);
+        auto stack = JS_GetPropertyStr(ctx, error, "stack");
+        const auto* text = JS_ToCString(ctx, stack);
+        CHECK(text && std::string(text).find("lines.js:" + std::to_string(statements + 3) + ":") != std::string::npos);
+        JS_FreeCString(ctx, text);
+        JS_FreeValue(ctx, stack);
+        JS_FreeValue(ctx, error);
+        JS_RunGC(rt);
+    }
+    JS_ComputeMemoryUsage(rt, &usage);
+    CHECK(!usage.js_func_count && !usage.js_func_pc2line_count);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+void packed_positions() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    JS_SetMemoryLimit(rt, 12u * 1024 * 1024);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // Exercise both packed layouts and a location too wide for either one.
+    for (int line : {2, 2047, 2048, 65001}) {
+        for (int column : {1, 2047, 2048, 100000}) {
+            std::string source = "(function f(){" + std::string(line-1, '\n') +
+                                 std::string(column-1, ' ') + "missing();})()";
+            auto result = JS_Eval(ctx, source.c_str(), source.size(), "wide.js", JS_EVAL_TYPE_GLOBAL);
+            CHECK(JS_IsException(result));
+            auto error = JS_GetException(ctx);
+            auto stack = JS_GetPropertyStr(ctx, error, "stack");
+            const auto* text = JS_ToCString(ctx, stack);
+            const auto position = "wide.js:" + std::to_string(line) + ":" + std::to_string(column) + ")";
+            if (text && std::string_view(text).find(position) == std::string_view::npos)
+                std::fprintf(stderr, "Expected %s in %s\n", position.c_str(), text);
+            CHECK(text && std::string_view(text).find(position) != std::string_view::npos);
+            JS_FreeCString(ctx, text);
+            JS_FreeValue(ctx, stack);
+            JS_FreeValue(ctx, error);
+        }
+    }
+    JS_RunGC(rt);
+    // The simultaneous parse and rewrite buffers used to exceed the page heap.
+    std::string source = "(function run(x,n){";
+    for (int i = 0; i < 140000; ++i) source += "x+=n;";
+    source += "return x;})(1,3)";
+    auto result = JS_Eval(ctx, source.c_str(), source.size(), "large.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsNumber(result) && JS_VALUE_GET_INT(result) == 420001);
+    JS_FreeValue(ctx, result);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+}
+
+int main() {
+    value_roundtrips();
+    property_transitions();
+    closure_storage();
+    packed_positions();
+    single_function_checkpoints();
+    branch_offsets();
+    module_validation();
+    debug_positions(false);
+    debug_positions(true);
+    std::string script = "(function bundle(n){return [", json = "[";
+    for (int i = 0; i < 1400; ++i) script += "function inner(x){return n+x},";
+    script += "]})(1)";
+    for (int i = 0; i < 6000; ++i) json += R"({"s":"text","x":[1,2]},)";
+    json.back() = ']';
+    for (auto kind : {Input::Script, Input::Json, Input::Module}) {
+        const auto& input = kind == Input::Json ? json : script;
+        const auto polls = parse(input, kind);
+        std::printf("input %d: %u polls\n", int(kind), polls);
+        // The JS lexer alone sees fewer than 20,000 tokens. More polls
+        // must come from the pass compiling the nested functions.
+        CHECK(polls >= 6);
+        for (unsigned i = 1; i <= polls; ++i) CHECK(parse(input, kind, i) >= i);
+    }
+}

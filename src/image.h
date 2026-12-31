@@ -15,7 +15,7 @@ struct WebpImage {
 };
 WebpImage shrink_png(std::span<const unsigned char> png, unsigned max_edge);
 
-// Decodes one frame of PNG, JPEG, BMP, GIF, ICO or a static WebP into a compact
+// Decodes PNG, JPEG, BMP, GIF, ICO, static WebP or passive SVG (up to 1 MiB) into a compact
 // top-down premultiplied BGRA raster that fits inside max_edge with the aspect
 // preserved and never enlarged. original_width/height keep the source size.
 //
@@ -23,7 +23,10 @@ WebpImage shrink_png(std::span<const unsigned char> png, unsigned max_edge);
 // sources over 8192 px on an axis or over 24 M pixels, max_edge or max_bytes of
 // zero, and any target whose pixel bytes would exceed max_bytes, which is a
 // hard bound on the returned vector.
-Raster decode_image(std::span<const unsigned char> data, unsigned max_edge, std::size_t max_bytes);
+// Only inline SVGs participate in page paint. Their sanitized source shares a
+// small, caller-provided document allowance. External images keep no source.
+Raster decode_image(std::span<const unsigned char> data, unsigned max_edge, std::size_t max_bytes,
+                    std::size_t* inline_svg_bytes = nullptr);
 
 // Non-interactive export: reads a PNG, shrinks it to max_edge (1..1536) and
 // writes a new WebP. The destination must not exist (CREATE_NEW) and is deleted

@@ -1,0 +1,294 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index 186da6a..76068b5 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -64,6 +64,10 @@ namespace litehtml
+         white_space      m_white_space = white_space_normal;
+         text_layout      m_text;
+         block_spacing    m_spacing;
++        int m_math_depth = 0;
++        bool m_math_layout = false, m_math_compact = false, m_math_cramped = false;
++        void compute_math(const html_tag& el);
++        pixel_t math_size(const class element* parent, pixel_t inherited) const;
+         std::shared_ptr<const line_clamp_style> m_limit;
+         void compute_line_limit(const html_tag& el);
+         void compute_spacing(const html_tag& el, const std::shared_ptr<document>& doc);
+@@ -216,6 +220,9 @@ namespace litehtml
+         overflow get_overflow_x() const;
+         overflow get_overflow_y() const;
+ 
++        bool math_layout() const { return m_math_layout; }
++        bool math_compact() const { return m_math_compact; }
++        bool math_cramped() const { return m_math_cramped; }
+         const line_clamp_style* limit() const { return m_limit.get(); }
+         bool discards_overflow() const { return m_limit && m_limit->discard; }
+         const block_spacing& spacing() const { return m_spacing; }
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index 114e188..c4dce4e 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -69,10 +69,10 @@ namespace litehtml
+     // ==========================================================
+     // CSS Property: display
+     // ==========================================================
+-    inline constexpr auto style_display_strings = split_css_values<21>(
++    inline constexpr auto style_display_strings = split_css_values<22>(
+         "none;block;inline;inline-block;inline-table;list-item;table;table-caption;table-cell;table-column;"
+         "table-column-group;table-footer-group;table-header-group;table-row;table-row-group;inline-text;flex;"
+-        "inline-flex;grid;inline-grid;contents");
++        "inline-flex;grid;inline-grid;contents;math");
+ 
+     enum style_display
+     {
+@@ -97,13 +97,15 @@ namespace litehtml
+         display_grid,
+         display_inline_grid,
+         display_contents,
++        display_math,
++        display_inline_math,
+     };
+ 
+     // ==========================================================
+     // CSS Property: font-size
+     // ==========================================================
+     inline constexpr auto font_size_strings =
+-        split_css_values<9>("xx-small;x-small;small;medium;large;x-large;xx-large;smaller;larger");
++        split_css_values<11>("xx-small;x-small;small;medium;large;x-large;xx-large;smaller;larger;xxx-large;math");
+ 
+     enum font_size
+     {
+@@ -116,6 +118,8 @@ namespace litehtml
+         font_size_xx_large,
+         font_size_smaller,
+         font_size_larger,
++        font_size_xxx_large,
++        font_size_math,
+     };
+ 
+     // ==========================================================
+@@ -442,7 +446,10 @@ namespace litehtml
+         text_transform_lowercase,
+         text_transform_case_mask = 3,
+         text_transform_full_width = 4,
+-        text_transform_full_size_kana = 8
++        text_transform_full_size_kana = 8,
++        // Math alphabet variants are mutually exclusive with case and width flags.
++        text_transform_math = 16,
++        text_transform_math_last = 18 * text_transform_math
+     };
+ 
+     // ==========================================================
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 0723690..548e287 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -98,6 +98,7 @@ namespace litehtml
+         std::string                   m_culture;
+         document_mode                 m_mode              = no_quirks_mode;
+         bool                          m_finalized         = false;
++        bool                          m_has_mathml        = false;
+         bool                          m_focus_visible     = false;
+         bool                          m_redraw_requested  = false;
+         uint64_t                      m_layout_generation = 0;
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index e8c1f9b..d035881 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -70,6 +70,7 @@ namespace litehtml
+         // elements. Keep their original bytes and fall back for longer values.
+         char                   m_marker[12]{};
+         uint32_t               m_pseudos = 0;
++        bool                   m_mathml = false;
+         std::shared_ptr<const class_attribute> m_classes;
+         using attribute_map = std::map<std::string, std::string, std::less<>>;
+         std::unique_ptr<attribute_map> m_attrs;
+@@ -97,6 +98,8 @@ namespace litehtml
+ 
+       public:
+         explicit html_tag(const std::shared_ptr<document>& doc);
++        bool is_mathml() const { return m_mathml; }
++        void set_mathml() { m_mathml = true; }
+         uint32_t css_random_id() const;
+         bool update_container_matches();
+         // constructor for anonymous wrapper boxes
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index bdf9cbe..203032b 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -240,6 +240,7 @@ namespace litehtml
+         void parse_align_self(string_id name, const css_token_vector& tokens, bool important);
+         void parse_grid(string_id name, const css_token_vector& tokens, bool important);
+         void parse_columns(const css_token_vector& tokens, bool important);
++        bool parse_math_property(string_id name, const css_token_vector& tokens, bool important, bool variables);
+         bool parse_line_clamp(string_id name, const css_token_vector& tokens, bool important, bool variables);
+         bool parse_block_spacing(string_id name, const css_token_vector& tokens, bool important, bool variables);
+         bool parse_gap_rule(string_id name, const css_token_vector& tokens, bool important, bool variables,
+diff --git a/include/litehtml/types.h b/include/litehtml/types.h
+index 7394715..db7e378 100644
+--- a/include/litehtml/types.h
++++ b/include/litehtml/types.h
+@@ -342,6 +342,7 @@ namespace litehtml
+         pixel_t line_height = 0_px;
+         // True to call draw text function for spaces. If False, just use space width without draw.
+         bool draw_spaces = true;
++        unsigned char math_script = 0, math_script_script = 0;
+         // The baseline shift for subscripts.
+         pixel_t sub_shift;
+         // The baseline shift for superscripts.
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 0d09676..b4894cf 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -33,6 +33,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     m_el_position = static_cast<element_position>(
+         el->get_property<int>(_position_, false, element_position_static, offset(m_el_position)));
+     m_display = static_cast<style_display>(el->get_property<int>(_display_, false, display_inline, offset(m_display)));
++    compute_math(*el);
+     m_visibility =
+         static_cast<visibility>(el->get_property<int>(_visibility_, true, visibility_visible, offset(m_visibility)));
+     m_float = static_cast<element_float>(el->get_property<int>(_float_, false, float_none, offset(m_float)));
+@@ -582,7 +583,13 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+ 
+     pixel_t font_size = parent_sz;
+ 
+-    if(sz.is_predefined())
++    if(sz.is_predefined() && sz.predef() == font_size_math)
++    {
++        font_size = math_size(el_parent.get(), parent_sz);
++    } else if(sz.is_predefined() && sz.predef() == font_size_xxx_large)
++    {
++        font_size = doc_font_size * 3_px;
++    } else if(sz.is_predefined())
+     {
+         int idx_in_table = round_f(doc_font_size.value() - 9);
+         if(idx_in_table >= 0 && idx_in_table <= 7)
+@@ -1153,6 +1160,11 @@ std::string litehtml::css_properties::layout_signature() const
+         add_int("block_spacing", m_spacing.trim | m_spacing.align << 8 | m_spacing.insert << 12 | m_spacing.round << 16);
+     add_float("line_padding", m_text.line_padding);
+     if(m_text_overflow) append_overflow_hash(ret, *m_text_overflow);
++    if(m_math_layout || m_math_compact || m_math_cramped || m_math_depth)
++    {
++        add_int("math_depth", m_math_depth);
++        add_int("math_style", m_math_layout | m_math_compact << 1 | m_math_cramped << 2);
++    }
+     if(m_limit)
+     {
+         add_int("line_count", m_limit->lines);
+diff --git a/src/document.cpp b/src/document.cpp
+index 96eb5c3..0888503 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "css_interaction.h"
++#include "css_mathml.h"
+ #include "css_transform.h"
+ #include "css_shapes.h"
+ #include "document.h"
+@@ -205,6 +206,7 @@ namespace litehtml
+         if(master_styles != "")
+         {
+             m_master_css.parse_css_stylesheet(master_styles, "", shared_from_this());
++            if(m_has_mathml) m_master_css.parse_css_stylesheet(std::string(math_styles), "", shared_from_this());
+             m_master_css.sort_selectors();
+         }
+         if(m_mode == quirks_mode)
+@@ -447,6 +449,11 @@ namespace litehtml
+                     {
+                         parseTextNode = false;
+                     }
++                    if(ret && node->v.element.tag_namespace == GUMBO_NAMESPACE_MATHML)
++                    {
++                        m_has_mathml = true;
++                        if(auto math = std::dynamic_pointer_cast<html_tag>(ret)) math->set_mathml();
++                    }
+                     if(ret && source && node->v.element.tag == GUMBO_TAG_SVG)
+                     {
+                         ret->set_svg_source(get_source_text(node, *source));
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index 276d5e5..ceb4869 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "el_text.h"
++#include "css_mathml.h"
+ #include "css_sharing.h"
+ #include "render_item.h"
+ #include "render_text.h"
+@@ -236,7 +237,10 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+             word_tail   = m_text.substr(0, idx);
+             transformed = m_text.substr(idx);
+         }
+-        if(!transformed.empty())
++        if(m_css->get_text_transform() >= text_transform_math)
++        {
++            transform_math_text(transformed, m_css->get_text_transform());
++        } else if(!transformed.empty())
+         {
+             get_document()->container()->transform_text(transformed, m_css->get_text_transform());
+         }
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index e90817b..deff18d 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -576,7 +576,7 @@ namespace litehtml
+             pass->share(m_used_styles);
+             pass->share(m_selection_used_styles);
+         }
+-        auto* entry = pass ? pass->computed(m_style, ancestor ? ancestor->m_css : nullptr, tag(), is_replaced()) : nullptr;
++        auto* entry = pass && !is_mathml() ? pass->computed(m_style, ancestor ? ancestor->m_css : nullptr, tag(), is_replaced()) : nullptr;
+         if(entry && entry->computed)
+         {
+             m_style.replace(entry->resolved);
+diff --git a/src/render_block.cpp b/src/render_block.cpp
+index 9669e1b..c919c54 100644
+--- a/src/render_block.cpp
++++ b/src/render_block.cpp
+@@ -1,4 +1,5 @@
+ #include "render_block.h"
++#include "css_mathml.h"
+ 
+ #include "document.h"
+ #include "document_container.h"
+@@ -51,6 +52,11 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_block::init()
+ {
+     std::shared_ptr<render_item> ret;
+ 
++    if(css().math_layout())
++    {
++        if(auto math = init_math_layout(*this)) return math;
++    }
++
+     // Initialize indexes for list items
+     if(src_el()->css().get_display() == display_list_item &&
+        src_el()->css().get_list_style_type() >= list_style_type_armenian)
+diff --git a/src/style.cpp b/src/style.cpp
+index 1551a7c..0bd96a9 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -177,7 +177,7 @@ namespace litehtml
+                 } else if(outside.empty() && is_one_of(keyword, "block", "inline"))
+                 {
+                     outside = keyword;
+-                } else if(inside.empty() && is_one_of(keyword, "flow", "flow-root", "table", "flex", "grid"))
++                } else if(inside.empty() && is_one_of(keyword, "flow", "flow-root", "table", "flex", "grid", "math"))
+                 {
+                     inside = keyword;
+                 } else
+@@ -198,6 +198,7 @@ namespace litehtml
+             if(inside == "flow") return in_line ? display_inline : display_block;
+             if(inside == "table") return in_line ? display_inline_table : display_table;
+             if(inside == "flex") return in_line ? display_inline_flex : display_flex;
++            if(inside == "math") return in_line ? display_inline_math : display_math;
+             if(inside == "grid") return in_line ? display_inline_grid : display_grid;
+             if(in_line && inside == "flow-root") return display_inline_block;
+             return std::nullopt;
+@@ -1496,6 +1497,7 @@ namespace litehtml
+         {
+             return parse_font_option(name, value, important, vars != var_check::none);
+         }
++        if(name > _text_shadow_ && parse_math_property(name, value, important, vars != var_check::none)) return;
+         if(name == _counter_reset_ || name == _counter_increment_ || (name > _text_shadow_ && _s(name) == "counter-set"))
+         {
+             if(vars != var_check::none) return add_parsed_property(name, property_value(value, important, true));

@@ -1,0 +1,638 @@
+diff --git a/include/litehtml/css_length.h b/include/litehtml/css_length.h
+index a0023e5..cee2146 100644
+--- a/include/litehtml/css_length.h
++++ b/include/litehtml/css_length.h
+@@ -11,6 +11,8 @@
+ namespace litehtml
+ {
+     struct css_math_expression;
++    // Parse a CSS resolution and return its canonical value in dppx.
++    bool parse_resolution(const css_token& token, float& resolution);
+     // from_token options (flags)
+     enum
+     {
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index e5e39ce..d8521a2 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -76,9 +76,10 @@ namespace litehtml
+         css_line_height_t       m_line_height{{}, 0_px};
+         list_style_type         m_list_style_type     = list_style_type_none;
+         list_style_position     m_list_style_position = list_style_position_outside;
+-        std::string             m_list_style_image;
++        std::vector<image>      m_list_style_image;
+         std::string             m_list_style_image_baseurl;
+-        std::optional<uint_ptr> m_list_style_image_id;
++        size                    m_marker_size;
++        pixel_t                 m_marker_gap = 0_px;
+         background              m_bg;
+         mask                    m_mask;
+         box_decoration_break    m_box_decoration_break = box_decoration_break_slice;
+@@ -153,6 +154,7 @@ namespace litehtml
+ 
+         void      compute_font(const html_tag* el, const std::shared_ptr<document>& doc);
+         void      compute_background(const html_tag* el, const std::shared_ptr<document>& doc);
++        void      compute_image(image& source, const std::string& baseurl, const std::shared_ptr<document>& doc);
+         void      compute_mask(const html_tag* el, const std::shared_ptr<document>& doc);
+         void      compute_box_shadow(const html_tag* el, const std::shared_ptr<document>& doc);
+         void      compute_flex(const html_tag* el, const std::shared_ptr<document>& doc);
+@@ -284,12 +286,14 @@ namespace litehtml
+         list_style_position get_list_style_position() const;
+         void                set_list_style_position(list_style_position mListStylePosition);
+ 
+-        const std::string&             get_list_style_image() const;
+-        const std::optional<uint_ptr>& get_list_style_image_id() const
++        const std::vector<image>& get_list_style_image() const { return m_list_style_image; }
++        size marker_size() const { return m_marker_size; }
++        pixel_t marker_width() const
+         {
+-            return m_list_style_image_id;
++            if(m_display != display_list_item) return 0_px;
++            if(m_marker_size.width > 0_px) return m_marker_size.width + m_marker_gap;
++            return m_list_style_type == list_style_type_none ? 0_px : get_font_size();
+         }
+-        void set_list_style_image(const std::string& url);
+ 
+         const std::string& get_list_style_image_baseurl() const;
+         void               set_list_style_image_baseurl(const std::string& url);
+@@ -760,15 +764,6 @@ namespace litehtml
+         m_list_style_position = mListStylePosition;
+     }
+ 
+-    inline const std::string& css_properties::get_list_style_image() const
+-    {
+-        return m_list_style_image;
+-    }
+-    inline void css_properties::set_list_style_image(const std::string& url)
+-    {
+-        m_list_style_image = url;
+-    }
+-
+     inline const std::string& css_properties::get_list_style_image_baseurl() const
+     {
+         return m_list_style_image_baseurl;
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index b646e04..ae7603f 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -172,7 +172,7 @@ namespace litehtml
+     // ==========================================================
+     // CSS Property: list-style-type
+     // ==========================================================
+-    inline constexpr auto list_style_type_strings = split_css_values<22>(
++    inline constexpr auto list_style_type_strings = split_css_values<21>(
+         "none;circle;disc;square;armenian;cjk-ideographic;decimal;decimal-leading-zero;georgian;hebrew;hiragana;"
+         "hiragana-iroha;katakana;katakana-iroha;lower-alpha;lower-greek;lower-latin;lower-roman;upper-alpha;"
+         "upper-latin;upper-roman");
+diff --git a/include/litehtml/gradient.h b/include/litehtml/gradient.h
+index 8b47c5d..baa9419 100644
+--- a/include/litehtml/gradient.h
++++ b/include/litehtml/gradient.h
+@@ -143,10 +143,13 @@ namespace litehtml
+             type_gradient,
+         };
+         type                    type = type_none;
++        float                   resolution = 1; // selected image-set() density in dppx
+         std::string             url;
+         std::optional<uint_ptr> image_id;
+         gradient                m_gradient;
+ 
++        size intrinsic_size(document_container* container) const;
++
+         bool is_empty() const
+         {
+             switch(type)
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 02cac79..610792c 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -163,8 +163,8 @@ namespace litehtml
+         void parse_box_shadow(const css_token_vector& tokens, bool important, document_container* container);
+         void parse_text_shadow(const css_token_vector& tokens, bool important, document_container* container);
+ 
+-        bool parse_list_style_image(const css_token& tok, std::string& url);
+-        void parse_list_style(const css_token_vector& tokens, const std::string& baseurl, bool important);
++        void parse_list_style(const css_token_vector& tokens, const std::string& baseurl, bool important,
++                              document_container* container);
+ 
+         void parse_font(css_token_vector tokens, bool important);
+         void parse_text_decoration(const css_token_vector& tokens, bool important, document_container* container);
+diff --git a/src/background.cpp b/src/background.cpp
+index 86c7d12..e05dd32 100644
+--- a/src/background.cpp
++++ b/src/background.cpp
+@@ -12,6 +12,18 @@
+ namespace litehtml
+ {
+ 
++    size image::intrinsic_size(document_container* container) const
++    {
++        size result;
++        if(image_id && *image_id && resolution > 0)
++        {
++            container->get_image_size(*image_id, result);
++            result.width = std::min(result.width.value() / resolution, css_length::max_math_pixels);
++            result.height = std::min(result.height.value() / resolution, css_length::max_math_pixels);
++        }
++        return result;
++    }
++
+     bool litehtml::background::get_layer(int idx, position pos, const element* el,
+                                          const std::shared_ptr<render_item>& ri, background_layer& layer,
+                                          const position* box_override) const
+@@ -102,8 +114,7 @@ namespace litehtml
+             auto image_layer = get_image_layer(idx);
+             if(image_layer)
+             {
+-                litehtml::size img_size;
+-                el->get_document()->container()->get_image_size(image_layer->image_id, img_size);
++                auto img_size = m_image[idx].intrinsic_size(el->get_document()->container());
+                 if(img_size.width != 0_px && img_size.height != 0_px)
+                 {
+                     litehtml::size img_new_sz    = img_size;
+diff --git a/src/css_length.cpp b/src/css_length.cpp
+index b8f962e..7d0c29f 100644
+--- a/src/css_length.cpp
++++ b/src/css_length.cpp
+@@ -731,6 +731,16 @@ namespace litehtml
+         }
+     }
+ 
++    bool parse_resolution(const css_token& token, float& resolution)
++    {
++        if(token.type != DIMENSION && token.type != CV_FUNCTION) return false;
++        if(token.type == DIMENSION && token.n.number < 0) return false;
++        const auto expr = token.type == DIMENSION ? math_parser({token}, 0).parse() : math_parser::function(token, 0);
++        if(!expr || expr->type != resolution_type || expr->needs_conversion) return false;
++        resolution = calculation_value(expr->evaluate(0), true, css_units_none);
++        return true;
++    }
++
+     bool css_length::from_token(const css_token& token, int options, css_values keywords)
+     {
+         if(token.type == CV_FUNCTION)
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index d030411..800c18e 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -411,13 +411,24 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     m_list_style_position = static_cast<list_style_position>(
+         el->get_property<int>(_list_style_position_, true, list_style_position_outside, offset(m_list_style_position)));
+ 
+-    m_list_style_image = el->get_property<std::string>(_list_style_image_, true, "", offset(m_list_style_image));
+-    m_list_style_image_id.reset();
++    m_list_style_image = el->get_property<std::vector<image>>(_list_style_image_, true, {}, offset(m_list_style_image));
++    m_marker_size = {};
++    m_marker_gap = 0_px;
+     if(!m_list_style_image.empty())
+     {
+         m_list_style_image_baseurl =
+             el->get_property<std::string>(_list_style_image_baseurl_, true, "", offset(m_list_style_image_baseurl));
+-        m_list_style_image_id = doc->container()->load_image(m_list_style_image, m_list_style_image_baseurl, true);
++        if(m_display == display_list_item)
++        {
++            auto& marker = m_list_style_image.front();
++            compute_image(marker, m_list_style_image_baseurl, doc);
++            m_marker_size = marker.type == image::type_gradient ? size(font_size, font_size)
++                                                                : marker.intrinsic_size(doc->container());
++            if(m_font) m_marker_gap = doc->container()->text_width(" ", m_font);
++        }
++    } else
++    {
++        m_list_style_image_baseurl.clear();
+     }
+ 
+     m_order = el->get_property<int>(_order_, false, 0, offset(m_order));
+@@ -775,6 +786,25 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+     m_font             = doc->get_font(descr, &m_font_metrics);
+ }
+ 
++void litehtml::css_properties::compute_image(image& source, const std::string& baseurl, const document::ptr& doc)
++{
++    source.image_id.reset();
++    if(source.type == image::type_url)
++    {
++        if(!source.url.empty()) source.image_id = doc->container()->load_image(source.url, baseurl, true);
++        if(source.image_id.value_or(0) || source.m_gradient.is_empty()) return;
++        source.type = image::type_gradient; // image() supplied a fallback color
++    }
++    if(source.type == image::type_gradient)
++    {
++        for(auto& stop : source.m_gradient.m_colors)
++        {
++            if(stop.length) doc->cvt_units(*stop.length, m_font_metrics, 0_px);
++            if(stop.color.is_current_color) stop.color = m_color;
++        }
++    }
++}
++
+ void litehtml::css_properties::compute_background(const html_tag* el, const document::ptr& doc)
+ {
+     m_bg.m_color = get_color_property(el, _background_color_, false, web_color::transparent, offset(m_bg.m_color));
+@@ -814,28 +844,7 @@ void litehtml::css_properties::compute_background(const html_tag* el, const docu
+ 
+     for(auto& image : m_bg.m_image)
+     {
+-        image.image_id.reset();
+-        switch(image.type)
+-        {
+-
+-        case image::type_none:
+-            break;
+-        case image::type_url:
+-            if(!image.url.empty())
+-            {
+-                image.image_id = doc->container()->load_image(image.url, m_bg.m_baseurl, true);
+-            }
+-            break;
+-        case image::type_gradient:
+-            for(auto& item : image.m_gradient.m_colors)
+-            {
+-                if(item.length)
+-                {
+-                    doc->cvt_units(*item.length, m_font_metrics, 0_px);
+-                }
+-            }
+-            break;
+-        }
++        compute_image(image, m_bg.m_baseurl, doc);
+     }
+ }
+ 
+@@ -875,27 +884,7 @@ void litehtml::css_properties::compute_mask(const html_tag* el, const document::
+ 
+     for(auto& image : m_mask.m_image)
+     {
+-        image.image_id.reset();
+-        switch(image.type)
+-        {
+-        case image::type_none:
+-            break;
+-        case image::type_url:
+-            if(!image.url.empty())
+-            {
+-                image.image_id = doc->container()->load_image(image.url, m_mask.m_baseurl, true);
+-            }
+-            break;
+-        case image::type_gradient:
+-            for(auto& item : image.m_gradient.m_colors)
+-            {
+-                if(item.length)
+-                {
+-                    doc->cvt_units(*item.length, m_font_metrics, 0_px);
+-                }
+-            }
+-            break;
+-        }
++        compute_image(image, m_mask.m_baseurl, doc);
+     }
+ }
+ 
+@@ -1155,8 +1144,11 @@ std::string litehtml::css_properties::layout_signature() const
+ 
+     add_int("list_style_type", static_cast<int>(m_list_style_type));
+     add_int("list_style_position", static_cast<int>(m_list_style_position));
+-    add("list_style_image", m_list_style_image);
+-    add("list_style_image_baseurl", m_list_style_image_baseurl);
++    if(!m_list_style_image.empty())
++    {
++        add_float("marker_width", marker_width().value());
++        add_float("marker_height", m_marker_size.height.value());
++    }
+ 
+     // The font handle is not part of the layout: it is created from a description that also encodes
+     // text decoration and emphasis, so it changes for paint-only style changes. Measurement only
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 009ee0b..46dff45 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -450,7 +450,7 @@ namespace litehtml
+         draw_background(hdc, x, y, clip, clip_chain, ri);
+ 
+         if(m_css->get_display() == display_list_item &&
+-           (m_css->get_list_style_type() != list_style_type_none || m_css->get_list_style_image() != ""))
++           (m_css->get_list_style_type() != list_style_type_none || m_css->marker_size().width > 0_px))
+         {
+             clipping marker_clipping;
+             clip_chain = ri->make_children_clipping(x, y, clip_chain, marker_clipping);
+@@ -1727,15 +1727,23 @@ namespace litehtml
+     void litehtml::html_tag::draw_list_marker(uint_ptr hdc, const position& pos, const clipping* clip_chain,
+                                               const std::shared_ptr<render_item>& ri)
+     {
+-        list_marker lm;
+-
+-        size img_size;
+-        lm.image_id = css().get_list_style_image_id();
+-        if(lm.image_id)
+-        {
+-            get_document()->container()->get_image_size(*lm.image_id, img_size);
++        const auto img_size = css().marker_size();
++        if(img_size.width > 0_px && img_size.height > 0_px)
++        {
++            background_layer layer;
++            auto x = pos.x;
++            if(css().get_list_style_position() == list_style_position_outside)
++                x -= ri->get_paddings().left + ri->get_borders().left + css().marker_width();
++            const auto y = pos.y + std::max(0_px, (css().line_height().computed_value - img_size.height) / 2_px);
++            layer.border_box = layer.origin_box = layer.clip_box = position(x, y, img_size.width, img_size.height);
++            layer.repeat = background_repeat_no_repeat;
++            background marker;
++            marker.m_image = css().get_list_style_image();
++            marker.draw_layer(hdc, 0, layer, get_document()->container(), clip_chain);
++            return;
+         }
+ 
++        list_marker lm;
+         pixel_t ln_height = css().line_height().computed_value;
+         pixel_t sz_font   = css().get_font_size();
+         lm.pos.x          = pos.x;
+@@ -1758,21 +1766,6 @@ namespace litehtml
+             lm.index      = -1;
+         }
+ 
+-        if(img_size.width != 0_px && img_size.height != 0_px)
+-        {
+-            if(lm.pos.y + img_size.height > pos.y + pos.height)
+-            {
+-                lm.pos.y = pos.y + pos.height - img_size.height;
+-            }
+-            if(img_size.width > lm.pos.width)
+-            {
+-                lm.pos.x -= img_size.width - lm.pos.width;
+-            }
+-
+-            lm.pos.width  = img_size.width;
+-            lm.pos.height = img_size.height;
+-        }
+-
+         if(m_css->get_list_style_position() == list_style_position_outside)
+         {
+             if(m_css->get_list_style_type() >= list_style_type_armenian)
+diff --git a/src/mask.cpp b/src/mask.cpp
+index f3fa3ea..f44cc1b 100644
+--- a/src/mask.cpp
++++ b/src/mask.cpp
+@@ -87,8 +87,7 @@ namespace litehtml
+ 
+         if(layer.source.type == image::type_url && layer.source.image_id)
+         {
+-            litehtml::size image_size;
+-            el->get_document()->container()->get_image_size(*layer.source.image_id, image_size);
++            auto image_size = layer.source.intrinsic_size(el->get_document()->container());
+             if(image_size.width != 0_px && image_size.height != 0_px)
+             {
+                 litehtml::size image_size_scaled = image_size;
+diff --git a/src/render_block.cpp b/src/render_block.cpp
+index 4ba1006..1bab377 100644
+--- a/src/render_block.cpp
++++ b/src/render_block.cpp
+@@ -340,13 +340,7 @@ litehtml::pixel_t litehtml::render_item_block::_render(pixel_t x, pixel_t y,
+ 
+     if(src_el()->css().get_display() == display_list_item)
+     {
+-        const auto& image_id = src_el()->css().get_list_style_image_id();
+-        if(image_id)
+-        {
+-            size sz;
+-            src_el()->get_document()->container()->get_image_size(*image_id, sz);
+-            m_pos.height = std::max(m_pos.height, sz.height);
+-        }
++        m_pos.height = std::max(m_pos.height, src_el()->css().marker_size().height);
+     }
+ 
+     ret_width += content_offset_width();
+diff --git a/src/render_inline_context.cpp b/src/render_inline_context.cpp
+index 0497f22..790ff3f 100644
+--- a/src/render_inline_context.cpp
++++ b/src/render_inline_context.cpp
+@@ -233,11 +233,9 @@ void litehtml::render_item_inline_context::fix_line_width(element_float flt, con
+ 
+             if(m_line_boxes.size() == 1)
+             {
+-                if(src_el()->css().get_list_style_type() != list_style_type_none &&
+-                   src_el()->css().get_list_style_position() == list_style_position_inside)
++                if(src_el()->css().get_list_style_position() == list_style_position_inside)
+                 {
+-                    pixel_t sz_font  = src_el()->css().get_font_size();
+-                    line_left       += sz_font;
++                    line_left += src_el()->css().marker_width();
+                 }
+ 
+                 if(src_el()->css().get_text_indent().has_percentage() ||
+@@ -294,10 +292,9 @@ litehtml::pixel_t litehtml::render_item_inline_context::new_box(const line_box_i
+     pixel_t text_indent       = 0_px;
+     if(m_line_boxes.empty())
+     {
+-        if(src_el()->css().get_list_style_type() != list_style_type_none &&
+-           src_el()->css().get_list_style_position() == list_style_position_inside)
++        if(src_el()->css().get_list_style_position() == list_style_position_inside)
+         {
+-            first_line_margin = src_el()->css().get_font_size();
++            first_line_margin = src_el()->css().marker_width();
+         }
+         if(src_el()->css().get_text_indent().has_percentage() ||
+            pixel_t(src_el()->css().get_text_indent().val()) != 0_px)
+diff --git a/src/style.cpp b/src/style.cpp
+index 3eda457..11e46da 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1626,15 +1626,17 @@ namespace litehtml
+             //  =============================  LIST  =============================
+ 
+         case _list_style_image_:
+-            if(std::string url; parse_list_style_image(val, url))
++            if(image marker; parse_bg_image(val, marker, container))
+             {
+-                add_parsed_property(_list_style_image_, property_value(url, important));
++                std::vector<image> images;
++                if(marker.type != image::type_none) images.push_back(std::move(marker));
++                add_parsed_property(_list_style_image_, property_value(images, important));
+                 add_parsed_property(_list_style_image_baseurl_, property_value(baseurl, important));
+             }
+             break;
+ 
+         case _list_style_:
+-            parse_list_style(value, baseurl, important);
++            parse_list_style(value, baseurl, important, container);
+             break;
+ 
+             //  =============================  FONT  =============================
+@@ -2000,26 +2002,15 @@ namespace litehtml
+         add_property(name, tokens, baseurl, important, container);
+     }
+ 
+-    // This should be the same as parse_bg_image, but list-style-image is currently a string (not an image).
+-    bool style::parse_list_style_image(const css_token& tok, std::string& url)
+-    {
+-        if(tok.ident() == "none")
+-        {
+-            url = "";
+-            return true;
+-        }
+-
+-        return parse_url(tok, url);
+-    }
+-
+     // https://drafts.csswg.org/css-lists/#list-style-property
+     // <'list-style-position'> || <'list-style-image'> || <'list-style-type'>
+-    void style::parse_list_style(const css_token_vector& tokens, const std::string& baseurl, bool important)
++    void style::parse_list_style(const css_token_vector& tokens, const std::string& baseurl, bool important,
++                                 document_container* container)
+     {
+         // initial values:  https://developer.mozilla.org/en-US/docs/Web/CSS/list-style#formal_definition
+         int         type     = list_style_type_disc;
+         int         position = list_style_position_outside;
+-        std::string image    = ""; // none
++        image       marker;
+ 
+         bool type_found     = false;
+         bool position_found = false;
+@@ -2042,7 +2033,7 @@ namespace litehtml
+             } else if(!position_found && parse_keyword(token, position, list_style_position_strings))
+             {
+                 position_found = true;
+-            } else if(!image_found && parse_list_style_image(token, image))
++            } else if(!image_found && parse_bg_image(token, marker, container))
+             {
+                 image_found = true;
+             } else
+@@ -2078,7 +2069,9 @@ namespace litehtml
+ 
+         add_parsed_property(_list_style_type_, property_value(type, important));
+         add_parsed_property(_list_style_position_, property_value(position, important));
+-        add_parsed_property(_list_style_image_, property_value(image, important));
++        std::vector<image> images;
++        if(image_found) images.push_back(std::move(marker));
++        add_parsed_property(_list_style_image_, property_value(images, important));
+         add_parsed_property(_list_style_image_baseurl_, property_value(baseurl, important));
+     }
+ 
+@@ -2853,31 +2846,116 @@ namespace litehtml
+         add_parsed_property(_background_image_baseurl_, property_value(baseurl, important));
+     }
+ 
+-    // <bg-image> = <image> | none
+-    // <image> = <url> | <gradient>
+-    bool parse_bg_image(const css_token& tok, image& bg_image, document_container* container)
++    namespace
+     {
+-        if(tok.ident() == "none")
++        bool image_source(const css_token& token, std::string& url)
+         {
+-            bg_image.type = image::type_none;
++            if(token.type != STRING) return parse_url(token, url);
++            url = trim(token.str());
+             return true;
+         }
+ 
+-        std::string url;
+-        if(parse_url(tok, url))
++        // A color-only image has no intrinsic dimensions. A single-stop gradient
++        // gives it the same tiling, positioning and clipping as other images.
++        bool parse_image(const css_token& tok, image& result, document_container* container)
+         {
+-            bg_image.type = image::type_url;
+-            bg_image.url  = url;
++            if(parse_url(tok, result.url))
++            {
++                result.type = image::type_url;
++                return true;
++            }
++            if(tok.type != CV_FUNCTION) return false;
++            if(lowcase(tok.name()) == "image")
++            {
++                const auto& args = tok.value;
++                if(args.size() != 1 && args.size() != 3) return false;
++                const bool source = image_source(args.front(), result.url);
++                if(source) result.type = image::type_url;
++                if(args.size() == 3 && (!source || args[1].type != COMMA)) return false;
++                if(!source || args.size() == 3)
++                {
++                    web_color color;
++                    if(!parse_color(args.back(), color, container)) return false;
++                    result.m_gradient.m_type = _linear_gradient_;
++                    result.m_gradient.m_colors.emplace_back(color);
++                    if(!source) result.type = image::type_gradient;
++                }
++                return true;
++            }
++            if(!parse_gradient(tok, result.m_gradient, container)) return false;
++            result.type = image::type_gradient;
+             return true;
+         }
+ 
+-        if(parse_gradient(tok, bg_image.m_gradient, container))
++        bool supported_image_type(const std::string& type)
++        {
++            // Keep aligned with the native image decoders. An unsupported MIME
++            // type excludes this candidate without invalidating the declaration.
++            const auto mime = lowcase(trim(type.substr(0, type.find(';'))));
++            return is_one_of(mime, "image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp",
++                             "image/svg+xml", "image/x-icon", "image/vnd.microsoft.icon");
++        }
++
++        bool parse_image_set(const css_token& tok, image& result, document_container* container)
+         {
+-            bg_image.type = image::type_gradient;
++            const auto options = parse_comma_separated_list(tok.value);
++            if(options.empty()) return false;
++            // No usable option represents an invalid (transparent) image. In
++            // particular, a mask with a broken source still masks its element.
++            result.type = image::type_url;
++            float best = 0;
++            for(const auto& option : options)
++            {
++                if(option.empty() || option.size() > 3) return false;
++                image candidate;
++                if(option[0].type == STRING)
++                {
++                    candidate.type = image::type_url;
++                    candidate.url = trim(option[0].str());
++                } else if(!parse_image(option[0], candidate, container)) return false;
++
++                bool typed = false, sized = false, supported = true;
++                for(size_t i = 1; i < option.size(); ++i)
++                {
++                    const auto& token = option[i];
++                    if(token.type == CV_FUNCTION && lowcase(token.name()) == "type")
++                    {
++                        if(typed || token.value.size() != 1 || token.value.front().type != STRING) return false;
++                        typed = true;
++                        supported = supported_image_type(token.value.front().str());
++                    } else
++                    {
++                        if(sized || !parse_resolution(token, candidate.resolution)) return false;
++                        sized = true;
++                    }
++                }
++
++                // This desktop renderer reports 96dpi. Select the lowest density
++                // at or above 1x, otherwise the highest below it. Ties keep the
++                // first option. Only the selected URL will reach load_image().
++                const float density = candidate.resolution;
++                if(!supported || density <= 0) continue;
++                if(best < 1 ? density > best : density >= 1 && density < best)
++                {
++                    best = density;
++                    result = std::move(candidate);
++                }
++            }
+             return true;
+         }
++    } // namespace
+ 
+-        return false;
++    // <bg-image> = <image> | none
++    bool parse_bg_image(const css_token& tok, image& bg_image, document_container* container)
++    {
++        if(tok.ident() == "none")
++        {
++            bg_image.type = image::type_none;
++            return true;
++        }
++        if(tok.type == CV_FUNCTION && lowcase(tok.name()) == "image-set")
++            return parse_image_set(tok, bg_image, container);
++        return parse_image(tok, bg_image, container);
+     }
+ 
+     // https://drafts.csswg.org/css-values-4/#urls

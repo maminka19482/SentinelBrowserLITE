@@ -1,0 +1,2 @@
+patches/litehtml/*.patch text eol=lf
+patches/quickjs/*.patch text eol=lf

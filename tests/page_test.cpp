@@ -1,10 +1,14 @@
 #include "reader.h"
+#include "document.h"
+#include "image.h"
+#include <objbase.h>
 #include "check.h"
 #include <string>
 
 // Hit coordinates assume the test pages stack their controls vertically from the top of the
 // document; the point lands well inside each one.
 int main() {
+    CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
     sbl::PageData data;
     data.styles["test.css"].text="body { margin:0 } p { margin:0;height:500px }";
     data.images["red.png"]={1,1,1,1,{0,0,255,255}};
@@ -18,6 +22,112 @@ int main() {
     void* bytes=nullptr;
     auto bmp=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bytes,nullptr,0);
     auto old=SelectObject(dc,bmp);
+    {
+        auto doc=sbl::parse_document("<style>body{margin:0}svg.brand{display:block;width:80px;height:40px}</style>"
+            "<svg class='brand' viewBox='0 0 40 20'><path fill='#00ff00' d='M0 0H20V20H0Z'/></svg><script>0</script>");
+        sbl::PageData assets;
+        assets.base=L"https://example.org/";
+        doc.install_inline_images(assets);
+        CHECK(assets.pixel_bytes==40*20*4 && assets.images.size()==1 && doc.resources.size()==2);
+        CHECK(doc.nodes.find("sbl-svg:")!=std::string::npos && doc.nodes.find("<path")==std::string::npos);
+        sbl::Reader svg;
+        svg.resize(520,340);
+        CHECK(svg.load_page(doc.markup,assets,16));
+        svg.paint(dc,{0,0,520,340});
+        CHECK(GetPixel(dc,35,25)==RGB(0,255,0) && GetPixel(dc,65,25)==RGB(255,255,255));
+        CHECK(svg.take_image_requests().empty());
+        auto responsive=sbl::parse_document("<style>body{margin:0}</style>"
+            "<svg style='display:block;width:100%;height:auto' viewBox='0 0 80 40'>"
+            "<rect width='80' height='40' fill='lime'/></svg>"
+            "<div style='height:10px;background:blue'></div><script>0</script>");
+        sbl::PageData fluid;
+        responsive.install_inline_images(fluid);
+        CHECK(fluid.pixel_bytes==80*40*4 && responsive.nodes.find("width:100%;height:auto")!=std::string::npos);
+        CHECK(svg.load_page(responsive.markup,fluid,16));
+        for(int width : {520,240}) {
+            svg.resize(width,340);
+            svg.paint(dc,{0,0,width,340});
+            CHECK(GetPixel(dc,width-2,width/2-2)==RGB(0,255,0));
+            CHECK(GetPixel(dc,5,width/2+2)==RGB(0,0,255) && GetPixel(dc,5,width/2+12)==RGB(255,255,255));
+        }
+        svg.resize(520,340);
+        const std::string external="<svg width='30' height='30'><rect width='30' height='30' fill='#123456'/></svg>";
+        assets.images["https://example.org/badge.svg"]=sbl::decode_image(
+            {reinterpret_cast<const unsigned char*>(external.data()),external.size()},1024,4000);
+        CHECK(svg.load_page("<style>body{margin:0}div{width:30px;height:30px;background:url(/badge.svg);border-radius:15px}</style>"
+            "<div></div><img src='/badge.svg'>",assets,16));
+        svg.paint(dc,{0,0,520,340});
+        CHECK(GetPixel(dc,15,15)==RGB(18,52,86) && GetPixel(dc,15,45)==RGB(18,52,86));
+        CHECK(GetPixel(dc,1,1)==RGB(255,255,255));
+        auto resized=sbl::parse_document("<style>body{margin:0}svg,img{display:block;width:80px;height:40px}</style>"
+            "<svg viewBox='0 0 40 40'><circle cx='20' cy='20' r='19' fill='red'/></svg>"
+            "<svg viewBox='0 0 40 40' preserveAspectRatio='xMaxYMid meet'><rect width='40' height='40' fill='blue'/></svg>"
+            "<svg viewBox='0 0 40 40' preserveAspectRatio='none'><rect width='40' height='40' fill='lime'/></svg>"
+            "<svg viewBox='0 0 40 40' preserveAspectRatio='xMidYMax slice'><rect y='20' width='40' height='20' fill='red'/></svg>"
+            "<img src='/square.svg'><img style='width:40px;height:40px' src='/square.svg'>");
+        sbl::PageData sized;
+        resized.install_inline_images(sized);
+        const std::string square="<svg width='80' height='40' viewBox='0 0 40 40'><rect width='40' height='40' fill='red'/></svg>";
+        sized.images["/square.svg"]=sbl::decode_image({reinterpret_cast<const unsigned char*>(square.data()),square.size()},1024,20000);
+        CHECK(svg.load_page(resized.markup,sized,16));
+        svg.paint(dc,{0,0,520,340});
+        CHECK(GetPixel(dc,10,20)==RGB(255,255,255) && GetPixel(dc,25,20)==RGB(255,0,0));
+        CHECK(GetPixel(dc,30,60)==RGB(255,255,255) && GetPixel(dc,45,60)==RGB(0,0,255));
+        CHECK(GetPixel(dc,3,100)==RGB(0,255,0) && GetPixel(dc,75,125)==RGB(255,0,0));
+        CHECK(GetPixel(dc,10,180)==RGB(255,255,255) && GetPixel(dc,25,180)==RGB(255,0,0));
+        CHECK(GetPixel(dc,3,220)==RGB(255,0,0) && GetPixel(dc,36,220)==RGB(255,0,0));
+        auto layout=sbl::parse_document("<style>body{margin:0}</style>"
+            "<svg hidden viewBox='0 0 30 30'><circle r='5'/></svg>"
+            "<svg style='display:none' viewBox='0 0 30 30'><circle r='5'/></svg>"
+            "<svg style='display:block;visibility:hidden;width:40px;height:15px' viewBox='0 0 30 30'><rect width='30' height='30'/></svg>"
+            "<div style='height:10px;background:blue'></div>");
+        sbl::PageData hidden;
+        layout.install_inline_images(hidden);
+        CHECK(svg.load_page(layout.markup,hidden,16));
+        svg.paint(dc,{0,0,520,340});
+        CHECK(GetPixel(dc,20,8)==RGB(255,255,255) && GetPixel(dc,20,16)==RGB(0,0,255) && GetPixel(dc,20,26)==RGB(255,255,255));
+        CHECK(svg.take_image_requests().empty());
+    }
+    {
+        sbl::Reader css;
+        css.resize(520,340);
+        CHECK(css.load_page("<style>body{margin:0;background:white}div{width:100px;height:40px}</style>"
+            "<div style='background:linear-gradient(to right,red,blue)'></div>"
+            "<div style='background:radial-gradient(circle,red,blue)'></div>"
+            "<div style='background:conic-gradient(red 0% 50%,blue 50% 100%)'></div>"
+            "<div style='background:rgba(255,0,0,.5)'></div>"
+            "<div style='opacity:.5;background:red'><div style='background:blue'></div></div>"
+            "<div style='background:lime;box-shadow:12px 0 0 red'></div>",data,16));
+        css.paint(dc,{0,0,520,340});
+        CHECK(GetRValue(GetPixel(dc,5,20))>230 && GetBValue(GetPixel(dc,5,20))<25 && GetBValue(GetPixel(dc,95,20))>230);
+        CHECK(GetRValue(GetPixel(dc,50,60))>230 && GetRValue(GetPixel(dc,3,60))<60);
+        CHECK(GetPixel(dc,80,100)==RGB(255,0,0) && GetPixel(dc,20,100)==RGB(0,0,255));
+        CHECK(GetRValue(GetPixel(dc,20,140))==255 && abs(GetGValue(GetPixel(dc,20,140))-127)<=1);
+        CHECK(GetBValue(GetPixel(dc,20,180))==255 && abs(GetRValue(GetPixel(dc,20,180))-127)<=1);
+        CHECK(GetPixel(dc,105,220)==RGB(255,0,0));
+        CHECK(css.load_page("<style>body{margin:0;--item:35px}section{display:grid;grid-template-columns:var(--item) 1fr;gap:10px;width:calc(100% - 20px)}"
+            "div{height:30px;background:red}div+div{background:blue}@media(max-width:300px){section{grid-template-columns:60px 1fr}}"
+            "</style><section><div></div><div></div></section>",data,16));
+        css.paint(dc,{0,0,520,340});
+        CHECK(GetPixel(dc,30,15)==RGB(255,0,0) && GetPixel(dc,40,15)==RGB(255,255,255));
+        CHECK(GetPixel(dc,50,15)==RGB(0,0,255) && GetPixel(dc,505,15)==RGB(255,255,255));
+        css.resize(250,340);
+        css.paint(dc,{0,0,250,340});
+        CHECK(GetPixel(dc,50,15)==RGB(255,0,0) && GetPixel(dc,75,15)==RGB(0,0,255));
+        CHECK(css.load_page("<style>body{margin:0}div{opacity:.5;height:340px}</style>"
+                            "<div><div style='background:black'></div></div>",data,16));
+        css.paint(dc,{0,0,250,340});
+        for(int y : {2,195,199,330}) CHECK(abs(GetRValue(GetPixel(dc,15,y))-191)<=1);
+        CHECK(css.load_page("<style>body{margin:0}div{opacity:.5;width:90px;overflow:hidden}"
+                            "section,img{display:block;width:160px;height:170px;opacity:.5}"
+                            "section{background:linear-gradient(black,black)}</style>"
+                            "<div><section></section><img src='red.png'></div>",data,16));
+        css.paint(dc,{0,0,250,340});
+        for(int y : {2,160,180,199,330}) {
+            CHECK(GetPixel(dc,15,y)==(y<170 ? RGB(191,191,191) : RGB(255,191,191)));
+            CHECK(GetPixel(dc,110,y)==RGB(255,255,255));
+        }
+    }
     page.paint(dc,{0,0,520,340});
     CHECK(GetPixel(dc,20,20)==RGB(255,0,0));
     CHECK(page.height()>=1000 && page.scroll_anchor("jump") && page.scroll()>400);
@@ -86,6 +196,36 @@ int main() {
     events=page.take_events();
     CHECK(events.size()==1 && events[0].first==9 && events[0].second=="click");
 
+    // Layout discovers uncached imports in order, within the remaining resource budget.
+    {
+        sbl::PageData imports;
+        imports.base=L"https://example.org/page/";
+        imports.resource_slots=1;
+        sbl::Reader linked;
+        linked.resize(520,340);
+        const auto html="<style>@import 'first.css'; @import 'first.css#repeat'; @import 'excess.css';</style><p>First</p>";
+        CHECK(linked.load_page(html,imports,16));
+        CHECK(linked.take_style_requests()==std::vector<std::string>{"https://example.org/page/first.css"});
+        CHECK(linked.take_style_requests().empty());
+        imports.styles["https://example.org/page/first.css"]={"@import 'second.css';","https://example.org/redirected/start.css"};
+        CHECK(linked.load_page(html,imports,16));
+        CHECK(linked.take_style_requests()==std::vector<std::string>{"https://example.org/redirected/second.css"});
+        imports.styles["https://example.org/redirected/second.css"]={"@import '/page/first.css'; p{height:1400px}",""};
+        imports.resource_slots=0;
+        CHECK(linked.load_page(html,imports,16));
+        CHECK(linked.height()>=1400 && linked.take_style_requests().empty());
+    }
+    {
+        sbl::PageData sheets;
+        sheets.styles["both.css"].text="p{height:1520px;background:#138cf1;margin:0}";
+        sbl::Reader conditional;
+        conditional.resize(520,340);
+        CHECK(conditional.load_page("<style>@import 'both.css' print; @import 'both.css' screen;</style><p></p>",sheets,16));
+        CHECK(conditional.height()>=1520);
+        conditional.paint(dc,{0,0,520,340});
+        CHECK(GetPixel(dc,35,125)==RGB(19,140,241));
+        CHECK(conditional.take_style_requests().empty());
+    }
     // A stylesheet that imports itself terminates, and moving on to another page still imports.
     {
         sbl::PageData looping;
@@ -123,6 +263,10 @@ int main() {
     CHECK(page.take_events().empty());
     CHECK(page.take_action().href.empty());
     CHECK(page.focus_next(false));
+    events=page.take_events();
+    CHECK(events.size()==1 && events[0].first==5 && events[0].second=="change");
+    CHECK(page.focus_next(true) && page.focus_next(false));
+    CHECK(page.take_events().empty());
     page.activate();
     a=page.take_action();
     CHECK(a.node==3 && a.body=="q=x" && a.method=="get");
@@ -252,4 +396,5 @@ int main() {
     }
     CHECK(ink>10);
     SelectObject(dc,old); DeleteObject(bmp); DeleteDC(dc);
+    CoUninitialize();
 }

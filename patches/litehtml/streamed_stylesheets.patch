@@ -1,0 +1,261 @@
+diff --git a/include/litehtml/css_parser.h b/include/litehtml/css_parser.h
+index b377daa..e13c35d 100644
+--- a/include/litehtml/css_parser.h
++++ b/include/litehtml/css_parser.h
+@@ -13,6 +13,9 @@ namespace litehtml
+         css_token_vector        m_tokens;
+         const css_token_vector* m_input = nullptr;
+         int                     m_index = 0;
++        // Only stylesheet input needs a tokenizer. Component lists keep using
++        // the existing borrowed or owned vector path.
++        std::optional<css_tokenizer> m_stream;
+ 
+         const css_token_vector& tokens() const
+         {
+@@ -26,6 +29,8 @@ namespace litehtml
+ 
+       public:
+         css_parser() = default;
++        explicit css_parser(const std::string& input);
++        raw_rule::ptr consume_rule(bool top_level);
+         css_parser(const css_token_vector& tokens) :
+             m_tokens(tokens)
+         {
+diff --git a/include/litehtml/css_tokenizer.h b/include/litehtml/css_tokenizer.h
+index 717fdbb..648336f 100644
+--- a/include/litehtml/css_tokenizer.h
++++ b/include/litehtml/css_tokenizer.h
+@@ -191,8 +191,8 @@ namespace litehtml
+     class css_tokenizer
+     {
+       public:
+-        css_tokenizer(const std::string& input) :
+-            str(input)
++        css_tokenizer(std::string input) :
++            str(std::move(input))
+         {
+         }
+ 
+@@ -244,6 +244,7 @@ namespace litehtml
+         css_token consume_url_token();
+ 
+         css_token consume_ident_like_token();
++        friend class css_parser;
+         css_token consume_token();
+     };
+ 
+diff --git a/include/litehtml/stylesheet.h b/include/litehtml/stylesheet.h
+index 0aceaa7..6f4fb84 100644
+--- a/include/litehtml/stylesheet.h
++++ b/include/litehtml/stylesheet.h
+@@ -11,6 +11,7 @@
+ 
+ namespace litehtml
+ {
++    class css_parser;
+     bool is_css_property(string_id id);
+     std::optional<bool> evaluate_supports_condition(const css_token_vector& tokens, document_container* container,
+                                                    bool allow_declaration = false);
+@@ -139,7 +140,7 @@ namespace litehtml
+       private:
+         void parse_raw_rules(const raw_rule::vector& rules, const std::string& baseurl,
+                              const std::shared_ptr<document>& doc, const media_query_list_list::ptr& media,
+-                             bool top_level, css_layer* layer);
++                             bool top_level, css_layer* layer, css_parser* stream = nullptr);
+         bool parse_style_rule(const raw_rule::ptr& rule, const std::string& baseurl,
+                               const std::shared_ptr<document>& doc, const media_query_list_list::ptr& media,
+                               css_layer* layer);
+diff --git a/src/css_parser.cpp b/src/css_parser.cpp
+index 6a38aed..6bd2213 100644
+--- a/src/css_parser.cpp
++++ b/src/css_parser.cpp
+@@ -8,6 +8,7 @@ namespace litehtml
+     // https://www.w3.org/TR/css-syntax-3/#css-filter-code-points
+     void filter_code_points(std::string& input)
+     {
++        if(input.find_first_of("\r\f\0", 0, 3) == std::string::npos) return;
+         const char* xFFFD = "\xEF\xBF\xBD";
+ 
+         size_t null_count = std::count(input.begin(), input.end(), 0);
+@@ -39,7 +40,7 @@ namespace litehtml
+ 
+         // trim trailing NULs
+         result.resize(strlen(result.c_str()));
+-        input = result;
++        input = std::move(result);
+     }
+ 
+     static const size_t kLargeSize = 50;
+@@ -171,18 +172,16 @@ namespace litehtml
+     }
+ 
+     // https://www.w3.org/TR/css-syntax-3/#parse-stylesheet
+-    // I don't create a stylesheet because its only purpose is to pass a list of rules to
+-    // parse_css_stylesheet. I just return the list of rules directly instead.
+-    raw_rule::vector css_parser::parse_stylesheet(const std::string& input, bool top_level)
++    css_parser::css_parser(const std::string& input)
+     {
+-        // 1. If input is a byte stream for stylesheet, decode bytes from input, and set input to the result.
+-        // not implemented, utf-8 is always assumed
+-        std::string str = decode(input, encoding::utf_8); // decoding potentially broken UTF-8 into valid UTF-8
+-
+-        // 2. Normalize input, and set input to the result.
+-        auto tokens = normalize(str);
++        auto str = decode(input, encoding::utf_8);
++        filter_code_points(str);
++        m_stream.emplace(std::move(str));
++    }
+ 
+-        return parse_stylesheet(std::move(tokens), top_level);
++    raw_rule::vector css_parser::parse_stylesheet(const std::string& input, bool top_level)
++    {
++        return css_parser(input).consume_list_of_rules(top_level);
+     }
+     raw_rule::vector css_parser::parse_stylesheet(const css_token_vector& input, bool top_level)
+     {
+@@ -216,6 +215,16 @@ namespace litehtml
+ 
+     const css_token& css_parser::peek_token()
+     {
++        // Syntax only requires reconsuming the most recent token. Keep it
++        // until the next read, including while a function/block is entered.
++        if(m_stream && m_index == static_cast<int>(m_tokens.size()))
++        {
++            auto token = m_stream->consume_token();
++            if(token.type == EOF) return eof_token();
++            m_index = 0;
++            m_tokens.clear();
++            m_tokens.push_back(std::move(token));
++        }
+         if(m_index == static_cast<int>(tokens().size()))
+         {
+             return eof_token();
+@@ -237,61 +246,20 @@ namespace litehtml
+     raw_rule::vector css_parser::consume_list_of_rules(bool top_level)
+     {
+         raw_rule::vector rules;
+-        raw_rule::ptr    rule;
++        while(auto rule = consume_rule(top_level)) rules.push_back(std::move(rule));
++        return rules;
++    }
+ 
++    raw_rule::ptr css_parser::consume_rule(bool top_level)
++    {
+         while(true)
+         {
+-            // Repeatedly consume the next input token:
+-            const css_token& token = next_token();
+-
+-            switch(token.type)
+-            {
+-            case WHITESPACE:
+-                break; // Do nothing.
+-
+-            case EOF:
+-                return rules; // Return the list of rules.
+-
+-            case CDO:
+-            case CDC:
+-                // If the top-level flag is set, do nothing.
+-                if(top_level)
+-                {
+-                    break;
+-                }
+-
+-                // Otherwise, reconsume the current input token. Consume a qualified rule.
+-                // If anything is returned, append it to the list of rules.
+-                m_index--;
+-                rule = consume_qualified_rule();
+-                if(rule)
+-                {
+-                    rules.push_back(rule);
+-                }
+-                break;
+-
+-            case AT_KEYWORD:
+-                // Reconsume the current input token. Consume an at-rule, and append the returned value to the list of
+-                // rules.
+-                m_index--;
+-                rule = consume_at_rule();
+-                if(rule)
+-                {
+-                    rules.push_back(rule);
+-                }
+-                break;
+-
+-            default:
+-                // Reconsume the current input token. Consume a qualified rule. If anything is returned, append it to
+-                // the list of rules.
+-                m_index--;
+-                rule = consume_qualified_rule();
+-                if(rule)
+-                {
+-                    rules.push_back(rule);
+-                }
+-                break;
+-            }
++            const auto type = next_token().type;
++            if(type == EOF) return nullptr;
++            if(type == WHITESPACE || (top_level && (type == CDO || type == CDC))) continue;
++            --m_index;
++            auto rule = type == AT_KEYWORD ? consume_at_rule() : consume_qualified_rule();
++            if(rule) return rule;
+         }
+     }
+ 
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 87f05ae..9237ec0 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -7,6 +7,7 @@
+ #include "document_container.h"
+ 
+ #include <algorithm>
++#include <type_traits>
+ 
+ namespace litehtml
+ {
+@@ -180,9 +181,17 @@ namespace litehtml
+     void css::parse_css_stylesheet(const Input& input, const std::string& baseurl, const std::shared_ptr<document>& doc,
+                                    const media_query_list_list::ptr& media, bool top_level, css_layer* layer)
+     {
+-        // To parse a CSS stylesheet, first parse a stylesheet.
+-        parse_raw_rules(css_parser::parse_stylesheet(input, top_level), baseurl, doc, media, top_level,
+-                        layer ? layer : &m_outer_layer);
++        if(!layer) layer = &m_outer_layer;
++        if constexpr(std::is_same_v<Input, std::string>)
++        {
++            // Interpret each complete rule before tokenizing the next. Keep
++            // import ordering, media registration and cascade layers per sheet.
++            css_parser parser(input);
++            parse_raw_rules({}, baseurl, doc, media, top_level, layer, &parser);
++        } else
++        {
++            parse_raw_rules(css_parser::parse_stylesheet(input, top_level), baseurl, doc, media, top_level, layer);
++        }
+     }
+ 
+     template void css::parse_css_stylesheet(const std::string& input, const std::string& baseurl,
+@@ -200,7 +209,7 @@ namespace litehtml
+     // rules must be owned by the caller exclusively: nested block tokens are moved out of them.
+     void css::parse_raw_rules(const raw_rule::vector& rules, const std::string& baseurl,
+                               const std::shared_ptr<document>& doc, const media_query_list_list::ptr& media,
+-                              bool top_level, css_layer* layer)
++                              bool top_level, css_layer* layer, css_parser* stream)
+     {
+         if(doc && media)
+         {
+@@ -213,7 +222,12 @@ namespace litehtml
+         // Interpret all of the resulting top-level qualified rules as style rules, defined below.
+         // If any style rule is invalid, or any at-rule is not recognized or is invalid according
+         // to its grammar or context, it's a parse error. Discard that rule.
+-        for(const auto& rule : rules)
++        auto it = rules.begin();
++        const auto next = [&]() -> raw_rule::ptr {
++            if(stream) return stream->consume_rule(top_level);
++            return it == rules.end() ? nullptr : *it++;
++        };
++        while(auto rule = next())
+         {
+             if(rule->type != raw_rule::at)
+             {

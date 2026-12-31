@@ -1,0 +1,170 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index a97526a..bfcd5c8 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -242,6 +242,10 @@ namespace litehtml
+         white_space get_white_space() const;
+         void        set_white_space(white_space mWhiteSpace);
+ 
++        // Retain the full display value for inheritance and style changes. Layout
++        // uses the same box types for flow and flow-root, with a separate BFC.
++        style_display computed_display() const { return m_display; }
++        bool is_flow_root() const { return m_display == display_flow_root || m_display == display_list_item_flow_root; }
+         style_display get_display() const;
+         void          set_display(style_display mDisplay);
+ 
+@@ -350,7 +354,7 @@ namespace litehtml
+         size marker_size() const { return m_marker_size; }
+         pixel_t marker_width() const
+         {
+-            if(m_display != display_list_item) return 0_px;
++            if(get_display() != display_list_item) return 0_px;
+             if(m_marker_size.width > 0_px) return m_marker_size.width + m_marker_gap;
+             return m_list_style_type == list_style_type_none ? 0_px : get_font_size();
+         }
+@@ -418,7 +422,7 @@ namespace litehtml
+         }
+         bool has_principal_box() const
+         {
+-            return m_display == display_block || m_display == display_inline_block || m_display == display_list_item ||
++            return get_display() == display_block || m_display == display_inline_block || get_display() == display_list_item ||
+                    m_display == display_flex || m_display == display_inline_flex || m_display == display_grid ||
+                    m_display == display_inline_grid || m_display == display_table_caption || m_display == display_table_cell ||
+                    m_display == display_table || m_display == display_inline_table;
+@@ -598,6 +602,8 @@ namespace litehtml
+ 
+     inline style_display css_properties::get_display() const
+     {
++        if(m_display == display_flow_root) return display_block;
++        if(m_display == display_list_item_flow_root) return display_list_item;
+         return m_display;
+     }
+ 
+@@ -1087,7 +1093,7 @@ namespace litehtml
+             return false;
+         }
+         // Multi-column layout applies to block containers (table wrapper boxes are excluded).
+-        return m_display == display_block || m_display == display_list_item || m_display == display_inline_block ||
++        return get_display() == display_block || get_display() == display_list_item || m_display == display_inline_block ||
+                m_display == display_table_cell || m_display == display_table_caption;
+     }
+ 
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index 6f447d0..0665a8b 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -69,10 +69,10 @@ namespace litehtml
+     // ==========================================================
+     // CSS Property: display
+     // ==========================================================
+-    inline constexpr auto style_display_strings = split_css_values<22>(
++    inline constexpr auto style_display_strings = split_css_values<23>(
+         "none;block;inline;inline-block;inline-table;list-item;table;table-caption;table-cell;table-column;"
+         "table-column-group;table-footer-group;table-header-group;table-row;table-row-group;inline-text;flex;"
+-        "inline-flex;grid;inline-grid;contents;math");
++        "inline-flex;grid;inline-grid;contents;math;flow-root");
+ 
+     enum style_display
+     {
+@@ -98,7 +98,9 @@ namespace litehtml
+         display_inline_grid,
+         display_contents,
+         display_math,
++        display_flow_root,
+         display_inline_math,
++        display_list_item_flow_root,
+     };
+ 
+     // ==========================================================
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index c49d7ef..ae5f5e0 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -457,7 +457,7 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     {
+         m_list_style_image_baseurl =
+             el->get_property<std::string>(_list_style_image_baseurl_, true, "", offset(m_list_style_image_baseurl));
+-        if(m_display == display_list_item)
++        if(get_display() == display_list_item)
+         {
+             auto& marker = m_list_style_image.front();
+             compute_image(marker, m_list_style_image_baseurl, doc);
+@@ -1070,7 +1070,8 @@ std::vector<std::tuple<std::string, std::string>> litehtml::css_properties::dump
+ {
+     std::vector<std::tuple<std::string, std::string>> ret;
+ 
+-    ret.emplace_back("display", css_values(style_display_strings).value_by_index(m_display));
++    ret.emplace_back("display", m_display == display_list_item_flow_root ? "flow-root list-item" :
++                                css_values(style_display_strings).value_by_index(m_display));
+     ret.emplace_back("el_position", css_values(element_position_strings).value_by_index(m_el_position));
+     ret.emplace_back("direction", css_values(css_direction_strings).value_by_index(m_direction));
+     ret.emplace_back("text_align", css_values(text_align_strings).value_by_index(m_text_align));
+diff --git a/src/element.cpp b/src/element.cpp
+index c0017c1..acbd5f9 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -901,7 +901,7 @@ namespace litehtml
+             if(!update.render_tree_changed)
+             {
+                 const auto save_displays = [&](const auto& self, const element::ptr& el) -> void {
+-                    old_displays.emplace_back(el, el->css().get_display(), el->css().skips_contents(), generated(el));
++                    old_displays.emplace_back(el, el->css().computed_display(), el->css().skips_contents(), generated(el));
+                     for(const auto& child : el->m_children)
+                     {
+                         self(self, child);
+@@ -914,7 +914,7 @@ namespace litehtml
+ 
+             for(const auto& [el, display, skipped, pseudos] : old_displays)
+             {
+-                if(el->css().get_display() != display || el->css().skips_contents() != skipped ||
++                if(el->css().computed_display() != display || el->css().skips_contents() != skipped ||
+                    generated(el) != pseudos)
+                 {
+                     update.render_tree_changed = true;
+@@ -980,7 +980,7 @@ namespace litehtml
+ 
+     bool element::is_block_formatting_context() const
+     {
+-        if(tag() == _button_)
++        if(m_css->is_flow_root() || tag() == _button_)
+         {
+             return true;
+         }
+diff --git a/src/style.cpp b/src/style.cpp
+index 81cde42..13c718c 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -190,22 +190,21 @@ namespace litehtml
+                     return std::nullopt;
+                 }
+             }
+-            // Native list-item is block flow. A plain block cannot establish a flow-root.
+             const bool in_line = outside == "inline";
+             if(list_item)
+             {
+-                if(in_line || (!inside.empty() && inside != "flow"))
++                if(in_line || (!inside.empty() && !is_one_of(inside, "flow", "flow-root")))
+                 {
+                     return std::nullopt;
+                 }
+-                return display_list_item;
++                return inside == "flow-root" ? display_list_item_flow_root : display_list_item;
+             }
+             if(inside == "flow") return in_line ? display_inline : display_block;
+             if(inside == "table") return in_line ? display_inline_table : display_table;
+             if(inside == "flex") return in_line ? display_inline_flex : display_flex;
+             if(inside == "math") return in_line ? display_inline_math : display_math;
+             if(inside == "grid") return in_line ? display_inline_grid : display_grid;
+-            if(in_line && inside == "flow-root") return display_inline_block;
++            if(inside == "flow-root") return in_line ? display_inline_block : display_flow_root;
+             return std::nullopt;
+         }
+ 
+@@ -1918,6 +1917,7 @@ namespace litehtml
+                 add_parsed_property(name, property_value(*type, important));
+             break;
+         case _display_:
++            if(ident == "flow") ident = "block";
+             if(value.size() > 1)
+             {
+                 if(const auto display = parse_display_3(value); display.has_value())

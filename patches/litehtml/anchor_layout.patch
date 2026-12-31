@@ -1,0 +1,305 @@
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index 7f4facb..fd3eda5 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -757,7 +757,7 @@ namespace litehtml
+ #define self_position_vals "center;start;end;self-start;self-end;flex-start;flex-end"
+     inline constexpr auto self_position_strings = split_css_values<7>(self_position_vals);
+     inline constexpr auto flex_align_items_strings =
+-        split_css_values<11>("auto;normal;stretch;baseline;" self_position_vals);
++        split_css_values<12>("auto;normal;stretch;baseline;" self_position_vals ";anchor-center");
+ 
+     enum flex_align_items
+     {
+@@ -773,6 +773,7 @@ namespace litehtml
+         flex_align_items_self_end,
+         flex_align_items_flex_start,
+         flex_align_items_flex_end,
++        flex_align_items_anchor_center,
+ 
+         flex_align_items_first  = 0x100,
+         flex_align_items_last   = 0x200,
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 2d0c958..0723690 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -203,6 +203,9 @@ namespace litehtml
+         pixel_t content_width() const;
+         pixel_t content_height() const;
+         void    add_stylesheet(const char* str, const char* baseurl, const char* media, const char* url = nullptr);
++        // Set when a style declares a named anchor. Documents without anchors skip the index pass.
++        bool has_named_anchors = false;
++        const style* position_try(string_id name) const { return m_styles.position_try(name); }
+         const registered_property* registration(string_id name) const { return m_styles.registration(name); }
+         bool    on_mouse_over(pixel_t x, pixel_t y, pixel_t client_x, pixel_t client_y, mouse_modifiers modifiers,
+                               const std::function<void(const position&)>& redraw_box);
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index 412cd87..b1fe6ac 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -18,6 +18,7 @@
+ namespace litehtml
+ {
+     class element;
++    class anchor_registry;
+     class clipping;
+ 
+     using split_inlines_result =
+@@ -109,6 +110,7 @@ namespace litehtml
+         bool                     m_has_stacked_descendants      = false;
+         bool                     m_borders_overridden           = false;
+         bool                     m_skip                         = false;
++        bool                     m_anchor_hidden                = false;
+         bool                     m_height_dependent             = false;
+         uint64_t                 m_height_dependency_generation = 0;
+ 
+@@ -148,8 +150,9 @@ namespace litehtml
+                                bool second_pass, uint64_t generation, int slot);
+         void render_positioned_children(render_item&                        containing_block,
+                                         const std::shared_ptr<render_item>& stacking_parent, const position& viewport,
+-                                        render_type rt);
+-        void render_positioned_element(const std::shared_ptr<render_item>& el, const position& viewport);
++                                        render_type rt, anchor_registry& anchors);
++        void render_positioned_element(const std::shared_ptr<render_item>& el, const position& viewport,
++                                       anchor_registry& anchors);
+         void register_fixed_boxes(render_type rt);
+         int  stacking_z_index() const;
+ 
+@@ -796,7 +799,7 @@ namespace litehtml
+ 
+         bool is_visible() const
+         {
+-            return !m_skip && src_el()->css().get_display() != display_none &&
++            return !m_skip && !m_anchor_hidden && src_el()->css().get_display() != display_none &&
+                    src_el()->css().get_visibility() == visibility_visible;
+         }
+ 
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 85901c1..dfd84f3 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -62,12 +62,15 @@ namespace litehtml
+     struct transform_functions;
+     enum class css_wide { initial, unset, revert, revert_layer };
+ 
++    struct anchor_function;
++    struct anchor_options;
+     struct property_value
+         : variant<invalid, inherit, css_wide, int, int_vector, css_length, length_vector, float, web_color, color_vector,
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+                   grid_track_list, grid_track_size, grid_line, grid_template_areas, css_quotes, svg_paint,
+                   text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>,
+-                  object_position_value, object_view_value, image_density>
++                  object_position_value, object_view_value, image_density,
++                  std::shared_ptr<const anchor_function>, std::shared_ptr<const anchor_options>>
+     {
+         bool                     m_important = false;
+         bool                     m_has_var   = false; // css_token_vector, parsing is delayed because of var()
+@@ -178,6 +181,8 @@ namespace litehtml
+         void parse_font_option(string_id, const css_token_vector&, bool, bool);
+         void parse_text_option(string_id, const css_token_vector&, bool, bool);
+         void parse_image_option(string_id, const css_token_vector&, bool, bool);
++        void parse_anchor_option(string_id, const css_token_vector&, bool, bool);
++        void parse_anchor_length(string_id, const css_token_vector&, bool);
+         void inherit_property(string_id name, bool important);
+ 
+         void parse_background(const css_token_vector& tokens, const std::string& baseurl, bool important,
+diff --git a/include/litehtml/stylesheet.h b/include/litehtml/stylesheet.h
+index c6742c1..35b9cc0 100644
+--- a/include/litehtml/stylesheet.h
++++ b/include/litehtml/stylesheet.h
+@@ -104,12 +104,15 @@ namespace litehtml
+         css_selector::vector m_selectors;
+         std::shared_ptr<const container_query> m_current_query;
+         std::unordered_map<string_id, std::vector<registered_property>> m_registrations;
++        using try_rule = std::pair<media_query_list_list::ptr, style::ptr>;
++        std::unordered_map<string_id, std::vector<try_rule>> m_position_tries;
+         // Unlayered rules. Its children are the top-level cascade layers.
+         css_layer m_outer_layer;
+         // Origin scope of the declarations parsed by this stylesheet, see cascade_scope.
+         std::uint32_t m_cascade_scope = cascade_scope_author;
+ 
+       public:
++        const style* position_try(string_id name) const;
+         const registered_property* registration(string_id name) const;
+ 
+         const css_selector::vector& selectors() const
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 0005ca5..3e70726 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -247,6 +247,8 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     };
+     m_intrinsic_fallback = {fallback("contain-intrinsic-width", true), fallback("contain-intrinsic-height", false)};
+     m_aspect_ratio = el->get_property<float>(_aspect_ratio_, false, 0.0f, offset(m_aspect_ratio));
++    static const auto anchor_name = _id("anchor-name");
++    if(!doc->has_named_anchors && el->specified_property(anchor_name)) doc->has_named_anchors = true;
+     m_css_width  = el->get_property<css_length>(_width_, false, _auto, offset(m_css_width));
+     m_css_height = el->get_property<css_length>(_height_, false, _auto, offset(m_css_height));
+ 
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 2181ac6..7d5aafa 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -1,6 +1,7 @@
+ #include "render_item.h"
+ #include "css_interaction.h"
+ #include "css_transform.h"
++#include "css_anchors.h"
+ #include "css_values.h"
+ #include "document.h"
+ #include "document_container.h"
+@@ -885,7 +886,9 @@ void litehtml::render_item::render_positioned(render_type rt)
+ {
+     position view_port;
+     src_el()->get_document()->container()->get_viewport(view_port);
+-    render_positioned_children(*this, shared_from_this(), view_port, rt);
++    anchor_registry anchors;
++    if(src_el()->get_document()->has_named_anchors) anchors.include(*this);
++    render_positioned_children(*this, shared_from_this(), view_port, rt, anchors);
+ }
+ 
+ bool litehtml::render_item::has_transform() const
+@@ -941,7 +944,7 @@ void litehtml::render_item::register_fixed_boxes(render_type rt)
+ 
+ void litehtml::render_item::render_positioned_children(render_item&                        containing_block,
+                                                        const std::shared_ptr<render_item>& stacking_parent,
+-                                                       const position& view_port, render_type rt)
++                                                       const position& view_port, render_type rt, anchor_registry& anchors)
+ {
+     if(m_stacking) m_stacking->children.clear();
+     m_has_stacked_descendants = false;
+@@ -965,7 +968,14 @@ void litehtml::render_item::render_positioned_children(render_item&
+                     }
+                 }
+             }
+-            block->render_positioned_element(el, view_port);
++            block->render_positioned_element(el, view_port, anchors);
++        }
++        if(is_one_of(el_position, element_position_absolute, element_position_fixed))
++        {
++            if(src_el()->get_document()->has_named_anchors) anchors.include(*el);
++        } else
++        {
++            el->m_anchor_hidden = false;
+         }
+         // https://drafts.csswg.org/css-color-4/#propdef-opacity: an element with opacity less than 1
+         // is painted in the layer of positioned elements with stack level 0, even when it is not
+@@ -983,12 +993,13 @@ void litehtml::render_item::render_positioned_children(render_item&
+ 
+         el->render_positioned_children(el_position == element_position_static && !el->establishes_positioning_context() ? containing_block
+                                                                                                       : *el,
+-                                       creates_context ? el : stacking_parent, view_port, rt);
++                                       creates_context ? el : stacking_parent, view_port, rt, anchors);
+         m_has_stacked_descendants |= stacked || el->m_has_stacked_descendants;
+     }
+ }
+ 
+-void litehtml::render_item::render_positioned_element(const std::shared_ptr<render_item>& el, const position& view_port)
++void litehtml::render_item::render_positioned_element(const std::shared_ptr<render_item>& el, const position& view_port,
++                                                      anchor_registry& anchors)
+ {
+     const bool               viewport_fixed = el->is_viewport_fixed();
+     containing_block_context containing_block_size;
+@@ -1023,6 +1034,8 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+ 
+     css_length el_width  = el->src_el()->css().get_width();
+     css_length el_height = el->src_el()->css().get_height();
++    anchor_layout anchored(anchors, *this, *el, containing_block, view_port);
++    anchored.resolve(css_left, css_right, css_top, css_bottom, el_width, el_height);
+ 
+     auto [el_static_offset_x, el_static_offset_y]  = element_static_offset(el);
+     el_static_offset_x                            -= containing_block.x;
+@@ -1069,8 +1082,8 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+     // The height is a css height, so it is specified in the box sizing of the element and
+     // the paddings and the borders are added to it only for a content-box element.
+     auto fix_height_min_max = [&](pixel_t height) {
+-        auto max_height = el->css().get_max_height();
+-        auto min_height = el->css().get_min_height();
++        auto max_height = anchored.size_limit(_max_height_, el->css().get_max_height());
++        auto min_height = anchored.size_limit(_min_height_, el->css().get_min_height());
+         if(!resolved_height && max_height.is_keyword_size())
+         {
+             height = std::min(height, el->m_pos.height + el->box_sizing_height());
+@@ -1093,8 +1106,8 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+ 
+     // see fix_height_min_max
+     auto fix_width_min_max = [&](pixel_t width) {
+-        auto max_width = el->css().get_max_width();
+-        auto min_width = el->css().get_min_width();
++        auto max_width = anchored.size_limit(_max_width_, el->css().get_max_width());
++        auto min_width = anchored.size_limit(_min_width_, el->css().get_min_width());
+         if(!resolved_width && max_width.is_intrinsic_sizing())
+         {
+             width = std::min(width, el->resolve_intrinsic_width(max_width, containing_block_size.width));
+@@ -1558,6 +1571,9 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+         need_render     = true;
+     }
+ 
++    const auto prior_size = el->m_pos;
++    el->m_anchor_hidden = anchored.place();
++    need_render |= prior_size.width != el->m_pos.width || prior_size.height != el->m_pos.height;
+     if(!viewport_fixed)
+     {
+         el->m_pos.x -= el_static_offset_x;
+@@ -1576,7 +1592,7 @@ void litehtml::render_item::render_positioned_element(const std::shared_ptr<rend
+         position pos     = el->m_pos;
+         auto     context = containing_block_size.new_width(el->m_pos.width + el->box_sizing_width(),
+                                                            containing_block_context::size_mode_exact_width);
+-        if(el->src_el()->centers_in_flow_content())
++        if(el->src_el()->centers_in_flow_content() || anchored.definite_height())
+         {
+             // Center content in the height resolved from opposing insets.
+             context.height     = {el->m_pos.height + el->box_sizing_height(),
+diff --git a/src/style.cpp b/src/style.cpp
+index 6195ebc..89fec70 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1491,6 +1491,9 @@ namespace litehtml
+         if(name > _text_shadow_)
+         {
+             const auto& key = _s(name);
++            if(is_one_of(key, "anchor-name", "anchor-scope", "position-anchor", "position-area", "position-try",
++                         "position-try-order", "position-try-fallbacks", "position-visibility"))
++                return parse_anchor_option(name, value, important, vars != var_check::none);
+             if(is_one_of(key, "object-fit", "object-position", "object-view-box", "image-orientation",
+                          "image-resolution", "image-rendering"))
+                 return parse_image_option(name, value, important, vars != var_check::none);
+@@ -1768,6 +1771,13 @@ namespace litehtml
+             return add_parsed_property(name, property_value(value, important, true));
+         }
+ 
++        if(is_one_of(name, _inset_, _top_, _left_, _right_, _bottom_, _width_, _height_, _min_width_, _min_height_,
++                     _max_width_, _max_height_, _margin_, _margin_top_, _margin_right_, _margin_bottom_, _margin_left_) &&
++           std::any_of(value.begin(), value.end(), [](const css_token& t) {
++               return t.type == CV_FUNCTION && is_one_of(lowcase(t.name()), "anchor", "anchor-size");
++           }))
++            return parse_anchor_length(name, value, important);
++
+         // valid only if value contains a single token
+         css_token val = value.size() == 1 ? value[0] : css_token();
+         // nonempty if value is a single identifier
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 27c5651..65d3258 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -311,6 +311,19 @@ namespace litehtml
+                     }
+                     break;
+                 }
++                if(!m_current_query && equal_i(rule->name, "position-try"))
++                {
++                    auto prelude = normalize(rule->prelude, f_componentize | f_remove_whitespace);
++                    if(rule->block.type != CURLY_BLOCK || prelude.size() != 1 || prelude[0].type != IDENT ||
++                       prelude[0].str().size() <= 2 || prelude[0].str().compare(0, 2, "--") != 0) break;
++                    auto declarations = std::make_shared<style>();
++                    declarations->add(rule->block.value, baseurl, doc->container());
++                    auto& entries = m_position_tries[_id(prelude[0].str())];
++                    if(!media) entries.clear();
++                    entries.emplace_back(media, std::move(declarations));
++                    import_allowed = false;
++                    break;
++                }
+                 if(!m_current_query && equal_i(rule->name, "property"))
+                 {
+                     registered_property property;

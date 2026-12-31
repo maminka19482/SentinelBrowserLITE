@@ -1,0 +1,619 @@
+diff --git a/include/litehtml/css_tokenizer.h b/include/litehtml/css_tokenizer.h
+index a7e9e46..717fdbb 100644
+--- a/include/litehtml/css_tokenizer.h
++++ b/include/litehtml/css_tokenizer.h
+@@ -97,7 +97,8 @@ namespace litehtml
+             type(token.type),
+             repr(token.repr),
+             whitespace_before(token.whitespace_before),
+-            whitespace_after(token.whitespace_after)
++            whitespace_after(token.whitespace_after),
++            from_attribute(token.from_attribute)
+         {
+             switch(type)
+             {
+@@ -181,6 +182,7 @@ namespace litehtml
+         std::string repr; // https://www.w3.org/TR/css-syntax-3/#representation
+         bool        whitespace_before = false;
+         bool        whitespace_after  = false;
++        bool        from_attribute    = false; // Preserved through custom-property substitution.
+     };
+ 
+     using css_token_vector = std::vector<css_token>;
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 39c3243..ffacc09 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -271,6 +271,14 @@ namespace litehtml
+         void                           get_fixed_boxes(position::vector& fixed_boxes);
+         void                           add_fixed_box(const position& pos);
+         void                           add_media_list(const media_query_list_list::ptr& list);
++        // Inline media() tests depend on the viewport too. Reuse the same
++        // invalidation flags as viewport-relative lengths without storing a
++        // separate media query list for each element and each restyle.
++        const media_features& conditional_media() const
++        {
++            m_uses_viewport_width = m_uses_viewport_height = true;
++            return m_media;
++        }
+         bool                           media_changed();
+         bool                           lang_changed();
+         bool                           match_lang(const std::string& lang);
+diff --git a/src/css_parser.cpp b/src/css_parser.cpp
+index b7c310b..6a38aed 100644
+--- a/src/css_parser.cpp
++++ b/src/css_parser.cpp
+@@ -655,7 +655,7 @@ namespace litehtml
+             {
+                 return false;
+             }
+-            if(tok.is_component_value() && !is_any_value(tok.value))
++            if(tok.is_component_value() && !tok.value.empty() && !is_any_value(tok.value))
+             {
+                 return false;
+             }
+@@ -679,7 +679,7 @@ namespace litehtml
+                 return false;
+             }
+             // Note: ';' '!' inside component values are allowed, so using is_any_value here.
+-            if(tok.is_component_value() && !is_any_value(tok.value))
++            if(tok.is_component_value() && !tok.value.empty() && !is_any_value(tok.value))
+             {
+                 return false;
+             }
+diff --git a/src/el_before_after.cpp b/src/el_before_after.cpp
+index 92d8a3c..13f40bb 100644
+--- a/src/el_before_after.cpp
++++ b/src/el_before_after.cpp
+@@ -44,7 +44,24 @@ void litehtml::el_before_after_base::add_style(const style& style)
+ 
+ void litehtml::el_before_after_base::compute_styles(bool recursive)
+ {
+-    html_tag::compute_styles(recursive);
++    // Generated content containing substitutions can only be built after the
++    // originating element has finished computing its own custom properties.
++    const bool pending = m_style.get_property(_content_).m_has_var;
++    html_tag::compute_styles(recursive && !pending);
++    if(pending)
++    {
++        m_children.clear();
++        m_quotes_resolved = false;
++        m_quote_spans.clear();
++        m_attrs.erase("alt");
++        const auto& content = m_style.get_property(_content_);
++        if(content.is<std::string>())
++        {
++            int quote_depth = 0;
++            parse_content(content.get<std::string>(), quote_depth, get_quotes());
++            for(const auto& child : m_children) child->compute_styles();
++        }
++    }
+ 
+     // A ::before/::after pseudo-element generates a box only when its `content` is not `normal`. The element
+     // is kept in the tree so declarations from all matching pseudo rules combine, but it must not take part
+diff --git a/src/style.cpp b/src/style.cpp
+index e7e8139..40af9cf 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -593,11 +593,301 @@ namespace litehtml
+     enum class var_check
+     {
+         none,
++        numeric,
+         valid,
+         environment,
+         invalid,
+     };
+ 
++    // The comma syntax permits a group of values inside braces. Accept the earlier
++    // semicolon separator too, which leaves commas inside a candidate intact.
++    static css_token_type choice_separator(const css_token_vector& args)
++    {
++        for(const auto& arg : args) if(arg.type == SEMICOLON) return SEMICOLON;
++        return COMMA;
++    }
++
++    static bool valid_choices(const css_token_vector& args, size_t start = 0)
++    {
++        const auto separator = choice_separator(args);
++        for(size_t i = start; i <= args.size(); ++i)
++        {
++            if(i == args.size() || args[i].type == separator)
++            {
++                if(i == start) return false;
++                start = i + 1;
++            } else if(is_one_of(args[i].type, BANG, BAD_STRING, BAD_URL)) return false;
++        }
++        return true;
++    }
++
++    static bool tree_function(const css_token& tok)
++    {
++        return tok.type == CV_FUNCTION && (equal_i(tok.name(), "sibling-count") || equal_i(tok.name(), "sibling-index"));
++    }
++
++    // A tree function has a known numeric type even before we have an element.
++    // Check the enclosing property against that type before deferring evaluation.
++    static void tree_values(css_token_vector& tokens, const html_tag* el)
++    {
++        for(auto& tok : tokens)
++        {
++            if(!tree_function(tok))
++            {
++                if(!tok.value.empty()) tree_values(tok.value, el);
++                continue;
++            }
++            const element* subject = el;
++            if(subject && is_one_of(subject->tag(), __tag_before_, __tag_after_)) subject = subject->parent().get();
++            const auto parent = subject ? subject->parent() : nullptr;
++            int count = 1;
++            if(parent)
++            {
++                count = 0;
++                const bool index = equal_i(tok.name(), "sibling-index");
++                for(const auto& node : parent->children())
++                {
++                    if(node->is_text() || node->is_comment() || is_one_of(node->tag(), __tag_before_, __tag_after_)) continue;
++                    ++count;
++                    if(index && node.get() == subject) break;
++                }
++            }
++            tok.type = NUMBER;
++            tok.n = {static_cast<float>(count), css_number_integer};
++            tok.str().clear();
++            tok.repr = std::to_string(count);
++        }
++    }
++
++    // The same parser checks branch syntax when a declaration is read and
++    // evaluates it against the actual element at computed-value time.
++    struct condition_context
++    {
++        const html_tag* element;
++        std::set<string_id>& used;
++        size_t& budget;
++    };
++
++    static bool subst_var(css_token_vector& tokens, string_id property, const html_tag* el,
++                          std::set<string_id>& used_vars, int depth, size_t& budget);
++
++    static std::optional<bool> test_condition(const css_token_vector& args, size_t begin, size_t end,
++                                              bool style_query, condition_context* context, int depth)
++    {
++        if(begin == end || depth > 16) return std::nullopt;
++        if(style_query && args[begin].type == IDENT && is_variable_unit(args[begin].name()) &&
++           begin + 1 < end && args[begin + 1].type == COLON)
++        {
++            if(begin + 2 == end) return std::nullopt;
++            if(!context) return false;
++            const auto name = _id(args[begin].name());
++            css_token_vector actual;
++            if(!context->used.insert(name).second) return std::nullopt;
++            const bool available = context->element->get_custom_property(name, actual) &&
++                subst_var(actual, name, context->element, context->used, depth + 1, context->budget);
++            context->used.erase(name);
++            if(!available || actual.empty()) return false;
++            return get_repr(actual, 0, -1, true) == get_repr(args, static_cast<int>(begin + 2),
++                                                             static_cast<int>(end - begin - 2), true);
++        }
++        bool result = false;
++        std::string operation;
++        while(begin < end)
++        {
++            const bool negate = args[begin].ident() == "not";
++            if(negate && ++begin == end) return std::nullopt;
++            const auto& token = args[begin++];
++            const auto& inner = token.value;
++            std::optional<bool> matches;
++            if(token.type == ROUND_BLOCK)
++                matches = test_condition(inner, 0, inner.size(), style_query, context, depth + 1);
++            else if(style_query && token.type == IDENT && is_variable_unit(token.name()))
++            {
++                css_token_vector value;
++                matches = context && context->element->get_custom_property(_id(token.name()), value);
++            } else if(!style_query && token.type == CV_FUNCTION && !inner.empty())
++            {
++                const auto fn = lowcase(token.name());
++                if(fn == "style") matches = test_condition(inner, 0, inner.size(), true, context, depth + 1);
++                else if(fn == "supports")
++                {
++                    if(!context) matches = false;
++                    else matches = evaluate_supports_condition(inner, context->element->get_document()->container(), true);
++                } else if(fn == "media")
++                {
++                    if(!context) matches = false;
++                    else
++                    {
++                        const auto doc = context->element->get_document();
++                        const auto& features = doc->conditional_media();
++                        // A single bare feature can omit its outer parentheses.
++                        if(inner.size() > 1 && inner.front().type != ROUND_BLOCK &&
++                           !is_one_of(inner.front().ident(), "not", "only") && inner[1].ident() != "and")
++                        {
++                            css_token group(ROUND_BLOCK);
++                            group.value = inner;
++                            matches = parse_media_query_list(css_token_vector{group}, doc).check(features);
++                        } else matches = parse_media_query_list(inner, doc).check(features);
++                    }
++                }
++            }
++            if(!matches) return std::nullopt;
++            const bool value = *matches != negate;
++            result = operation.empty() ? value : operation == "and" ? result && value : result || value;
++            if(begin == end) return result;
++            const auto op = args[begin++].ident();
++            if(!is_one_of(op, "and", "or") || (!operation.empty() && operation != op)) return std::nullopt;
++            operation = op;
++        }
++        return std::nullopt;
++    }
++
++    static bool conditional_value(const css_token_vector& args, condition_context* context = nullptr,
++                                  css_token_vector* value = nullptr, int depth = 0)
++    {
++        if(args.empty()) return false;
++        size_t begin = 0;
++        while(begin < args.size())
++        {
++            size_t colon = begin;
++            while(colon < args.size() && !is_one_of(args[colon].type, COLON, SEMICOLON)) ++colon;
++            if(colon == args.size() || args[colon].type != COLON) return false;
++            size_t end = colon + 1;
++            while(end < args.size() && args[end].type != SEMICOLON)
++            {
++                if(is_one_of(args[end].type, BANG, BAD_STRING, BAD_URL)) return false;
++                ++end;
++            }
++            const bool otherwise = colon == begin + 1 && args[begin].ident() == "else";
++            auto matches = otherwise ? std::optional<bool>(true) : test_condition(args, begin, colon, false, context, depth);
++            if(!matches) return false;
++            if(context && *matches)
++            {
++                value->assign(args.begin() + colon + 1, args.begin() + end);
++                return true;
++            }
++            begin = end + 1;
++        }
++        return !context;
++    }
++
++    // CSS Values 5 attr(). Parse the type once for each use and reuse the
++    // custom-property syntax matcher for alternatives and repeated values.
++    struct attribute_reference
++    {
++        size_t fallback = 1;
++        std::string unit;
++        registered_property grammar;
++        bool typed = false;
++
++        bool parse(const css_token_vector& args)
++        {
++            if(args.empty() || args[0].type != IDENT) return false;
++            if(args.size() > 1 && args[1].type != COMMA)
++            {
++                fallback = 2;
++                const auto& spec = args[1];
++                if(spec.type == CV_FUNCTION && equal_i(spec.name(), "type"))
++                {
++                    if(spec.value.empty()) return false;
++                    for(const auto& t : spec.value) if(t.is_component_value()) return false;
++                    const auto syntax = spec.value.size() == 1 && spec.value[0].type == STRING
++                        ? spec.value[0].str() : get_repr(spec.value);
++                    if(!grammar.parse_syntax(syntax)) return false;
++                    for(const auto& part : grammar.alternatives)
++                        if(part.compare(0, 5, "<url>") == 0) return false;
++                    typed = true;
++                } else if(spec.ch == '%') unit = "%";
++                else if(spec.type == IDENT)
++                {
++                    const auto name = spec.ident();
++                    if(!is_one_of(name, "raw-string", "string"))
++                    {
++                        unit = name;
++                        if(!is_one_of(name, "number", "deg", "grad", "rad", "turn", "s", "ms", "hz", "khz",
++                                      "dpi", "dpcm", "dppx", "x", "fr") &&
++                           !css_length().from_token(css_token(DIMENSION, 1, css_number_integer, name), f_length))
++                            return false;
++                    }
++                } else return false;
++            }
++            return args.size() == fallback || (args[fallback].type == COMMA &&
++                   (args.size() == fallback + 1 || is_declaration_value(args, static_cast<int>(fallback + 1))));
++        }
++
++        static css_token string_token(const std::string& text)
++        {
++            css_token token(STRING, text);
++            // Escape the CSS serialization too. Generated pseudo-element text is
++            // tokenized a second time by the content renderer.
++            token.repr = "\"";
++            for(const char c : text)
++            {
++                if(c == '\n' || c == '\r' || c == '\f') token.repr += "\\a ";
++                else
++                {
++                    if(c == '\\' || c == '"') token.repr += '\\';
++                    token.repr += c;
++                }
++            }
++            token.repr += '"';
++            return token;
++        }
++
++        bool read(const char* text, css_token_vector& result, size_t& budget) const
++        {
++            if(!text) return false;
++            const auto length = std::char_traits<char>::length(text);
++            if(length > budget) return false;
++            budget -= length;
++            if(!typed && unit.empty())
++            {
++                result.push_back(string_token(text));
++                return true;
++            }
++            // Bound the freshly tokenized attribute before recursive componentization.
++            auto raw = normalize(std::string(text));
++            int nesting = 0;
++            for(const auto& t : raw)
++            {
++                if(is_one_of(t.type, FUNCTION, LEFT_PAREN, LEFT_BRACE, LEFT_BRACKET) && ++nesting > 16) return false;
++                if(is_one_of(t.type, RIGHT_PAREN, RIGHT_BRACE, RIGHT_BRACKET) && --nesting < 0) return false;
++                if(t.type == FUNCTION && is_one_of(lowcase(t.name()), "var", "attr", "env", "inherit", "if")) return false;
++            }
++            if(nesting != 0) return false;
++            result = normalize(std::move(raw), f_componentize | f_remove_whitespace);
++            if(typed) return grammar.matches(result);
++            if(result.size() != 1 || result[0].type != NUMBER || !std::isfinite(result[0].n.number)) return false;
++            if(unit != "number")
++            {
++                auto& t = result[0];
++                t.type = unit == "%" ? PERCENTAGE : DIMENSION;
++                t.unit() = unit;
++                t.repr += unit;
++            }
++            return true;
++        }
++    };
++
++    // Attribute-derived strings and URLs cannot start resource requests, even
++    // after being passed through a custom property or wrapped in an image-set().
++    static bool attribute_url(const css_token_vector& tokens, bool tainted = false, bool source = false)
++    {
++        for(const auto& tok : tokens)
++        {
++            const bool attr = tainted || tok.from_attribute;
++            if(attr && (tok.type == URL || (source && tok.type == STRING))) return true;
++            if(tok.is_component_value())
++            {
++                const auto fn = lowcase(tok.name());
++                const bool url = is_one_of(fn, "url", "src");
++                if((url && attr) || attribute_url(tok.value, attr, url || is_one_of(fn, "image", "image-set")))
++                    return true;
++            }
++        }
++        return false;
++    }
++
+     var_check check_var_functions(const css_token_vector& tokens, int depth = 0)
+     {
+         if(depth > 128)
+@@ -611,13 +901,29 @@ namespace litehtml
+             if(tok.type == CV_FUNCTION && equal_i(tok.name(), "env"))
+             {
+                 found = var_check::environment;
+-            } else if(tok.type == CV_FUNCTION && equal_i(tok.name(), "var"))
++            } else if(tree_function(tok))
++            {
++                if(!tok.value.empty()) return var_check::invalid;
++                if(found == var_check::none) found = var_check::numeric;
++            } else if(tok.type == CV_FUNCTION && equal_i(tok.name(), "attr"))
++            {
++                if(!attribute_reference().parse(tok.value)) return var_check::invalid;
++                if(found != var_check::environment) found = var_check::valid;
++            } else if(tok.type == CV_FUNCTION && equal_i(tok.name(), "if"))
++            {
++                if(!conditional_value(tok.value)) return var_check::invalid;
++                if(found != var_check::environment) found = var_check::valid;
++            } else if(tok.type == CV_FUNCTION && equal_i(tok.name(), "first-valid"))
++            {
++                if(depth != 0 || tokens.size() != 1 || !valid_choices(tok.value)) return var_check::invalid;
++                if(found != var_check::environment) found = var_check::valid;
++            } else if(tok.type == CV_FUNCTION && (equal_i(tok.name(), "var") || equal_i(tok.name(), "inherit")))
+             {
+                 if(!check_var_syntax(tok.value))
+                 {
+                     return var_check::invalid;
+                 }
+-                if(found == var_check::none) found = var_check::valid;
++                if(found != var_check::environment) found = var_check::valid;
+             }
+             if(!tok.value.empty())
+             {
+@@ -626,7 +932,7 @@ namespace litehtml
+                 {
+                     return var_check::invalid;
+                 }
+-                if(nested == var_check::environment || found == var_check::none) found = nested;
++                if(nested > found) found = nested;
+             }
+         }
+         return found;
+@@ -807,8 +1113,17 @@ namespace litehtml
+     void style::add_property(string_id name, const css_token_vector& value, const std::string& baseurl, bool important,
+                              document_container* container)
+     {
+-        const auto vars = check_var_functions(value);
++        auto vars = check_var_functions(value);
+         if(vars == var_check::invalid) return;
++        if(vars == var_check::numeric)
++        {
++            auto example = value;
++            tree_values(example, nullptr);
++            style parsed;
++            parsed.add_property(name, example, baseurl, important, container);
++            if(parsed.empty()) return;
++            vars = var_check::valid;
++        }
+         if(vars == var_check::environment)
+         {
+             if(value.size() > max_env_budget) return;
+@@ -4215,8 +4530,8 @@ namespace litehtml
+     // var( <custom-property-name> , <declaration-value>? )
+     // Repeated references in independent operands are allowed; depth and aggregate token
+     // budget bound recursive expansion so exponential chains fail instead of hanging.
+-    bool subst_var(css_token_vector& tokens, const html_tag* el, std::set<string_id>& used_vars, int depth,
+-                   size_t& budget)
++    static bool subst_var(css_token_vector& tokens, string_id property, const html_tag* el,
++                          std::set<string_id>& used_vars, int depth, size_t& budget)
+     {
+         if(depth > max_var_depth || tokens.size() > budget)
+         {
+@@ -4226,8 +4541,67 @@ namespace litehtml
+         for(int i = 0; i < static_cast<int>(tokens.size()); i++)
+         {
+             auto& tok = tokens[i];
+-            if(tok.type == CV_FUNCTION && equal_i(tok.name(), "var"))
++            if(tok.type == CV_FUNCTION && (equal_i(tok.name(), "if") || equal_i(tok.name(), "attr")))
++            {
++                css_token_vector selected;
++                const bool attribute = equal_i(tok.name(), "attr");
++                if(attribute)
++                {
++                    attribute_reference ref;
++                    const auto& args = tok.value;
++                    if(!ref.parse(args)) return false;
++                    const auto owner = is_one_of(el->tag(), __tag_before_, __tag_after_) ? el->parent() : nullptr;
++                    const auto* origin = owner ? owner.get() : el;
++                    const auto* text = origin->get_attr(args.front().ident().c_str());
++                    if(!ref.read(text, selected, budget))
++                    {
++                        if(args.size() > ref.fallback) selected.assign(args.begin() + ref.fallback + 1, args.end());
++                        else if(!text && ref.unit.empty() && !ref.typed) selected = {attribute_reference::string_token("")};
++                        else return false;
++                    }
++                } else
++                {
++                    condition_context context{el, used_vars, budget};
++                    if(!conditional_value(tok.value, &context, &selected, depth)) return false;
++                }
++                if(!subst_var(selected, property, el, used_vars, depth + 1, budget)) return false;
++                if(attribute) for(auto& token : selected) token.from_attribute = true;
++                if(!selected.empty())
++                {
++                    selected.front().whitespace_before |= tok.whitespace_before;
++                    selected.back().whitespace_after |= tok.whitespace_after;
++                }
++                remove(tokens, i);
++                insert(tokens, i, selected);
++                i += static_cast<int>(selected.size()) - 1;
++                continue;
++            }
++            if(tok.type == CV_FUNCTION && equal_i(tok.name(), "first-valid"))
++            {
++                if(tokens.size() != 1) return false;
++                const auto& args = tok.value;
++                const auto separator = choice_separator(args);
++                size_t start = 0;
++                for(size_t end = 0; end <= args.size(); ++end)
++                {
++                    if(end != args.size() && args[end].type != separator) continue;
++                    auto candidate = end == start + 1 && args[start].type == CURLY_BLOCK ? args[start].value :
++                        css_token_vector(args.begin() + start, args.begin() + end);
++                    start = end + 1;
++                    if(!subst_var(candidate, property, el, used_vars, depth + 1, budget)) continue;
++                    style parsed;
++                    parsed.add_property(property, candidate, "", false, el->get_document()->container());
++                    if(parsed.empty()) continue;
++                    if(const auto* registration = el->get_document()->registration(property))
++                        if(!registration->matches(candidate)) continue;
++                    tokens = std::move(candidate);
++                    return true;
++                }
++                return false;
++            }
++            if(tok.type == CV_FUNCTION && (equal_i(tok.name(), "var") || equal_i(tok.name(), "inherit")))
+             {
++                const bool inherited = equal_i(tok.name(), "inherit");
+                 auto args = std::move(tok.value);
+                 remove_whitespace(args);
+                 if(!check_var_syntax(args))
+@@ -4236,16 +4610,28 @@ namespace litehtml
+                 }
+ 
+                 auto name = _id(args[0].name());
+-                if(name in used_vars)
++                if(!inherited && (name in used_vars))
+                 {
+                     return false;
+                 }
+                 css_token_vector value;
+-                bool             available = el->get_custom_property(name, value);
+-                if(available)
++                // The parent has finished computing its custom properties before the child.
++                // A child may therefore derive --x from inherit(--x) without a cycle.
++                const auto parent = inherited ? el->parent() : nullptr;
++                bool available = inherited ? parent && parent->get_custom_property(name, value)
++                                           : el->get_custom_property(name, value);
++                if(inherited && !parent)
++                {
++                    if(const auto* registration = el->get_document()->registration(name))
++                    {
++                        value = registration->initial;
++                        available = !value.empty();
++                    }
++                }
++                if(available && !inherited)
+                 {
+                     used_vars.insert(name);
+-                    available = subst_var(value, el, used_vars, depth + 1, budget);
++                    available = subst_var(value, name, el, used_vars, depth + 1, budget);
+                     used_vars.erase(name);
+                     // A typed reference can only be checked once its own var() calls have resolved.
+                     if(const auto* registration = el->get_document()->registration(name))
+@@ -4263,7 +4649,7 @@ namespace litehtml
+                     budget -= args.size() - 1;
+                     remove(args, 0, 2);
+                     value = std::move(args);
+-                    if(!subst_var(value, el, used_vars, depth + 1, budget))
++                    if(!subst_var(value, property, el, used_vars, depth + 1, budget))
+                     {
+                         return false;
+                     }
+@@ -4273,12 +4659,17 @@ namespace litehtml
+                     return false;
+                 }
+                 budget -= value.size() + 1;
++                if(!value.empty())
++                {
++                    value.front().whitespace_before |= tok.whitespace_before;
++                    value.back().whitespace_after |= tok.whitespace_after;
++                }
+                 remove(tokens, i);
+                 insert(tokens, i, value);
+                 i += static_cast<int>(value.size()) - 1;
+                 continue;
+             }
+-            if(tok.is_component_value() && !subst_var(tok.value, el, used_vars, depth + 1, budget))
++            if(tok.is_component_value() && !subst_var(tok.value, property, el, used_vars, depth + 1, budget))
+             {
+                 return false;
+             }
+@@ -4290,7 +4681,8 @@ namespace litehtml
+     {
+         std::set<string_id> used_vars = {name};
+         size_t              budget    = max_var_budget;
+-        return subst_var(tokens, el, used_vars, 0, budget);
++        tree_values(tokens, el);
++        return subst_var(tokens, name, el, used_vars, 0, budget) && !attribute_url(tokens);
+     }
+ 
+     void style::subst_vars(const html_tag* el)
+@@ -4358,7 +4750,7 @@ namespace litehtml
+             property_value pending = prop->second;
+             auto&          value   = pending.get<css_token_vector>();
+ 
+-            if(!subst_vars_(name, value, el))
++            if(!subst_vars_(pending.m_var_shorthand.value_or(name), value, el))
+             {
+                 merge(name, property_value(invalid(), pending.m_important), pending);
+                 continue;

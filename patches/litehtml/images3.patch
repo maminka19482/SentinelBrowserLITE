@@ -1,0 +1,32 @@
+diff --git a/src/gradient.cpp b/src/gradient.cpp
+index f6bc45d..287c96b 100644
+--- a/src/gradient.cpp
++++ b/src/gradient.cpp
+@@ -222,18 +222,23 @@ namespace litehtml
+         return false;
+     }
+ 
+-    // <color-stop-list> = <color-stop> , [ <color-hint>? , <color-stop> ]#
++    // <color-stop-list> = <color-stop> [ , [ <color-hint> , ]? <color-stop> ]*
+     template <class T> // T == css_length or float
+     bool parse_color_stop_list(const std::vector<css_token_vector>& list, gradient& grad, document_container* container)
+     {
+-        if(list.size() < 2) // at least two color-stops must be present
++        if(list.empty() || !parse_color_stop<T>(list[0], grad.m_colors, container))
+         {
+             return false;
+         }
+ 
+-        if(!parse_color_stop<T>(list[0], grad.m_colors, container))
++        if(list.size() == 1)
+         {
+-            return false;
++            // Even a double-position stop paints a solid color. Discard its positions
++            // so a repeating gradient never tries to extend a zero-length period.
++            const auto color = grad.m_colors.front().color;
++            grad.m_colors.clear();
++            grad.m_colors.emplace_back(color);
++            return true;
+         }
+ 
+         // [ <color-hint>? , <color-stop> ]#

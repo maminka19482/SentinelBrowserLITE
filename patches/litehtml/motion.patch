@@ -1,0 +1,20 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 9fbccf9..3ad89de 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1,4 +1,5 @@
+ #include "css_values.h"
++#include "css_motion.h"
+ #include "gradient.h"
+ #include "html.h"
+ #include "style.h"
+@@ -2079,6 +2080,9 @@ namespace litehtml
+                     add_parsed_property(static_cast<string_id>(_border_top_left_radius_y_ + c1),
+                                         property_value(ry[1], important));
+                 }
++            } else if(parse_motion_property(name, value))
++            {
++                add_parsed_property(name, property_value(get_repr(value, 0, -1, true), important));
+             } else if(_s(name).substr(0, 2) == "--" && _s(name).size() >= 3 &&
+                       (value.empty() || is_declaration_value(value)))
+             {

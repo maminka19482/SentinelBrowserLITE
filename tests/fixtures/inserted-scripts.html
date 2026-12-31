@@ -1,0 +1,43 @@
+<!doctype html><title>Starting inserted scripts</title><base href="/app/">
+<body><div id="target"></div><script id="parser">
+const order = [], failures = [], target = document.getElementById('target');
+let ready = false, hits = 0, child, problem;
+window.onerror = message => problem = message;
+document.addEventListener('DOMContentLoaded', () => ready = document.readyState === 'interactive');
+function add(id, src, module = false) {
+    const el = document.createElement('script');
+    el.id = id;
+    el.async = false;
+    if (module) el.type = 'module';
+    if (src) el.src = src;
+    else el.text = "import {number} from './element.js'; order.push(number, import.meta.url.endsWith('/app/'))";
+    el.onload = () => order.push(id);
+    el.onerror = () => failures.push(id);
+    document.head.appendChild(el);
+    return el;
+}
+const inner = document.createElement('script');
+inner.text = "order.push(document.currentScript === inner ? 'inner' : 'wrong')";
+document.head.appendChild(inner).remove();
+if (document.currentScript.id !== 'parser') problem = 'currentScript';
+target.innerHTML = '<script src="/inert.js"><\/script>';
+add('one','element-redirect.js').remove();
+add('two','element.js',true);
+add('inline','',true);
+add('three','element.js#again',true);
+add('empty','lib/empty.js');
+add('mime','/module-text.js');
+add('size','/too-large.js');
+add('status','/element-missing.js');
+add('cross','http://127.0.0.1:' + location.search.split('=')[1] + '/foreign.js',true);
+window.onload = async () => {
+    try {
+        const value = (await child).number;
+        const result = [ready,order.join(','),failures.join(','),hits,value,!!window.partial,document.readyState].join('|');
+        if (problem) throw Error(problem);
+        if (result !== 'true|inner,classic,one,module,two,42,true,three,empty|mime,size,status,cross|1|42|false|complete')
+            throw Error(result);
+        document.title = 'Inserted scripts passed';
+    } catch (error) { document.title = 'FAILED: ' + error.message; }
+};
+</script>

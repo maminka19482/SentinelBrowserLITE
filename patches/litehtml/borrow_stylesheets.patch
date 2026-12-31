@@ -1,0 +1,143 @@
+diff --git a/include/litehtml/css_parser.h b/include/litehtml/css_parser.h
+index e13c35d..49700ea 100644
+--- a/include/litehtml/css_parser.h
++++ b/include/litehtml/css_parser.h
+@@ -4,6 +4,7 @@
+ #include "css_tokenizer.h"
+ #include "stylesheet.h"
+ #include <functional>
++#include <memory>
+ 
+ namespace litehtml
+ {
+@@ -15,6 +16,9 @@ namespace litehtml
+         int                     m_index = 0;
+         // Only stylesheet input needs a tokenizer. Component lists keep using
+         // the existing borrowed or owned vector path.
++        // Keep the fallback buffer at a stable address when moving the
++        // parser, even if the decoded string uses small-string storage.
++        std::unique_ptr<std::string> m_decoded;
+         std::optional<css_tokenizer> m_stream;
+ 
+         const css_token_vector& tokens() const
+@@ -29,7 +33,10 @@ namespace litehtml
+ 
+       public:
+         css_parser() = default;
+-        explicit css_parser(const std::string& input);
++        // Keep input alive and unchanged while consuming the stylesheet.
++        static css_parser borrow_stylesheet(const std::string& input);
++        static css_parser borrow_stylesheet(std::string&&)       = delete;
++        static css_parser borrow_stylesheet(const std::string&&) = delete;
+         raw_rule::ptr consume_rule(bool top_level);
+         css_parser(const css_token_vector& tokens) :
+             m_tokens(tokens)
+diff --git a/include/litehtml/css_tokenizer.h b/include/litehtml/css_tokenizer.h
+index 648336f..5f257c0 100644
+--- a/include/litehtml/css_tokenizer.h
++++ b/include/litehtml/css_tokenizer.h
+@@ -191,16 +191,16 @@ namespace litehtml
+     class css_tokenizer
+     {
+       public:
+-        css_tokenizer(std::string input) :
+-            str(std::move(input))
+-        {
+-        }
++        // The caller keeps the normalized, NUL-terminated string alive until EOF.
++        explicit css_tokenizer(const std::string& input) : str(input) {}
++        css_tokenizer(std::string&&)       = delete;
++        css_tokenizer(const std::string&&) = delete;
+ 
+         css_token_vector tokenize();
+ 
+       private:
+         // Input stream. Valid UTF-8; no NUL bytes. https://www.w3.org/TR/css-syntax-3/#input-stream
+-        std::string str;
++        const std::string& str;
+ 
+         // Index of the next input char.  https://www.w3.org/TR/css-syntax-3/#next-input-code-point
+         int index = 0;
+diff --git a/include/litehtml/encodings.h b/include/litehtml/encodings.h
+index 8810caf..9de65be 100644
+--- a/include/litehtml/encodings.h
++++ b/include/litehtml/encodings.h
+@@ -87,6 +87,7 @@ namespace litehtml
+         }
+     };
+ 
++    bool     is_valid_utf8(const std::string& input);
+     encoding bom_sniff(const std::string& str);
+     void     encoding_sniffing_algorithm(const std::string& str, encoding& charset, confidence& certainty);
+     void     encoding_sniffing_algorithm(estring& str);
+diff --git a/src/css_parser.cpp b/src/css_parser.cpp
+index 6bd2213..6f5647c 100644
+--- a/src/css_parser.cpp
++++ b/src/css_parser.cpp
+@@ -172,16 +172,25 @@ namespace litehtml
+     }
+ 
+     // https://www.w3.org/TR/css-syntax-3/#parse-stylesheet
+-    css_parser::css_parser(const std::string& input)
++    css_parser css_parser::borrow_stylesheet(const std::string& input)
+     {
+-        auto str = decode(input, encoding::utf_8);
+-        filter_code_points(str);
+-        m_stream.emplace(std::move(str));
++        css_parser parser;
++        if(bom_sniff(input) == encoding::null && input.find_first_of("\r\f\0", 0, 3) == std::string::npos &&
++           is_valid_utf8(input))
++        {
++            parser.m_stream.emplace(input);
++        } else
++        {
++            parser.m_decoded = std::make_unique<std::string>(decode(input, encoding::utf_8));
++            filter_code_points(*parser.m_decoded);
++            parser.m_stream.emplace(*parser.m_decoded);
++        }
++        return parser;
+     }
+ 
+     raw_rule::vector css_parser::parse_stylesheet(const std::string& input, bool top_level)
+     {
+-        return css_parser(input).consume_list_of_rules(top_level);
++        return borrow_stylesheet(input).consume_list_of_rules(top_level);
+     }
+     raw_rule::vector css_parser::parse_stylesheet(const css_token_vector& input, bool top_level)
+     {
+diff --git a/src/encodings.cpp b/src/encodings.cpp
+index 4a3e6b5..036984f 100644
+--- a/src/encodings.cpp
++++ b/src/encodings.cpp
+@@ -164,7 +164,7 @@ namespace litehtml
+     decoder::ptr get_decoder(encoding _encoding);
+ 
+     // Returns true if the utf-8 decoder would decode input without errors, i.e. into an identical string.
+-    static bool is_valid_utf8(const std::string& input)
++    bool is_valid_utf8(const std::string& input)
+     {
+         const auto* p   = reinterpret_cast<const unsigned char*>(input.data());
+         const auto* end = p + input.size();
+@@ -237,7 +237,8 @@ namespace litehtml
+ 
+         if(_encoding == encoding::utf_8 && is_valid_utf8(input))
+         {
+-            output += input;
++            if(output.empty()) output = std::move(input);
++            else output += input;
+             return;
+         }
+ 
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 3f61188..c1a7001 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -187,7 +187,7 @@ namespace litehtml
+         {
+             // Interpret each complete rule before tokenizing the next. Keep
+             // import ordering, media registration and cascade layers per sheet.
+-            css_parser parser(input);
++            auto parser = css_parser::borrow_stylesheet(input);
+             parse_raw_rules({}, baseurl, doc, media, top_level, layer, &parser);
+         } else
+         {

@@ -1,0 +1,196 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index bfcd5c8..c0c8d76 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -131,8 +131,9 @@ namespace litehtml
+         text_decoration_style   m_text_decoration_style = text_decoration_style_solid;
+         css_length              m_text_decoration_thickness;
+         web_color               m_text_decoration_color;
+-        std::string             m_text_emphasis_style;
+         web_color               m_text_emphasis_color;
++        web_color               m_text_fill_color = web_color::current_color;
++        std::string             m_text_emphasis_style;
+         int                     m_text_emphasis_position = 0;
+         font_metrics            m_font_metrics;
+         text_transform          m_text_transform = text_transform_none;
+@@ -385,6 +386,12 @@ namespace litehtml
+         void           set_text_transform(text_transform mTextTransform);
+ 
+         web_color get_color() const;
++        // Keep currentColor through inheritance. It refers to the color of
++        // the element painting the glyphs, including a styled text fragment.
++        web_color get_text_fill_color() const
++        {
++            return m_text_fill_color.is_current_color ? m_color : m_text_fill_color;
++        }
+         void      set_color(web_color color);
+ 
+         // Computed CSS `fill` of the element; inline SVG elements pass it to document_container::svg_draw.
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index bc7ac70..2e01dce 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -191,7 +191,7 @@ namespace litehtml
+         void parse_svg_paint(string_id, const css_token_vector&, const std::string&, bool, bool, document_container*);
+         void parse_interaction(string_id, const css_token_vector&, bool, bool, document_container*);
+         void parse_font_option(string_id, const css_token_vector&, bool, bool);
+-        void parse_text_option(string_id, const css_token_vector&, bool, bool);
++        void parse_text_option(string_id, const css_token_vector&, bool, bool, document_container*);
+         void parse_nine_slice(string_id, const css_token_vector&, const std::string&, bool, document_container*);
+         void parse_border_option(string_id, const css_token_vector&, bool, bool, document_container*);
+         void parse_shape_option(string_id, const css_token_vector&, const std::string&, bool, bool);
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index de445ae..fe45e3e 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -29,6 +29,8 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     m_direction =
+         static_cast<css_direction>(el->get_property<int>(_direction_, true, css_direction_ltr, offset(m_direction)));
+     m_color = el->get_property<web_color>(_color_, true, web_color::black, offset(m_color));
++    m_text_fill_color = el->get_property<web_color>(text_id(TextOption::fill_color), true, web_color::current_color,
++                                                    offset(m_text_fill_color));
+     m_fill  = el->get_property<svg_paint>(_fill_, true, svg_paint(), offset(m_fill));
+ 
+     m_el_position = static_cast<element_position>(
+diff --git a/src/el_input.cpp b/src/el_input.cpp
+index c5a2bde..56a6816 100644
+--- a/src/el_input.cpp
++++ b/src/el_input.cpp
+@@ -629,7 +629,7 @@ namespace litehtml
+ 
+         auto container = get_document()->container();
+         auto font      = css().get_font();
+-        auto color     = css().get_color();
++        auto color     = css().get_text_fill_color();
+         auto line_h    = text_line_height(*this);
+ 
+         const bool show_placeholder = data.text.empty() && !m_placeholder.empty();
+@@ -639,7 +639,7 @@ namespace litehtml
+             {
+                 font = placeholder_font;
+             }
+-            color = m_placeholder_el->css().get_color();
++            color = m_placeholder_el->css().get_text_fill_color();
+         }
+ 
+         auto text  = show_placeholder
+@@ -709,7 +709,7 @@ namespace litehtml
+         if(focused && data.caret_visible)
+         {
+             position caret(pos.x + caret_x - m_text_scroll, text_y, 1_px, line_h);
+-            const auto ink = shape_caret(this, caret, color);
++            const auto ink = shape_caret(this, caret, css().get_color());
+             fill_rect(hdc, caret, ink, &text_clipping);
+         }
+     }
+@@ -728,7 +728,7 @@ namespace litehtml
+         auto       th        = fm.height > 0_px ? fm.height : pos.height;
+         const auto label     = control_text::centred_label(css(), pos.width, tw);
+         position   text_pos(pos.x + label.x, pos.y + std::max(0_px, (pos.height - th) / 2_px), tw, th);
+-        container->draw_text(hdc, text.c_str(), font, css().get_color(), text_pos, label_clipping);
++        container->draw_text(hdc, text.c_str(), font, css().get_text_fill_color(), text_pos, label_clipping);
+     }
+ 
+     void el_input::draw_checkbox(uint_ptr hdc, const position& pos, const clipping* clip_chain)
+diff --git a/src/el_select.cpp b/src/el_select.cpp
+index 337ad20..f01827a 100644
+--- a/src/el_select.cpp
++++ b/src/el_select.cpp
+@@ -466,7 +466,7 @@ namespace litehtml
+         const auto row_h     = select_row_height(*this);
+         const auto rows      = listbox_rows();
+         const bool focused   = get_document()->get_focused_element().get() == this;
+-        const auto text      = css().get_color();
++        const auto text      = css().get_text_fill_color();
+ 
+         const auto& selection_bg = focused ? listbox_selection_focused_color : listbox_selection_color;
+         const auto& selection_fg = focused ? web_color::white : text;
+@@ -678,7 +678,7 @@ namespace litehtml
+         clipping select_clipping(pos, border_radiuses{}, clip_chain);
+         if(!text.empty())
+         {
+-            container->draw_text(hdc, text.c_str(), font, css().get_color(), text_pos, &select_clipping);
++            container->draw_text(hdc, text.c_str(), font, css().get_text_fill_color(), text_pos, &select_clipping);
+         }
+ 
+         // The marker is drawn by the container, so it does not depend on the control font having
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index 4dc3e12..9ab37ea 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -505,16 +505,17 @@ void litehtml::el_text::draw_run(uint_ptr hdc, pixel_t x, pixel_t y, const posit
+             doc->container()->draw_text_shadow(hdc, rendered.c_str(), font, pos, sp, clip_chain);
+         }
+     }
++    const auto fill = sel.color ? color : styled.get_text_fill_color();
+     const auto& decoration = highlight_font ? *highlight_font : normal;
+     const unsigned edges = effect ? effect->decoration_edges : 0;
+     if(decoration.decoration_line & (text_decoration_line_underline | text_decoration_line_overline))
+         doc->container()->draw_decoration(hdc, rendered.c_str(), font, decoration, color, pos, clip_chain, edges, false);
+     if(effect && (effect->fade_left || effect->fade_right))
+     {
+-        doc->container()->draw_faded_text(hdc, rendered.c_str(), font, color, pos, clip_chain,
++        doc->container()->draw_faded_text(hdc, rendered.c_str(), font, fill, pos, clip_chain,
+                                           x.value() + effect->left, x.value() + effect->right,
+                                           effect->fade_left, effect->fade_right);
+-    } else doc->container()->draw_text(hdc, rendered.c_str(), font, color, pos, clip_chain);
++    } else doc->container()->draw_text(hdc, rendered.c_str(), font, fill, pos, clip_chain);
+     if(decoration.decoration_line & text_decoration_line_line_through)
+         doc->container()->draw_decoration(hdc, rendered.c_str(), font, decoration, color, pos, clip_chain, edges, true);
+ }
+diff --git a/src/el_textarea.cpp b/src/el_textarea.cpp
+index 96acd3c..9e20bcb 100644
+--- a/src/el_textarea.cpp
++++ b/src/el_textarea.cpp
+@@ -269,7 +269,7 @@ namespace litehtml
+ 
+         auto container = get_document()->container();
+         auto font      = css().get_font();
+-        auto color     = css().get_color();
++        auto color     = css().get_text_fill_color();
+         auto line_h    = text_line_height(*this);
+ 
+         const bool show_placeholder = data.text.empty() && !m_placeholder.empty();
+@@ -279,7 +279,7 @@ namespace litehtml
+             {
+                 font = placeholder_font;
+             }
+-            color = m_placeholder_el->css().get_color();
++            color = m_placeholder_el->css().get_text_fill_color();
+         }
+ 
+         auto lines = control_text::layout_lines(*get_document(), font, data.text, pos.width);
+@@ -366,7 +366,7 @@ namespace litehtml
+             if(y < pos.bottom())
+             {
+                 position caret_pos(pos.x + caret.x, y, 1_px, line_h);
+-                const auto ink = shape_caret(this, caret_pos, color);
++                const auto ink = shape_caret(this, caret_pos, css().get_color());
+                 fill_rect(hdc, caret_pos, ink, &text_clipping);
+             }
+         }
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 215496a..0e40cc7 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1917,6 +1917,7 @@ namespace litehtml
+ 
+         if(css().get_list_style_type() >= list_style_type_armenian)
+         {
++            lm.color = css().get_text_fill_color();
+             auto li_baseline = pos.y + ri->get_first_baseline() - ri->content_offset_top();
+             lm.pos.y         = li_baseline - css().get_font_metrics().ascent;
+             lm.pos.height    = css().get_font_metrics().height;
+diff --git a/src/style.cpp b/src/style.cpp
+index 2004974..7b1141c 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1534,7 +1534,7 @@ namespace litehtml
+         if(name == _text_align_ || name == _white_space_ || name == _text_indent_ || name == _text_transform_ ||
+            text_property_index(name) >= 0)
+         {
+-            return parse_text_option(name, value, important, vars != var_check::none);
++            return parse_text_option(name, value, important, vars != var_check::none, container);
+         }
+         if(name == _font_variant_ || font_property_index(name) >= 0)
+         {

@@ -1,0 +1,16 @@
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -189,6 +189,12 @@ namespace litehtml
+             return m_scroll_view ? m_scroll_view->get_top() : 0_px;
+         }
+ 
++        size get_scroll_range() const
++        {
++            return m_scroll_view ? size(m_scroll_view->get_max_h_scroll() - m_scroll_view->get_min_h_scroll(),
++                                        m_scroll_view->get_max_v_scroll()) : size{};
++        }
++
+         void scroll_box(position& box) const
+         {
+             if(m_scroll_view)

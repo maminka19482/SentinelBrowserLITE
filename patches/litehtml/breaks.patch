@@ -1,0 +1,105 @@
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index ae66422..3ebde9c 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -25,14 +25,20 @@ namespace litehtml
+ 
+     // One indivisible piece of content for multi-column layout: a line box or a box that cannot be
+     // broken. Coordinates are in the coordinate space of the multi-column container's content box.
++    enum class forced_break : unsigned char { none, always, left, right };
+     struct fragment_atom
+     {
+         pixel_t      top    = 0_px;
+         pixel_t      bottom = 0_px;
+         render_item* owner  = nullptr;
+         size_t       index  = 0; // index of the atom in the owner's content
++        pixel_t      keep_until = 0_px; // end of an avoid group starting here
++        forced_break before = forced_break::none;
++        bool         avoid_before = false;
+     };
+ 
++    void annotate_breaks(std::vector<fragment_atom>& atoms, const render_item* root, bool paged);
++
+     struct fragment_shift
+     {
+         pixel_t dx = 0_px;
+diff --git a/src/render_multicol.cpp b/src/render_multicol.cpp
+index 2a6b461..6b9d51a 100644
+--- a/src/render_multicol.cpp
++++ b/src/render_multicol.cpp
+@@ -49,7 +49,11 @@ namespace
+         {
+             const pixel_t gap = std::max(0_px, atom.top - m_prev_bottom);
+             pixel_t       top = m_used + gap;
+-            if(!m_empty && top + (atom.bottom - atom.top) + cloned_edge(atom, m_root, false) > column_height)
++            const pixel_t group = atom.keep_until - atom.top;
++            const pixel_t extent = group <= column_height ? std::max(group, atom.bottom - atom.top)
++                                                          : atom.bottom - atom.top;
++            if(!m_empty && (atom.before != forced_break::none ||
++                             top + extent + cloned_edge(atom, m_root, false) > column_height))
+             {
+                 ++m_columns;
+                 top = cloned_edge(atom, m_root, true);
+@@ -328,6 +332,7 @@ litehtml::pixel_t litehtml::render_item_multicol::layout_columns(bool
+         definite_height = std::max(0_px, self_size.height.value - box_sizing_height() - top);
+     }
+ 
++    annotate_breaks(atoms, this, false);
+     pixel_t column_height = calc_column_height(atoms, definite_height);
+     column_height         = std::max(column_height, 0_px);
+ 
+diff --git a/src/style.cpp b/src/style.cpp
+index 4120c73..35d205a 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1430,6 +1430,50 @@ namespace litehtml
+             return add_parsed_property(name, property_value(entries, important));
+         }
+ 
++        if(name > _text_shadow_)
++        {
++            const auto& key = _s(name);
++            if(is_one_of(key, "break-before", "break-after", "break-inside", "page", "page-break-before",
++                         "page-break-after", "page-break-inside", "orphans", "widows"))
++            {
++                const bool legacy = key.rfind("page-break-", 0) == 0;
++                if(legacy) name = _id(key.substr(5));
++                if(vars != var_check::none) return add_parsed_property(name, property_value(value, important, true));
++                if(value.size() != 1) return;
++                const auto& token = value.front();
++                auto keyword = token.ident();
++                if(keyword == "inherit") return inherit_property(name, important);
++                const bool reset = is_one_of(keyword, "initial", "unset", "revert", "revert-layer");
++                if(key == "orphans" || key == "widows")
++                {
++                    if(keyword == "unset") return inherit_property(name, important);
++                    if(reset) return add_parsed_property(name, property_value(2, important));
++                    if(token.type == NUMBER && token.n.number_type == css_number_integer && token.n.number >= 1 &&
++                       std::isfinite(token.n.number))
++                        add_parsed_property(name, property_value(int(std::min(double(token.n.number), 2147483647.)), important));
++                    return;
++                }
++                if(token.type != IDENT) return;
++                if(reset) keyword = "auto";
++                if(key == "page")
++                {
++                    if(keyword == "default") return;
++                    if(keyword != "auto") keyword = token.name();
++                } else if(!is_one_of(keyword, "auto", "avoid"))
++                {
++                    const bool inside = key == "break-inside" || key == "page-break-inside";
++                    if(legacy)
++                    {
++                        if(inside || !is_one_of(keyword, "always", "left", "right")) return;
++                        if(keyword == "always") keyword = "page";
++                    } else if(!is_one_of(keyword, "avoid-page", "avoid-column") &&
++                              (inside || !is_one_of(keyword, "page", "column", "left", "right", "recto", "verso", "always")))
++                        return;
++                }
++                return add_parsed_property(name, property_value(keyword, important));
++            }
++        }
++
+         if(name > _text_shadow_)
+         {
+             const auto& key = _s(name);

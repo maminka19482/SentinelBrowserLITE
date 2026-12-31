@@ -1,0 +1,576 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index d67d4ca..3ebeb0f 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -98,7 +98,6 @@ namespace litehtml
+         pixel_t render_once(pixel_t max_width, render_type rt);
+         std::string                   m_lang;
+         std::string                   m_culture;
+-        std::string                   m_text;
+         document_mode                 m_mode              = no_quirks_mode;
+         bool                          m_finalized         = false;
+         bool                          m_focus_visible     = false;
+@@ -312,7 +311,7 @@ namespace litehtml
+         void dump(dumper& cout);
+ 
+         // see doc/document_createFromString.txt
+-        static document::ptr createFromString(const estring& str, document_container* container,
++        static document::ptr createFromString(estring str, document_container* container,
+                                               const std::string& master_styles = litehtml::master_css,
+                                               const std::string& user_styles   = {});
+ 
+@@ -332,7 +331,7 @@ namespace litehtml
+       private:
+         uint_ptr add_font(const font_description& descr, font_metrics* fm);
+ 
+-        GumboOutput* parse_html(estring str);
++        GumboOutput* parse_html(estring& str, std::string& decoded);
+         void         create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root,
+                                  const std::string* source);
+         bool         update_media_lists(const media_features& features);
+diff --git a/include/litehtml/element.h b/include/litehtml/element.h
+index 1192ff8..5adf29b 100644
+--- a/include/litehtml/element.h
++++ b/include/litehtml/element.h
+@@ -45,7 +45,9 @@ namespace litehtml
+         std::shared_ptr<css_properties> m_css;
+         // Computed styles shared by this element's text children. Created on demand by el_text::compute_styles.
+         std::shared_ptr<css_properties>       m_text_css;
+-        std::vector<std::weak_ptr<render_item>> m_renders;
++        // The render tree owns the boxes. Only split elements need more than one weak link.
++        std::weak_ptr<render_item> m_render;
++        std::unique_ptr<std::vector<std::weak_ptr<render_item>>> m_extra_renders;
+         selector_matches                      m_used_styles;
+ 
+         virtual void select_all(const css_selector& selector, elements_list& res);
+@@ -101,7 +103,7 @@ namespace litehtml
+         bool is_table_skip() const;
+ 
+         std::shared_ptr<document>                  get_document() const;
+-        const std::list<std::shared_ptr<element>>& children() const;
++        const elements_list& children() const;
+ 
+         std::shared_ptr<render_item> get_render_item();
+ 
+@@ -300,7 +302,7 @@ namespace litehtml
+         void        increment_counter(const string_id& counter_name_id, int increment = 1);
+         void        reset_counter(const string_id& counter_name_id, int value = 0);
+ 
+-        void run_on_renderers(const std::function<bool(const std::shared_ptr<render_item>&)>& func);
++        void run_on_renderers(const std::function<bool(const std::shared_ptr<render_item>&)>& func) const;
+ 
+       private:
+         void                      append_render_item(const std::shared_ptr<render_item>& parent_ri);
+@@ -415,18 +417,14 @@ namespace litehtml
+                css().get_display() == display_list_item;
+     }
+ 
+-    inline const std::list<std::shared_ptr<element>>& element::children() const
++    inline const elements_list& element::children() const
+     {
+         return m_children;
+     }
+ 
+     inline std::shared_ptr<render_item> element::get_render_item()
+     {
+-        if(m_renders.empty())
+-        {
+-            return nullptr;
+-        }
+-        return m_renders.front().lock();
++        return m_render.lock();
+     }
+ } // namespace litehtml
+ 
+diff --git a/include/litehtml/types.h b/include/litehtml/types.h
+index 6e3f3eb..951956c 100644
+--- a/include/litehtml/types.h
++++ b/include/litehtml/types.h
+@@ -22,7 +22,7 @@ namespace litehtml
+     class element;
+ 
+     using string_map    = std::map<std::string, std::string>;
+-    using elements_list = std::list<std::shared_ptr<element>>;
++    using elements_list = std::vector<std::shared_ptr<element>>;
+     using int_vector    = std::vector<int>;
+     using string_vector = std::vector<std::string>;
+     using pixel_vector  = std::vector<pixel_t>;
+diff --git a/src/document.cpp b/src/document.cpp
+index 81d8ec1..04dd49a 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -164,14 +164,15 @@ namespace litehtml
+         }
+     }
+ 
+-    document::ptr document::createFromString(const estring& str, document_container* container,
++    document::ptr document::createFromString(estring str, document_container* container,
+                                              const std::string& master_styles, const std::string& user_styles)
+     {
+         // Create litehtml::document
+         document::ptr doc = std::make_shared<document>(container);
+ 
+         // Parse document into GumboOutput
+-        GumboOutput* output = doc->parse_html(str);
++        std::string decoded;
++        GumboOutput* output = doc->parse_html(str, decoded);
+ 
+         // mode must be set before doc->create_node because it is used in html_tag::set_attr
+         switch(output->document->v.document.doc_type_quirks_mode)
+@@ -189,7 +190,8 @@ namespace litehtml
+ 
+         // Create litehtml::elements.
+         elements_list root_elements;
+-        doc->create_node(output->root, root_elements, true, true, &doc->m_text);
++        const std::string* source = str.encoding == encoding::utf_8 ? static_cast<const std::string*>(&str) : &decoded;
++        doc->create_node(output->root, root_elements, true, true, source);
+         element::ptr root;
+         if(!root_elements.empty())
+         {
+@@ -199,6 +201,9 @@ namespace litehtml
+         // Destroy GumboOutput
+         gumbo_destroy_output(&kGumboDefaultOptions, output);
+ 
++        // Only Gumbo and SVG source extraction borrow these bytes. Release them before layout.
++        std::string().swap(str);
++        std::string().swap(decoded);
+         doc->finalize_from_external_root(root, master_styles, user_styles);
+ 
+         return doc;
+@@ -272,6 +277,7 @@ namespace litehtml
+                 }
+                 m_styles.parse_css_stylesheet(css.text, css.baseurl, shared_from_this(), media);
+             }
++            css_text::vector().swap(m_css);
+             // Sort css selectors using CSS rules.
+             m_styles.sort_selectors();
+ 
+@@ -381,25 +387,22 @@ namespace litehtml
+     }
+ 
+     // substitute for gumbo_parse that handles encodings
+-    GumboOutput* document::parse_html(estring str)
++    GumboOutput* document::parse_html(estring& str, std::string& decoded)
+     {
+-        // https://html.spec.whatwg.org/multipage/parsing.html#the-input-byte-stream
++        // Keep the source alive through create_node. Only legacy encodings need another buffer.
+         encoding_sniffing_algorithm(str);
+-        // cannot store output in local variable because gumbo keeps pointers into it,
+-        // which will be accessed later in gumbo_tag_from_original_text
+-        if(str.encoding == encoding::utf_8)
+-        {
+-            m_text = str;
+-        } else
+-        {
+-            decode(str, str.encoding, m_text);
+-        }
+-
+-        // Gumbo does not support callbacks on node creation, so we cannot change encoding while parsing.
+-        // Instead, we parse entire file and then handle <meta> tags.
+-
+-        // Using gumbo_parse_with_options to pass string length (m_text may contain NUL chars).
+-        GumboOutput* output = gumbo_parse_with_options(&kGumboDefaultOptions, m_text.data(), m_text.size());
++        GumboOptions options = kGumboDefaultOptions;
++        options.max_errors = 0; // No caller consumes diagnostics.
++        auto parse = [&]() {
++            if(str.encoding == encoding::utf_8)
++            {
++                return gumbo_parse_with_options(&options, str.data(), str.size());
++            }
++            decoded.clear();
++            decode(str, str.encoding, decoded);
++            return gumbo_parse_with_options(&options, decoded.data(), decoded.size());
++        };
++        GumboOutput* output = parse();
+ 
+         if(str.confidence == confidence::certain)
+         {
+@@ -418,16 +421,8 @@ namespace litehtml
+             {
+                 // ...reparse with the new encoding.
+                 gumbo_destroy_output(&kGumboDefaultOptions, output);
+-                m_text.clear();
+-
+-                if(new_encoding == encoding::utf_8)
+-                {
+-                    m_text = str;
+-                } else
+-                {
+-                    decode(str, new_encoding, m_text);
+-                }
+-                output = gumbo_parse_with_options(&kGumboDefaultOptions, m_text.data(), m_text.size());
++                str.encoding = new_encoding;
++                output = parse();
+             }
+         }
+ 
+@@ -482,6 +477,11 @@ namespace litehtml
+                         // the first direct summary participates in layout while it is closed.
+                         const bool details = node->v.element.tag == GUMBO_TAG_DETAILS;
+                         const bool closed  = details && !ret->get_attr("open");
++                        if(!closed && node->v.element.children.length > 1 &&
++                           node->v.element.tag != GUMBO_TAG_STYLE && node->v.element.tag != GUMBO_TAG_SCRIPT)
++                        {
++                            ret->m_children.reserve(node->v.element.children.length);
++                        }
+                         GumboNode* summary = nullptr;
+                         if(details)
+                         {
+@@ -2182,14 +2182,11 @@ namespace litehtml
+             }
+         };
+ 
+-        for(const auto& weak_ri : el->m_renders)
+-        {
+-            if(const auto ri = weak_ri.lock())
+-            {
+-                // The focus/caret position is the element box, not the area painted by its outline.
+-                ri->get_rendering_boxes(add_box, false);
+-            }
+-        }
++        el->run_on_renderers([&](const std::shared_ptr<render_item>& ri) {
++            // Exclude the outline from the focus/caret position.
++            ri->get_rendering_boxes(add_box, false);
++            return true;
++        });
+ 
+         if(is_first)
+         {
+@@ -2264,7 +2261,7 @@ namespace litehtml
+             if(el->resolve_quotes(quote_depth))
+             {
+                 // The regenerated text nodes need their computed styles before the render tree is built.
+-                el->compute_styles();
++                for(const auto& child : el->children()) child->compute_styles();
+                 regenerated = true;
+             }
+         }
+@@ -2783,12 +2780,22 @@ namespace litehtml
+             }
+         }
+ 
+-        for(const auto& el : to_remove)
++        if(!to_remove.empty())
+         {
+-            if(auto it = std::find(children.begin(), children.end(), el); it != children.end())
++            // The removal list follows document order. Compact the surviving boxes once.
++            auto next = to_remove.begin();
++            auto dst = children.begin();
++            for(auto src = children.begin(); src != children.end(); ++src)
+             {
+-                children.erase(it);
++                if(next != to_remove.end() && *src == *next)
++                {
++                    ++next;
++                    continue;
++                }
++                if(src != dst) *dst = std::move(*src);
++                ++dst;
+             }
++            children.erase(dst, children.end());
+         }
+         return !to_remove.empty();
+     }
+@@ -2899,14 +2906,9 @@ namespace litehtml
+         {
+             anon_ri->add_child(el);
+         }
+-        children.insert(insert_at, anon_ri);
+-        for(const auto& el : items)
+-        {
+-            if(auto it = std::find(children.begin(), children.end(), el); it != children.end())
+-            {
+-                children.erase(it);
+-            }
+-        }
++        // Both callers collect a contiguous run, including any internal skippable boxes.
++        *insert_at = std::move(anon_ri);
++        children.erase(insert_at + 1, insert_at + items.size());
+         return true;
+     }
+ 
+@@ -3017,6 +3019,7 @@ namespace litehtml
+         // This is require to prevent creating html, head, body tags around the fragment
+         // Although Gumbo always creates html tag anyway. We have to ignore it in create_node.
+         opts.fragment_context = GUMBO_TAG_BODY;
++        opts.max_errors = 0;
+         // parse document into GumboOutput
+         GumboOutput* output = gumbo_parse_with_options(&opts, str, strlen(str));
+ 
+diff --git a/src/el_before_after.cpp b/src/el_before_after.cpp
+index 4ae7ec0..7647278 100644
+--- a/src/el_before_after.cpp
++++ b/src/el_before_after.cpp
+@@ -71,69 +71,40 @@ bool litehtml::el_before_after_base::resolve_quotes(int& quote_depth)
+ 
+     const int start_depth = quote_depth;
+ 
+-    std::vector<elements_list> replacements;
+-    replacements.reserve(m_quotes->spans.size());
+-    for(const auto& span : m_quotes->spans)
+-    {
+-        elements_list text;
+-        switch(span.action)
+-        {
+-        case quote_action::open:
+-            append_text(text, quotes.open_quote(quote_depth));
+-            ++quote_depth;
+-            break;
+-        case quote_action::close:
+-            if(quote_depth > 0)
+-            {
+-                --quote_depth;
+-                append_text(text, quotes.close_quote(quote_depth));
+-            }
+-            break;
+-        case quote_action::no_open:
+-            ++quote_depth;
+-            break;
+-        case quote_action::no_close:
+-            if(quote_depth > 0)
+-            {
+-                --quote_depth;
+-            }
+-            break;
+-        }
+-        replacements.push_back(std::move(text));
+-    }
+-
+-    // Replace the text from the last keyword to the first one, so the recorded child indexes stay valid.
++    // Preserve literal text, counters and images. Rebuild the child sequence in one pass,
++    // since replacements can change the number of words before the next quote keyword.
++    elements_list children;
++    children.reserve(m_children.size());
++    std::size_t cursor = 0;
+     bool replaced = false;
+-    for(std::size_t i = m_quotes->spans.size(); i-- > 0;)
++    for(auto& span : m_quotes->spans)
+     {
+-        auto it = m_children.begin();
+-        for(std::size_t n = 0; n < m_quotes->spans[i].index && it != m_children.end(); ++n)
+-        {
+-            ++it;
+-        }
++        std::string text;
++        if(span.action == quote_action::open) text = quotes.open_quote(quote_depth);
++        if(span.action == quote_action::close && quote_depth > 0) text = quotes.close_quote(quote_depth - 1);
++        advance_quote_depth(span.action, quote_depth);
+ 
++        const auto first = m_children.begin() + span.index;
++        const auto last = first + span.count;
++        children.insert(children.end(), m_children.begin() + cursor, first);
++        cursor = span.index + span.count;
++        span.index = children.size();
+         std::string old_text;
+-        auto        old_it = it;
+-        for(std::size_t n = 0; n < m_quotes->spans[i].count && old_it != m_children.end(); ++n, ++old_it)
++        for(auto it = first; it != last; ++it) (*it)->get_text(old_text);
++        if(text == old_text)
+         {
+-            (*old_it)->get_text(old_text);
+-        }
+-        std::string new_text;
+-        for(const auto& child : replacements[i])
+-        {
+-            child->get_text(new_text);
+-        }
+-        if(old_text == new_text)
+-        {
+-            continue;
+-        }
+-
+-        for(std::size_t n = 0; n < m_quotes->spans[i].count && it != m_children.end(); ++n)
++            children.insert(children.end(), first, last);
++        } else
+         {
+-            it = m_children.erase(it);
++            append_text(children, text);
++            span.count = children.size() - span.index;
++            replaced = true;
+         }
+-        m_children.splice(it, replacements[i]);
+-        replaced = true;
++    }
++    if(replaced)
++    {
++        children.insert(children.end(), m_children.begin() + cursor, m_children.end());
++        m_children.swap(children);
+     }
+ 
+     m_quotes->resolved = true;
+diff --git a/src/element.cpp b/src/element.cpp
+index cb94e96..18fa74b 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -657,29 +657,19 @@ namespace litehtml
+     {
+         position pos;
+         bool     is_first = true;
+-        for(const auto& ri_el : m_renders)
+-        {
+-            auto ri = ri_el.lock();
+-            if(ri)
++        run_on_renderers([&](const std::shared_ptr<render_item>& ri) {
++            const position ri_pos = ri->get_placement();
++            if(is_first)
+             {
+-                position ri_pos = ri->get_placement();
+-                if(is_first)
+-                {
+-                    is_first = false;
+-                    pos      = ri_pos;
+-                } else
+-                {
+-                    if(pos.x < ri_pos.x)
+-                    {
+-                        pos.x = ri_pos.x;
+-                    }
+-                    if(pos.y < ri_pos.y)
+-                    {
+-                        pos.y = ri_pos.y;
+-                    }
+-                }
++                is_first = false;
++                pos      = ri_pos;
++            } else
++            {
++                pos.x = std::max(pos.x, ri_pos.x);
++                pos.y = std::max(pos.y, ri_pos.y);
+             }
+-        }
++            return true;
++        });
+         return pos;
+     }
+ 
+@@ -833,12 +823,19 @@ namespace litehtml
+ 
+     void element::add_render(const std::shared_ptr<render_item>& ri)
+     {
+-        m_renders.push_back(ri);
++        if(m_render.expired() && !m_extra_renders)
++        {
++            m_render = ri;
++            return;
++        }
++        if(!m_extra_renders) m_extra_renders = std::make_unique<std::vector<std::weak_ptr<render_item>>>();
++        m_extra_renders->push_back(ri);
+     }
+ 
+     void element::clear_renders()
+     {
+-        m_renders.clear();
++        m_render.reset();
++        m_extra_renders.reset();
+         for(const auto& child : m_children)
+         {
+             child->clear_renders();
+@@ -872,15 +869,11 @@ namespace litehtml
+             const margins old_text_shadow_extents  = css().text_shadow_extents();
+ 
+             auto process_boxes = [&](const std::shared_ptr<element>& el, const auto& self) -> void {
+-                for(const auto& weak_ri : el->m_renders)
+-                {
+-                    auto ri = weak_ri.lock();
+-                    if(ri)
+-                    {
+-                        ri->get_rendering_boxes(redraw_box);
+-                        update.changed_renders.push_back(ri);
+-                    }
+-                }
++                el->run_on_renderers([&](const std::shared_ptr<render_item>& ri) {
++                    ri->get_rendering_boxes(redraw_box);
++                    update.changed_renders.push_back(ri);
++                    return true;
++                });
+                 if(el->css().get_display() == display_contents)
+                 {
+                     for(const auto& child : el->m_children)
+@@ -1152,11 +1145,7 @@ namespace litehtml
+ 
+     pixel_t litehtml::element::v_scroll(pixel_t dy) const
+     {
+-        if(m_renders.empty())
+-        {
+-            return 0_px;
+-        }
+-        auto ri_el = m_renders.front().lock();
++        auto ri_el = m_render.lock();
+         if(!ri_el)
+         {
+             return 0_px;
+@@ -1166,11 +1155,7 @@ namespace litehtml
+ 
+     pixel_t litehtml::element::h_scroll(pixel_t dx) const
+     {
+-        if(m_renders.empty())
+-        {
+-            return 0_px;
+-        }
+-        auto ri_el = m_renders.front().lock();
++        auto ri_el = m_render.lock();
+         if(!ri_el)
+         {
+             return 0_px;
+@@ -1178,18 +1163,13 @@ namespace litehtml
+         return ri_el->h_scroll(dx);
+     }
+ 
+-    void litehtml::element::run_on_renderers(const std::function<bool(const std::shared_ptr<render_item>&)>& func)
++    void element::run_on_renderers(const std::function<bool(const std::shared_ptr<render_item>&)>& func) const
+     {
+-        for(const auto& weak_ri : m_renders)
++        if(auto ri = m_render.lock(); ri && !func(ri)) return;
++        if(!m_extra_renders) return;
++        for(const auto& weak_ri : *m_extra_renders)
+         {
+-            auto ri = weak_ri.lock();
+-            if(ri)
+-            {
+-                if(!func(ri))
+-                {
+-                    break;
+-                }
+-            }
++            if(auto ri = weak_ri.lock(); ri && !func(ri)) break;
+         }
+     }
+ 
+diff --git a/src/render_block.cpp b/src/render_block.cpp
+index 1655b79..3985fde 100644
+--- a/src/render_block.cpp
++++ b/src/render_block.cpp
+@@ -82,10 +82,8 @@ std::shared_ptr<litehtml::render_item> litehtml::render_item_block::init()
+             auto split_el = el->split_inlines();
+             if(std::get<0>(split_el))
+             {
+-                iter = m_children.erase(iter);
+-                iter = m_children.insert(iter, std::get<2>(split_el));
+-                iter = m_children.insert(iter, std::get<1>(split_el));
+-                iter = m_children.insert(iter, std::get<0>(split_el));
++                *iter = std::get<2>(split_el);
++                iter = m_children.insert(iter, {std::get<0>(split_el), std::get<1>(split_el)});
+ 
+                 std::get<0>(split_el)->parent(shared_from_this());
+                 std::get<1>(split_el)->parent(shared_from_this());
+diff --git a/src/render_multicol.cpp b/src/render_multicol.cpp
+index 571a6c0..264b2aa 100644
+--- a/src/render_multicol.cpp
++++ b/src/render_multicol.cpp
+@@ -480,14 +480,8 @@ litehtml::pixel_t litehtml::render_item_multicol::_render_content(pixel_t x, pix
+         m_children.swap(grp.children);
+     }
+ 
+-    m_children.clear();
+-    for(auto& grp : groups)
+-    {
+-        for(const auto& child : grp.children)
+-        {
+-            m_children.push_back(child);
+-        }
+-    }
++    // Column layout changes geometry only. Restore the original child order and storage.
++    m_children.swap(all_children);
+ 
+     m_pos.width  = self_size.render_width;
+     m_pos.height = top;

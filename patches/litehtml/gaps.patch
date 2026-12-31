@@ -1,0 +1,318 @@
+diff --git a/include/litehtml/css_properties.h b/include/litehtml/css_properties.h
+index 8f7969a..9c2222d 100644
+--- a/include/litehtml/css_properties.h
++++ b/include/litehtml/css_properties.h
+@@ -157,7 +157,6 @@ namespace litehtml
+         css_length  m_column_width;
+         column_fill m_column_fill = column_fill_balance;
+         column_span m_column_span = column_span_none;
+-        css_border  m_column_rule;
+ 
+         int m_order = 0;
+ 
+@@ -415,7 +414,6 @@ namespace litehtml
+         const css_length& get_column_width() const;
+         column_fill       get_column_fill() const;
+         column_span       get_column_span() const;
+-        const css_border& get_column_rule() const;
+ 
+         float                get_flex_grow() const;
+         float                get_flex_shrink() const;
+@@ -1070,11 +1068,6 @@ namespace litehtml
+         return m_column_span;
+     }
+ 
+-    inline const css_border& css_properties::get_column_rule() const
+-    {
+-        return m_column_rule;
+-    }
+-
+     inline int css_properties::get_order() const
+     {
+         return m_order;
+diff --git a/include/litehtml/render_flex.h b/include/litehtml/render_flex.h
+index 992679d..7139b17 100644
+--- a/include/litehtml/render_flex.h
++++ b/include/litehtml/render_flex.h
+@@ -15,6 +15,7 @@ namespace litehtml
+                                        bool is_row_direction, pixel_t container_main_size, pixel_t main_gap,
+                                        bool single_line, bool second_pass);
+ 
++        void draw_gap_rules(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, const clipping* chain) const override;
+         void    calc_intrinsic_size() override;
+         pixel_t _render_content(pixel_t x, pixel_t y, bool second_pass, const containing_block_context& self_size,
+                                 formatting_context* fmt_ctx) override;
+diff --git a/include/litehtml/render_grid.h b/include/litehtml/render_grid.h
+index 61bdd4b..24f69cb 100644
+--- a/include/litehtml/render_grid.h
++++ b/include/litehtml/render_grid.h
+@@ -25,6 +25,7 @@ namespace litehtml
+ 
+         std::optional<position> positioned_grid_area(const std::shared_ptr<render_item>& el,
+                                                      const position&                     padding_box) const override;
++        void draw_gap_rules(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, const clipping* chain) const override;
+         void                    calc_intrinsic_size() override;
+         pixel_t _render_content(pixel_t x, pixel_t y, bool second_pass, const containing_block_context& self_size,
+                                 formatting_context* fmt_ctx) override;
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index b1fe6ac..9d270fb 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -921,12 +921,8 @@ namespace litehtml
+         {
+             m_fragment_boxes.reset();
+         }
+-        // The column rules of a multi-column container: the left border box of every rule,
+-        // relative to pos(). nullptr when the box has no rules.
+-        virtual const position::vector* column_rule_boxes() const
+-        {
+-            return nullptr;
+-        }
++        // Gap decorations use the tracks and lines retained by each layout mode.
++        virtual void draw_gap_rules(uint_ptr, pixel_t, pixel_t, const position*, const clipping*) const {}
+ 
+         split_inlines_result split_inlines();
+         // Lay out positioned descendants and rebuild stacking membership in every render mode.
+diff --git a/include/litehtml/render_multicol.h b/include/litehtml/render_multicol.h
+index 175dcfc..2b1918d 100644
+--- a/include/litehtml/render_multicol.h
++++ b/include/litehtml/render_multicol.h
+@@ -21,7 +21,8 @@ namespace litehtml
+         int              m_column_count = 1;    // N
+         pixel_t          m_column_width = 0_px; // W
+         pixel_t          m_column_gap   = 0_px; // the used column-gap
+-        position::vector m_rule_boxes;          // left border box of every column rule
++        struct column_set { pixel_t top, height; int columns; };
++        std::vector<column_set> m_column_sets;
+ 
+         pixel_t _render_content(pixel_t x, pixel_t y, bool second_pass, const containing_block_context& self_size,
+                                 formatting_context* fmt_ctx) override;
+@@ -56,10 +57,7 @@ namespace litehtml
+             return std::make_shared<render_item_multicol>(src_el());
+         }
+ 
+-        const position::vector* column_rule_boxes() const override
+-        {
+-            return &m_rule_boxes;
+-        }
++        void draw_gap_rules(uint_ptr hdc, pixel_t x, pixel_t y, const position* clip, const clipping* chain) const override;
+ 
+         // A multi-column container establishes its own formatting context, so it is an unbreakable
+         // atom for an enclosing multi-column container.
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+index 4894c73..8c0ce79 100644
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -65,6 +65,7 @@ namespace litehtml
+ 
+     struct anchor_function;
+     struct anchor_options;
++    struct gap_pattern;
+     struct property_value
+         : variant<invalid, inherit, css_wide, int, int_vector, css_length, length_vector, float, web_color, color_vector,
+                   std::vector<image>, std::string, std::vector<std::string>, size_vector, css_token_vector,
+@@ -72,7 +73,8 @@ namespace litehtml
+                   text_shadow_vector, text_indent_value, std::shared_ptr<const transform_functions>,
+                   object_position_value, object_view_value, image_density,
+                   std::shared_ptr<const anchor_function>, std::shared_ptr<const anchor_options>,
+-                  std::shared_ptr<const svg_layers>>
++                  std::shared_ptr<const svg_layers>,
++                  std::shared_ptr<const gap_pattern>>
+     {
+         bool                     m_important = false;
+         bool                     m_has_var   = false; // css_token_vector, parsing is delayed because of var()
+@@ -234,7 +236,8 @@ namespace litehtml
+         void parse_align_self(string_id name, const css_token_vector& tokens, bool important);
+         void parse_grid(string_id name, const css_token_vector& tokens, bool important);
+         void parse_columns(const css_token_vector& tokens, bool important);
+-        void parse_column_rule(const css_token_vector& tokens, bool important, document_container* container);
++        bool parse_gap_rule(string_id name, const css_token_vector& tokens, bool important, bool variables,
++                            document_container* container);
+ 
+         std::vector<string_id> ordered_property_names() const;
+         void                   add_parsed_property(string_id name, const property_value& propval);
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 3e70726..691f7e6 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -467,18 +467,6 @@ void litehtml::css_properties::compute(const html_tag* el, const document::ptr&
+     m_column_span =
+         static_cast<column_span>(el->get_property<int>(_column_span_, false, column_span_none, offset(m_column_span)));
+ 
+-    m_column_rule.color = get_color_property(el, _column_rule_color_, false, m_color, offset(m_column_rule.color));
+-    m_column_rule.style = static_cast<border_style>(
+-        el->get_property<int>(_column_rule_style_, false, border_style_none, offset(m_column_rule.style)));
+-    m_column_rule.width = el->get_property<css_length>(_column_rule_width_, false, border_width_medium_value,
+-                                                       offset(m_column_rule.width));
+-    // none and hidden force the used column-rule-width to zero.
+-    if(m_column_rule.style == border_style_none || m_column_rule.style == border_style_hidden)
+-    {
+-        m_column_rule.width = 0;
+-    }
+-    snap_border_width(m_column_rule.width, doc);
+-
+     m_box_decoration_break = static_cast<box_decoration_break>(el->get_property<int>(
+         _box_decoration_break_, false, box_decoration_break_slice, offset(m_box_decoration_break)));
+     compute_background(el, doc);
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 9a8c231..410f20f 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -1750,24 +1750,7 @@ namespace litehtml
+                 }
+             }
+ 
+-            // Column rules are painted above the background of the multi-column container and
+-            // below its content. https://drafts.csswg.org/css-multicol-1/#column-gap
+-            if(const position::vector* rules = ri->column_rule_boxes())
+-            {
+-                const css_border& rule = m_css->get_column_rule();
+-                if(!rules->empty() && rule.style > border_style_hidden && rule.width.val() > 0 && rule.color.alpha != 0)
+-                {
+-                    borders rule_borders;
+-                    rule_borders.left = border(rule);
+-                    for(const auto& rule_box : *rules)
+-                    {
+-                        position box  = rule_box;
+-                        box.x        += ri->pos().x + x;
+-                        box.y        += ri->pos().y + y;
+-                        get_document()->container()->draw_borders(hdc, rule_borders, box, false, clip_chain);
+-                    }
+-                }
+-            }
++            ri->draw_gap_rules(hdc, ri->pos().x + x, ri->pos().y + y, clip, clip_chain);
+         }
+     }
+ 
+diff --git a/src/render_multicol.cpp b/src/render_multicol.cpp
+index 264b2aa..2ebdade 100644
+--- a/src/render_multicol.cpp
++++ b/src/render_multicol.cpp
+@@ -375,24 +375,11 @@ litehtml::pixel_t litehtml::render_item_multicol::layout_columns(bool
+         }
+     }
+ 
+-    // Column rules are drawn in the middle of every gap between two columns that have content and,
+-    // like the gaps, are as long as the column boxes.
++    // One set per run between spanners. Each gap's paint style can change without relayout.
+     if(columns > 1)
+     {
+-        const css_border& rule    = css().get_column_rule();
+-        const pixel_t     rule_w  = std::max(0_px, pixel_t(rule.width.val()));
+-        const pixel_t     step    = m_column_width + m_column_gap;
+-        const bool        visible = rule_w > 0_px && rule.style > border_style_hidden && rule.color.alpha != 0;
+-        const pixel_t     rule_height =
+-            definite_height > 0_px ? std::max(column_height, definite_height - top) : column_height;
+-        if(visible)
+-        {
+-            for(int col = 1; col < columns; ++col)
+-            {
+-                const pixel_t center = col * step - m_column_gap / 2;
+-                m_rule_boxes.emplace_back(center - rule_w / 2, top, rule_w, rule_height);
+-            }
+-        }
++        const pixel_t extent = definite_height > 0_px ? std::max(column_height, definite_height - top) : column_height;
++        m_column_sets.push_back({top, extent, columns});
+     }
+ 
+     m_pos.width  = self_size.render_width;
+@@ -426,7 +413,7 @@ litehtml::pixel_t litehtml::render_item_multicol::_render_content(pixel_t x, pix
+                                                                   const containing_block_context& self_size,
+                                                                   formatting_context*             fmt_ctx)
+ {
+-    m_rule_boxes.clear();
++    m_column_sets.clear();
+     calc_used_columns(self_size);
+ 
+     if(m_column_count <= 1)
+diff --git a/src/style.cpp b/src/style.cpp
+index 0c4e785..de13382 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -310,7 +310,6 @@ namespace litehtml
+         {_box_decoration_break_,   box_decoration_break_strings        },
+         {_column_fill_,            column_fill_strings                 },
+         {_column_span_,            column_span_strings                 },
+-        {_column_rule_style_,      border_style_strings                },
+ 
+         {_text_decoration_style_,  style_text_decoration_style_strings },
+         {_text_emphasis_position_, style_text_emphasis_position_strings},
+@@ -1414,6 +1413,9 @@ namespace litehtml
+             return;
+         }
+ 
++        if(((name >= _column_rule_ && name <= _column_rule_width_) || name > _text_shadow_) &&
++           parse_gap_rule(name, value, important, vars != var_check::none, container)) return;
++
+         static const auto all = _id("all");
+         if(value.size() == 1 && value[0].type == IDENT)
+         {
+@@ -1882,7 +1884,6 @@ namespace litehtml
+ 
+         case _column_fill_:
+         case _column_span_:
+-        case _column_rule_style_:
+ 
+         case _flex_direction_:
+         case _flex_wrap_:
+@@ -2044,14 +2045,6 @@ namespace litehtml
+             }
+             break;
+ 
+-        // column-rule-width = <line-width>  https://drafts.csswg.org/css-multicol-1/#column-rule-width
+-        case _column_rule_width_:
+-            if(parse_border_width(val, *len))
+-            {
+-                add_parsed_property(name, property_value(*len, important));
+-            }
+-            break;
+-
+         case _margin_:
+             {
+                 constexpr auto auto_val = split_css_values<1>("auto");
+@@ -2093,7 +2086,6 @@ namespace litehtml
+         case _border_bottom_color_:
+         case _border_left_color_:
+         case _border_right_color_:
+-        case _column_rule_color_:
+             if(parse_color(val, *clr, container))
+             {
+                 add_parsed_property(name, property_value(*clr, important));
+@@ -2321,12 +2313,6 @@ namespace litehtml
+             parse_columns(value, important);
+             break;
+ 
+-        // column-rule = <'column-rule-width'> || <'column-rule-style'> || <'column-rule-color'>
+-        // https://drafts.csswg.org/css-multicol-1/#column-rule
+-        case _column_rule_:
+-            parse_column_rule(value, important, container);
+-            break;
+-
+             //  =============================  BOX SHADOW  =============================
+ 
+         // box-shadow = <spread-shadow>#; see parse_box_shadow.
+@@ -3173,24 +3159,6 @@ namespace litehtml
+         add_parsed_property(_column_count_, property_value(count, important));
+     }
+ 
+-    // column-rule = <'column-rule-width'> || <'column-rule-style'> || <'column-rule-color'>
+-    // https://drafts.csswg.org/css-multicol-1/#column-rule
+-    void style::parse_column_rule(const css_token_vector& tokens, bool important, document_container* container)
+-    {
+-        css_length   width;
+-        border_style style;
+-        web_color    color;
+-
+-        if(!parse_border_helper(tokens, container, width, style, color))
+-        {
+-            return;
+-        }
+-
+-        add_parsed_property(_column_rule_width_, property_value(width, important));
+-        add_parsed_property(_column_rule_style_, property_value(style, important));
+-        add_parsed_property(_column_rule_color_, property_value(color, important));
+-    }
+-
+     void style::parse_box_shadow(const css_token_vector& tokens, bool important, document_container* container)
+     {
+         size_vector   offsets;

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <litehtml/string_id.h>
+#include <optional>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -27,6 +29,8 @@ public:
     };
 
     void reset();
+    bool contains(const std::string& name) const { return ids.find(name) != ids.end(); }
+    static std::optional<litehtml::string_id> builtin(std::string_view name);
     static litehtml::string_id intern(const std::string& name);
     static const std::string& lookup(litehtml::string_id id);
 };

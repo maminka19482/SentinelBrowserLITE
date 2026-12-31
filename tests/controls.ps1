@@ -263,6 +263,21 @@ try {
     Wait-For { [SblControls]::IsWindowEnabled((Control $ReadPage)) } 'Reader to become available'
     Assert-Layout 'live page, normal' @($Address, $NewTab, $Menu, $Go, $ReadPage)
 
+    # WM_SYSKEYDOWN records Alt in its context bit. No system keyboard input is needed.
+    Set-Text $Address "$($site.Url)/next"
+    if (![SblControls]::PostMessage((Control $Address),0x104,13,0x20000001)) { throw 'Alt+Enter was refused.' }
+    Title '^Next page'
+    if (@(Get-TabIndexes).Count -ne 2 -or (Get-Text $TabBase) -ne 'JavaScript ready' -or
+        (Get-Text ($TabBase+1)) -ne 'Next page') { throw 'Alt+Enter did not open the address in a separate tab.' }
+    Set-Text $Address "$($site.Url)/sections"
+    Button $Go
+    Title '^Section \[\]'
+    if (@(Get-TabIndexes).Count -ne 2 -or (Get-Text ($TabBase+1)) -ne 'Section []') { throw 'Go changed the tab count.' }
+    Command $CloseTab
+    Title '^JavaScript ready'
+    Set-Text $Address $url
+    Write-Host 'Alt+Enter opened one new tab. Go reused it.'
+
     # --- A typed draft belongs to its own tab -----------------------------------------
     Write-Host 'Typing a draft in a second tab and switching tabs around it.'
     Command $NewTab
@@ -406,6 +421,19 @@ try {
     Wait-For { [SblControls]::IsWindowVisible($script:page) -and [SblControls]::ScrollMax($script:page) -ge 1599 } 'external CSS to size the live document'
     Wait-For { (Receive-Job $site.Job -Keep) -contains '/pixel.png' } 'image request'
     Write-Host 'External CSS applied and the page requested its image.'
+
+    Set-Text $Address "$($site.Url)/imports"
+    Button $Go
+    Title '^Imported styles'
+    Wait-For { [SblControls]::ScrollMax($script:page) -ge 2949 } 'nested CSS imports to size the document' 5000
+    Wait-For { (Receive-Job $site.Job -Keep) -contains '/assets/nested/mark.svg' } 'image relative to the imported stylesheet'
+    Move-Size 600 510
+    Move-Size 1100 760
+    $requests = @(Receive-Job $site.Job -Keep)
+    foreach ($path in '/start.css','/assets/base.css','/assets/nested/one.css','/assets/nested/two.css','/assets/nested/wrong.css','/assets/nested/mark.svg') {
+        if (@($requests | Where-Object { $_ -ceq $path }).Count -ne 1) { throw "Import count mismatch for $path. Requests: $requests" }
+    }
+    Write-Host 'The print and screen imports shared a request. Nested screen styles and a relative SVG applied through redirects, cycles and a failed import.'
 
     Set-Text $Address "$($site.Url)/picture-test"
     Button $Go

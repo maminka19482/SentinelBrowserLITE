@@ -1,0 +1,514 @@
+diff --git a/include/litehtml/el_input.h b/include/litehtml/el_input.h
+index 5d383dc..6d3da72 100644
+--- a/include/litehtml/el_input.h
++++ b/include/litehtml/el_input.h
+@@ -2,6 +2,7 @@
+ #define LITEHTML_EL_INPUT_H
+ 
+ #include "controls.h"
++#include "css_controls.h"
+ #include "document.h"
+ #include "html_tag.h"
+ #include <memory>
+@@ -28,6 +29,8 @@ namespace litehtml
+     {
+       public:
+         explicit el_input(const document::ptr& doc);
++        control_state user_state;
++        const std::string& field_value() const { return m_text.text; }
+ 
+         bool         is_replaced() const override;
+         bool         can_be_focused() const override;
+diff --git a/include/litehtml/el_select.h b/include/litehtml/el_select.h
+index 550b7c6..e9a5ca0 100644
+--- a/include/litehtml/el_select.h
++++ b/include/litehtml/el_select.h
+@@ -2,6 +2,7 @@
+ #define LITEHTML_EL_SELECT_H
+ 
+ #include "controls.h"
++#include "css_controls.h"
+ #include "document.h"
+ #include "html_tag.h"
+ #include <vector>
+@@ -12,6 +13,7 @@ namespace litehtml
+     {
+       public:
+         explicit el_select(const document::ptr& doc);
++        control_state user_state;
+ 
+         bool         is_replaced() const override;
+         bool         can_be_focused() const override;
+diff --git a/include/litehtml/el_textarea.h b/include/litehtml/el_textarea.h
+index 11dffd3..6f9b255 100644
+--- a/include/litehtml/el_textarea.h
++++ b/include/litehtml/el_textarea.h
+@@ -2,6 +2,7 @@
+ #define LITEHTML_EL_TEXTAREA_H
+ 
+ #include "controls.h"
++#include "css_controls.h"
+ #include "document.h"
+ #include "html_tag.h"
+ #include <memory>
+@@ -13,6 +14,8 @@ namespace litehtml
+     {
+       public:
+         explicit el_textarea(const document::ptr& doc);
++        control_state user_state;
++        const std::string& field_value() const { return m_text.text; }
+ 
+         bool         is_replaced() const override;
+         bool         can_be_focused() const override;
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index d6542c3..05dc706 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -2,6 +2,7 @@
+ #include "css_selector.h"
+ #include "css_parser.h"
+ #include "css_nesting.h"
++#include "css_selectors.h"
+ #include "internal.h"
+ #include "document.h"
+ #include <algorithm>
+@@ -499,7 +500,18 @@ namespace litehtml
+         if(name == "lang") // https://www.w3.org/TR/selectors-4/#the-lang-pseudo
+         {
+             css_attribute_selector selector(select_pseudo_class, name);
+-            selector.value = get_repr(token.value);
++            if(!parse_language_ranges(token.value, selector.value)) return {};
++            return selector;
++        }
++        if(name == "dir")
++        {
++            int i = 0;
++            skip_whitespace(token.value, i);
++            css_attribute_selector selector(select_pseudo_class, name);
++            selector.value = at(token.value, i++).ident();
++            if(selector.value != "ltr" && selector.value != "rtl") return {};
++            skip_whitespace(token.value, i);
++            if(i != static_cast<int>(token.value.size())) return {};
+             return selector;
+         }
+         return {};
+@@ -535,6 +547,9 @@ namespace litehtml
+             "optional",
+             "read-only",
+             "read-write",
++            "defined", "low-value", "high-value", "optimal-value",
++            "indeterminate", "default", "blank", "valid", "invalid",
++            "in-range", "out-of-range", "user-valid", "user-invalid",
+             // Tree-Structural pseudo-classes  https://www.w3.org/TR/selectors-4/#structural-pseudos
+             "root",
+             "empty",
+@@ -575,7 +590,7 @@ namespace litehtml
+                 return {};
+             }
+ 
+-            if(ctx.query && b.ident() == "host") return {};
++            if(ctx.query && is_one_of(b.ident(), "host", "visited")) return {};
+             index += 2;
+             return {select_pseudo_class, b.ident() == "scope" ? "root" : b.ident()};
+         }
+diff --git a/src/document.cpp b/src/document.cpp
+index 7b38e66..84a8c45 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "css_interaction.h"
++#include "css_controls.h"
+ #include "css_mathml.h"
+ #include "css_transform.h"
+ #include "css_shapes.h"
+@@ -1977,6 +1978,7 @@ namespace litehtml
+ 
+         if(current)
+         {
++            if(commit_control(*current)) changed = true;
+             if(current->set_pseudo_class(_focus_, false))
+             {
+                 changed = true;
+diff --git a/src/el_input.cpp b/src/el_input.cpp
+index d5b03df..250fe3a 100644
+--- a/src/el_input.cpp
++++ b/src/el_input.cpp
+@@ -87,6 +87,7 @@ namespace litehtml
+ 
+         m_name = get_attr("name", "");
+         parse_type(get_attr("type", "text"));
++        const auto checked = user_state.restore(*this, get_attr("checked") != nullptr);
+ 
+         switch(m_type)
+         {
+@@ -119,7 +120,7 @@ namespace litehtml
+         case input_type::radio:
+             m_value         = get_attr("value", "on");
+             m_initial_value = m_value;
+-            m_checked       = get_attr("checked") != nullptr;
++            m_checked       = checked;
+             break;
+         case input_type::hidden:
+         case input_type::button:
+@@ -256,17 +257,14 @@ namespace litehtml
+ 
+     bool el_input::select_radio()
+     {
+-        bool         changed = false;
+-        element::ptr scope   = find_form_ancestor(shared_from_this());
+-        if(!scope)
+-        {
+-            scope = get_document()->root();
+-        }
++        bool changed = !is_checked();
++        const auto scope = get_document()->root();
+ 
+         const auto uncheck = [&](const auto& self, const element::ptr& parent) -> void {
+             for(const auto& child : parent->children())
+             {
+-                if(child.get() != this && child->uncheck_radio(m_name))
++                if(child.get() != this && child->get_control_type() == control_type::radio &&
++                   child->is_checked() && same_form(*this, *child) && child->uncheck_radio(m_name))
+                 {
+                     changed = true;
+                 }
+@@ -274,10 +272,8 @@ namespace litehtml
+             }
+         };
+ 
+-        if(scope)
+-        {
+-            uncheck(uncheck, scope);
+-        }
++        if(scope && !m_name.empty()) uncheck(uncheck, scope);
++        user_state.committed = true;
+         set_checked(true);
+         return changed;
+     }
+@@ -298,6 +294,8 @@ namespace litehtml
+             {
+                 if(*checked != is_checked())
+                 {
++                    user_state.mixed = false;
++                    user_state.committed = true;
+                     set_checked(*checked);
+                     notify_change();
+                     return true;
+@@ -326,9 +324,10 @@ namespace litehtml
+             m_value                      = m_text.text;
+             if(value_changed)
+             {
++                user_state.edited = true;
+                 notify_change();
+             }
+-            return placeholder_shown != is_placeholder_shown();
++            return placeholder_shown != is_placeholder_shown() || (value_changed && value_affects_selectors(*this));
+         }
+         return false;
+     }
+@@ -343,6 +342,8 @@ namespace litehtml
+         switch(m_type)
+         {
+         case input_type::checkbox:
++            user_state.mixed = false;
++            user_state.committed = true;
+             set_checked(!is_checked());
+             notify_change();
+             break;
+@@ -375,6 +376,7 @@ namespace litehtml
+ 
+     void el_input::reset()
+     {
++        user_state = {};
+         if(is_text_control())
+         {
+             m_value                = m_initial_value;
+@@ -716,10 +718,7 @@ namespace litehtml
+ 
+     void el_input::draw_checkbox(uint_ptr hdc, const position& pos, const clipping* clip_chain)
+     {
+-        if(!is_checked())
+-        {
+-            return;
+-        }
++        if(!is_checked() && !user_state.mixed) return;
+         auto*    container = get_document()->container();
+         clipping checkbox_clipping(pos, border_radiuses{}, clip_chain);
+         auto tick = web_color::white;
+@@ -729,7 +728,12 @@ namespace litehtml
+             fill_rect(hdc, pos, accent, &checkbox_clipping);
+             if(accent.red * 299 + accent.green * 587 + accent.blue * 114 > 155000) tick = web_color::black;
+         }
+-        container->draw_checkbox_marker(hdc, pos, tick, &checkbox_clipping);
++        if(user_state.mixed)
++        {
++            position bar(pos.x + pos.width / 5_px, pos.y + pos.height * 2_px / 5_px,
++                         pos.width * 3_px / 5_px, pos.height / 5_px);
++            fill_rect(hdc, bar, tick, &checkbox_clipping);
++        } else container->draw_checkbox_marker(hdc, pos, tick, &checkbox_clipping);
+     }
+ 
+     void el_input::draw_radio(uint_ptr hdc, const position& pos, const clipping* clip_chain)
+diff --git a/src/el_option.cpp b/src/el_option.cpp
+index cc90ea5..bf76e99 100644
+--- a/src/el_option.cpp
++++ b/src/el_option.cpp
+@@ -1,4 +1,5 @@
+ #include "el_option.h"
++#include "css_controls.h"
+ #include "html.h"
+ 
+ namespace litehtml
+@@ -14,7 +15,7 @@ namespace litehtml
+ 
+         get_text(m_label);
+         m_value    = get_attr("value", m_label.c_str());
+-        m_selected = get_attr("selected") != nullptr;
++        m_selected = control_state{}.restore(*this, get_attr("selected") != nullptr);
+         if(*m_selected)
+         {
+             set_pseudo_class(_checked_, true);
+diff --git a/src/el_select.cpp b/src/el_select.cpp
+index e19c2ba..844ffb7 100644
+--- a/src/el_select.cpp
++++ b/src/el_select.cpp
+@@ -64,6 +64,7 @@ namespace litehtml
+     void el_select::parse_attributes()
+     {
+         html_tag::parse_attributes();
++        user_state.restore(*this);
+ 
+         m_multiple = get_attr("multiple") != nullptr;
+ 
+@@ -236,6 +237,7 @@ namespace litehtml
+ 
+         if(changed)
+         {
++            user_state.committed = true;
+             notify_change();
+         }
+         return changed;
+@@ -561,6 +563,7 @@ namespace litehtml
+ 
+     void el_select::reset()
+     {
++        user_state = {};
+         std::vector<element*> options;
+         collect_options(shared_from_this(), options);
+         for(auto* option : options)
+diff --git a/src/el_textarea.cpp b/src/el_textarea.cpp
+index f37fded..88422aa 100644
+--- a/src/el_textarea.cpp
++++ b/src/el_textarea.cpp
+@@ -40,6 +40,7 @@ namespace litehtml
+     void el_textarea::parse_attributes()
+     {
+         html_tag::parse_attributes();
++        user_state.restore(*this);
+ 
+         m_name        = get_attr("name", "");
+         m_placeholder = get_attr("placeholder", "");
+@@ -111,9 +112,10 @@ namespace litehtml
+             m_text                       = *text;
+             if(value_changed)
+             {
++                user_state.edited = true;
+                 notify_change();
+             }
+-            return placeholder_shown != is_placeholder_shown();
++            return placeholder_shown != is_placeholder_shown() || (value_changed && value_affects_selectors(*this));
+         }
+         return false;
+     }
+@@ -163,6 +165,7 @@ namespace litehtml
+ 
+     void el_textarea::reset()
+     {
++        user_state = {};
+         m_text.text            = m_initial_text;
+         m_text.caret           = m_initial_text.size();
+         m_text.selection_start = m_text.selection_end = m_text.caret;
+diff --git a/src/element.cpp b/src/element.cpp
+index bbc1e04..3dd6732 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -903,11 +903,19 @@ namespace litehtml
+                 else old_layout = css().layout_signature();
+             }
+ 
+-            std::vector<std::tuple<element::ptr, style_display, bool>> old_displays;
++            // refresh_styles() also walks descendants. A newly matched pseudo
++            // on a descendant can add a box without changing its parent's display.
++            const auto generated = [](const element::ptr& el) -> unsigned char {
++                const auto& children = el->m_children;
++                if(children.empty()) return 0;
++                return (children.front()->tag() == __tag_before_ ? 1 : 0) |
++                       (children.back()->tag() == __tag_after_ ? 2 : 0);
++            };
++            std::vector<std::tuple<element::ptr, style_display, bool, unsigned char>> old_displays;
+             if(!update.render_tree_changed)
+             {
+                 const auto save_displays = [&](const auto& self, const element::ptr& el) -> void {
+-                    old_displays.emplace_back(el, el->css().get_display(), el->css().skips_contents());
++                    old_displays.emplace_back(el, el->css().get_display(), el->css().skips_contents(), generated(el));
+                     for(const auto& child : el->m_children)
+                     {
+                         self(self, child);
+@@ -918,9 +926,10 @@ namespace litehtml
+             refresh_styles();
+             compute_styles();
+ 
+-            for(const auto& [el, display, skipped] : old_displays)
++            for(const auto& [el, display, skipped, pseudos] : old_displays)
+             {
+-                if(el->css().get_display() != display || el->css().skips_contents() != skipped)
++                if(el->css().get_display() != display || el->css().skips_contents() != skipped ||
++                   generated(el) != pseudos)
+                 {
+                     update.render_tree_changed = true;
+                     break;
+@@ -1255,16 +1264,21 @@ namespace litehtml
+ 
+     bool element::is_disabled() const
+     {
+-        if(get_attr("disabled"))
+-        {
+-            return true;
+-        }
+-        for(auto par = parent(); par; par = par->parent())
++        if(!is_one_of(tag(), _button_, _input_, _select_, _textarea_, _optgroup_, _option_, _fieldset_)) return false;
++        if(get_attr("disabled")) return true;
++        if(is_one_of(tag(), _option_, _optgroup_)) return false;
++        const element* child = this;
++        for(auto par = parent(); par; child = par.get(), par = par->parent())
+         {
+-            if(par->tag() == _fieldset_ && par->get_attr("disabled"))
++            if(par->tag() != _fieldset_ || !par->get_attr("disabled")) continue;
++            if(child->tag() == _legend_)
+             {
+-                return true;
++                const auto& children = par->children();
++                const auto first = std::find_if(children.begin(), children.end(),
++                    [](const auto& item) { return item->tag() == _legend_; });
++                if(first != children.end() && first->get() == child) continue;
+             }
++            return true;
+         }
+         return false;
+     }
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index a2e86a5..1bf35ab 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -12,6 +12,8 @@
+ #include "html_tag.h"
+ #include "el_space.h"
+ #include "css_interaction.h"
++#include "css_selectors.h"
++#include "css_controls.h"
+ #include "internal.h"
+ #include "iterators.h"
+ #include "line_box.h"
+@@ -116,7 +118,7 @@ namespace litehtml
+             {
+                 return is_read_write(el) ? select_match : select_no_match;
+             }
+-            return select_no_match;
++            return matches_control(el, name) ? select_match : select_no_match;
+         }
+     }
+ 
+@@ -1039,15 +1041,16 @@ namespace litehtml
+             }
+             break;
+         case _lang_:
+-            if(!get_document()->match_lang(sel.value))
+-            {
+-                return select_no_match;
+-            }
+-            break;
++            return matches_language(*this, sel.value) ? select_match : select_no_match;
++        case _dir_:
++            return right_to_left(*this) == (sel.value == "rtl") ? select_match : select_no_match;
++        case _link_:
++            return is_one_of(m_tag, _a_, _area_) && get_attr("href") ? select_match : select_no_match;
+         case _checked_:
+             // Form state: matches either the dynamic pseudo-class (set_pseudo_class)
+             // or the checked state of the control.
+-            if(!has_pseudo_class(sel.name) && !is_checked())
++            if((tag() != _option_ && !is_one_of(get_control_type(), control_type::checkbox, control_type::radio)) ||
++               (!has_pseudo_class(sel.name) && !is_checked()))
+             {
+                 return select_no_match;
+             }
+@@ -1077,6 +1080,23 @@ namespace litehtml
+             }
+             break;
+         default:
++            if(sel.name > _text_shadow_)
++            {
++                const auto& name = _s(sel.name);
++                if(name == "empty")
++                {
++                    // Generated content and comments aren't children in the DOM.
++                    // HTML whitespace still counts as text, even if collapsed.
++                    for(const auto& child : m_children)
++                        if(!child->is_comment() && !is_one_of(child->tag(), __tag_before_, __tag_after_))
++                            return select_no_match;
++                    return select_match;
++                }
++                if(name == "any-link")
++                    return is_one_of(m_tag, _a_, _area_) && get_attr("href") ? select_match : select_no_match;
++                if(name == "target" || name == "target-within" || name == "local-link")
++                    return matches_location(*this, name) ? select_match : select_no_match;
++            }
+             if(sel.name > _text_shadow_ && _s(sel.name) == "active-view-transition")
+             {
+                 if(el_parent) return select_no_match;
+@@ -2287,6 +2307,9 @@ namespace litehtml
+             }
+         };
+ 
++        // Dynamic selectors can acquire generated content after the initial
++        // cascade. The pseudo's computed content controls whether a box exists.
++        const bool can_generate = !is_one_of(m_tag, __tag_before_, __tag_after_);
+         for(size_t i = 0; i < m_used_styles.read().size(); ++i)
+         {
+             const auto& usel = m_used_styles.read()[i];
+@@ -2315,7 +2338,7 @@ namespace litehtml
+                         {
+                             if(apply & select_match_with_after)
+                             {
+-                                element::ptr el = get_element_after(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
++                                element::ptr el = get_element_after(*usel.m_selector->m_style, can_generate);
+                                 if(el)
+                                 {
+                                     el->add_style(*usel.m_selector->m_style);
+@@ -2323,7 +2346,7 @@ namespace litehtml
+                                 used = true;
+                             } else if(apply & select_match_with_before)
+                             {
+-                                element::ptr el = get_element_before(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
++                                element::ptr el = get_element_before(*usel.m_selector->m_style, can_generate);
+                                 if(el)
+                                 {
+                                     el->add_style(*usel.m_selector->m_style);
+@@ -2337,7 +2360,7 @@ namespace litehtml
+                         }
+                     } else if(apply & select_match_with_after)
+                     {
+-                        element::ptr el = get_element_after(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
++                        element::ptr el = get_element_after(*usel.m_selector->m_style, can_generate);
+                         if(el)
+                         {
+                             el->add_style(*usel.m_selector->m_style);
+@@ -2345,7 +2368,7 @@ namespace litehtml
+                         used = true;
+                     } else if(apply & select_match_with_before)
+                     {
+-                        element::ptr el = get_element_before(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
++                        element::ptr el = get_element_before(*usel.m_selector->m_style, can_generate);
+                         if(el)
+                         {
+                             el->add_style(*usel.m_selector->m_style);

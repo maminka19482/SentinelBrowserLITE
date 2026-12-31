@@ -1,0 +1,118 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 57b04e9..d4bf4dc 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -255,6 +255,8 @@ namespace litehtml
+           _background_attachment_, _background_image_, _background_image_baseurl_, _background_size_,
+           _background_origin_, _background_clip_}                                                                         },
+ 
++        {_background_position_, {_background_position_x_, _background_position_y_}},
++
+         {_mask_,
+          {_mask_image_, _mask_image_baseurl_, _mask_position_x_, _mask_position_y_, _mask_size_, _mask_repeat_,
+           _mask_origin_, _mask_clip_, _mask_mode_, _mask_composite_}                                                      },
+@@ -306,6 +308,86 @@ namespace litehtml
+         {_column_rule_,         {_column_rule_width_, _column_rule_style_, _column_rule_color_}                           },
+     };
+ 
++    static bool parse_bg_axis_layer(const css_token_vector& layer, bool is_x, css_length& out)
++    {
++        constexpr auto x_keywords = split_css_values<3>("left;right;center");
++        constexpr auto y_keywords = split_css_values<3>("top;bottom;center");
++        const css_values keywords = is_x ? css_values(x_keywords) : css_values(y_keywords);
++
++        if(layer.empty() || layer.size() > 2)
++        {
++            return false;
++        }
++
++        const auto kw =
++            layer[0].type == IDENT ? keywords.value_index(lowcase(layer[0].name())) : std::optional<int>{};
++
++        if(layer.size() == 1)
++        {
++            if(kw)
++            {
++                constexpr float percents[] = {0, 100, 50};
++                out.set_value(percents[*kw], css_units_percentage);
++                return true;
++            }
++            return out.from_token(layer[0], f_length_percentage);
++        }
++
++        if(!kw || *kw > 1)
++        {
++            return false;
++        }
++        css_length offset;
++        if(!offset.from_token(layer[1], f_length_percentage))
++        {
++            return false;
++        }
++        if(*kw == 0)
++        {
++            out = offset;
++            return true;
++        }
++
++        // Unitless zero is a valid offset, but subtracting a number from a percentage is invalid in calc().
++        if(layer[1].type == NUMBER)
++        {
++            out.set_value(100, css_units_percentage);
++            return true;
++        }
++        css_token calc(CV_FUNCTION, "calc");
++        css_token percent(PERCENTAGE, 100.f, css_number_integer);
++        percent.whitespace_after  = true;
++        css_token minus(static_cast<css_token_type>('-'), 0.f);
++        minus.whitespace_before   = true;
++        minus.whitespace_after    = true;
++        css_token operand         = layer[1];
++        operand.whitespace_before = true;
++        calc.value                = {percent, minus, operand};
++        return out.from_token(calc, f_length_percentage);
++    }
++
++    static std::optional<length_vector> parse_background_position_axis(const css_token_vector& tokens, bool is_x)
++    {
++        auto layers = parse_comma_separated_list(tokens);
++        if(layers.empty())
++        {
++            return std::nullopt;
++        }
++
++        length_vector positions;
++        positions.reserve(layers.size());
++        for(const auto& layer : layers)
++        {
++            css_length pos;
++            if(!parse_bg_axis_layer(layer, is_x, pos))
++            {
++                return std::nullopt;
++            }
++            positions.push_back(pos);
++        }
++        return positions;
++    }
++
+     void style::add(const std::string& txt, const std::string& baseurl, document_container* container)
+     {
+         auto tokens = normalize(txt, f_componentize);
+@@ -886,6 +968,17 @@ namespace litehtml
+             parse_background_position(value, important);
+             break;
+ 
++        case _background_position_x_:
++        case _background_position_y_:
++            if(ident == "initial" || ident == "unset")
++            {
++                add_parsed_property(name, property_value(length_vector{css_length(0, css_units_percentage)}, important));
++            } else if(auto positions = parse_background_position_axis(value, name == _background_position_x_))
++            {
++                add_parsed_property(name, property_value(*positions, important));
++            }
++            break;
++
+         case _background_size_:
+             parse_background_size(value, important);
+             break;

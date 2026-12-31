@@ -1,0 +1,13 @@
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+index 8d5c38b..ac2f70e 100644
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -528,6 +528,8 @@ namespace litehtml
+             "local-link",
+             "target",
+             "target-within",
++            // Snap target state is maintained by the scroll host per scrollport.
++            "snapped", "snapped-x", "snapped-y", "snapped-inline", "snapped-block",
+             "active-view-transition",
+             "scope",
+             // User Action Pseudo-classes  https://www.w3.org/TR/selectors-4/#useraction-pseudos

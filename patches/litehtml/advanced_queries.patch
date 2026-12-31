@@ -1,0 +1,771 @@
+diff --git a/include/litehtml/css_length.h b/include/litehtml/css_length.h
+index 7857a70..7a76bec 100644
+--- a/include/litehtml/css_length.h
++++ b/include/litehtml/css_length.h
+@@ -6,6 +6,7 @@
+ #include <memory>
+ #include "css_tokenizer.h"
+ #include "css_values.h"
++#include "string_id.h"
+ #include "pixel_type.h"
+ 
+ namespace litehtml
+@@ -75,7 +76,7 @@ namespace litehtml
+         bool has_percentage() const;
+         // Conservatively includes percentages that may cancel within an expression.
+         bool has_nonzero_percentage() const;
+-        void resolve_units(const std::function<float(float, css_units)>& convert);
++        void resolve_units(const std::function<float(float, css_units, string_id)>& convert);
+     };
+ 
+     using length_vector = std::vector<css_length>;
+diff --git a/include/litehtml/css_selector.h b/include/litehtml/css_selector.h
+index e35390a..6027eeb 100644
+--- a/include/litehtml/css_selector.h
++++ b/include/litehtml/css_selector.h
+@@ -192,6 +192,7 @@ namespace litehtml
+ 
+     //////////////////////////////////////////////////////////////////////////
+ 
++    struct container_query;
+     class css_selector // complex selector: div + p
+     {
+       public:
+@@ -204,6 +205,7 @@ namespace litehtml
+         css_element_selector       m_right;
+         css_combinator             m_combinator = combinator_descendant;
+         media_query_list_list::ptr m_media_query;
++        std::shared_ptr<const container_query> m_container_query;
+         style::ptr                 m_style;
+         // Cascade layer the rule belongs to; nullptr for rules that were not parsed from a stylesheet with
+         // layers (such rules are treated as unlayered).
+@@ -263,6 +265,7 @@ namespace litehtml
+ 
+         css_selector::ptr m_selector;
+         bool              m_used;
++        bool              m_query_matches = true;
+ 
+         used_selector(css_selector::ptr selector, bool used) :
+             m_selector(std::move(selector)),
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 8baf000..9e0d75b 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -89,7 +89,10 @@ namespace litehtml
+         const element* m_unit_element = nullptr;
+         using query_box = std::weak_ptr<element>;
+         mutable std::map<query_box, size, std::owner_less<query_box>> m_query_boxes;
+-        pixel_t query_axis(bool horizontal) const;
++        pixel_t query_axis(bool horizontal, string_id name = empty_id) const;
++        // Only elements with structurally matching @container rules are reconsidered after layout.
++        std::vector<query_box> m_query_targets;
++        bool refresh_container_queries();
+         bool refresh_query_units();
+         pixel_t render_once(pixel_t max_width, render_type rt);
+         std::string                   m_lang;
+@@ -169,6 +172,10 @@ namespace litehtml
+         void ensure_layout();
+         // Called for every render item while the intrinsic sizes are recomputed; keeps the layout
+         // feature flags that let render() skip unnecessary post-layout passes up to date.
++        void note_query_target(const std::shared_ptr<element>& el)
++        {
++            if(m_query_targets.empty() || m_query_targets.back().lock() != el) m_query_targets.emplace_back(el);
++        }
+         void note_layout_features(const css_properties& style);
+         // True when some render item carries a css transform or may be a viewport fixed box.
+         bool layout_has_transforms() const
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index 2734363..0114ebe 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -77,6 +77,7 @@ namespace litehtml
+       public:
+         explicit html_tag(const std::shared_ptr<document>& doc);
+         uint32_t css_random_id() const;
++        bool update_container_matches();
+         // constructor for anonymous wrapper boxes
+         explicit html_tag(const std::shared_ptr<element>& parent, const std::string& style = "display: block");
+ 
+diff --git a/include/litehtml/media_query.h b/include/litehtml/media_query.h
+index d31ce08..c6854bf 100644
+--- a/include/litehtml/media_query.h
++++ b/include/litehtml/media_query.h
+@@ -55,6 +55,7 @@ namespace litehtml
+         return Unknown;
+     }
+ 
++    class css_length;
+     struct media_condition;
+ 
+     // <media-query> = <media-condition> | [ not | only ]? <media-type> [ and <media-condition-without-or> ]?
+@@ -90,7 +91,8 @@ namespace litehtml
+         uint16_t    op2    = 0;
+ 
+         bool verify_and_convert_units(string_id syntax, css_token val[2] = nullptr, css_token val2[2] = nullptr,
+-                                      const std::shared_ptr<document>& doc = nullptr);
++                                      const std::shared_ptr<document>& doc = nullptr,
++                                      std::vector<css_length>* lengths = nullptr);
+ 
+         bool compare(int x) const
+         {
+@@ -100,6 +102,11 @@ namespace litehtml
+         bool check(const media_features& features) const;
+     };
+ 
++    // Container features share media feature syntax but resolve relative lengths
++    // using the query container's computed font, after layout.
++    bool parse_media_feature(const css_token& token, media_feature& result, const std::shared_ptr<document>& doc,
++                             std::vector<css_length>* lengths = nullptr);
++
+     // <media-in-parens> = ( <media-condition> ) | <media-feature> | <general-enclosed>
+     struct unknown
+     {
+diff --git a/include/litehtml/stylesheet.h b/include/litehtml/stylesheet.h
+index 627d2ae..c6742c1 100644
+--- a/include/litehtml/stylesheet.h
++++ b/include/litehtml/stylesheet.h
+@@ -102,6 +102,7 @@ namespace litehtml
+     class css
+     {
+         css_selector::vector m_selectors;
++        std::shared_ptr<const container_query> m_current_query;
+         std::unordered_map<string_id, std::vector<registered_property>> m_registrations;
+         // Unlayered rules. Its children are the top-level cascade layers.
+         css_layer m_outer_layer;
+diff --git a/src/css_length.cpp b/src/css_length.cpp
+index 678fd1c..fdde382 100644
+--- a/src/css_length.cpp
++++ b/src/css_length.cpp
+@@ -1,5 +1,6 @@
+ #include "html.h"
+ #include "css_length.h"
++#include "css_queries.h"
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+@@ -62,6 +63,7 @@ namespace litehtml
+         bool                                                    percentage       = false;
+         bool                                                    needs_conversion = false;
+         int                                                     tree_depth       = 0;
++        string_id                                               query_name       = empty_id;
+         std::vector<std::shared_ptr<const css_math_expression>> args;
+ 
+         bool has_nonzero_percentage() const
+@@ -617,6 +619,14 @@ namespace litehtml
+                         current->value = 100;
+                     }
+                     ++parser.index;
++                    parser.whitespace();
++                    if(container && ident() == "of")
++                    {
++                        ++parser.index;
++                        parser.whitespace();
++                        if(parser.index == token.value.size() || !is_container_name(token.value[parser.index])) return nullptr;
++                        current->query_name = _id(token.value[parser.index++].name());
++                    }
+                     if(!comma()) return nullptr;
+                     node->args.push_back(std::move(current));
+                 }
+@@ -679,7 +689,7 @@ namespace litehtml
+             }
+         };
+ 
+-        expression convert_expression(const expression& input, const std::function<float(float, css_units)>& convert)
++        expression convert_expression(const expression& input, const std::function<float(float, css_units, string_id)>& convert)
+         {
+             if(!input->needs_conversion) return input;
+             auto node              = std::make_shared<math>(*input);
+@@ -689,7 +699,7 @@ namespace litehtml
+                 // Convert a unit scale, retaining IEEE values inside the calculation.
+                 // Use a whole inch for the mm scale to avoid rounding a single mm before multiplication.
+                 const float basis = node->unit == css_units_mm ? 25.4f : 1.0f;
+-                node->value = node->value / basis * convert(basis, node->unit);
++                node->value = node->value / basis * convert(basis, node->unit, node->query_name);
+                 node->unit   = css_units_px;
+             }
+             for(auto& arg : node->args)
+@@ -757,7 +767,7 @@ namespace litehtml
+         return m_units == css_units_percentage ? width * m_value / 100.0_px : pixel_t(m_value);
+     }
+ 
+-    void css_length::resolve_units(const std::function<float(float, css_units)>& convert)
++    void css_length::resolve_units(const std::function<float(float, css_units, string_id)>& convert)
+     {
+         if(!m_expression)
+         {
+diff --git a/src/css_properties.cpp b/src/css_properties.cpp
+index 7a5f357..7b3d0f9 100644
+--- a/src/css_properties.cpp
++++ b/src/css_properties.cpp
+@@ -662,7 +662,9 @@ void litehtml::css_properties::compute_font(const html_tag* el, const document::
+                 doc->get_font(initial, &fm);
+             }
+             // On the root, its own font-size is resolved against the initial font.
+-            auto font_unit = [&](float value, css_units unit) {
++            auto font_unit = [&](float value, css_units unit, string_id query_name = empty_id) {
++                if(query_name != empty_id)
++                    return doc->query_axis(unit == css_units_cqw, query_name).value() * (value / 100.0f);
+                 if(!el_parent)
+                 {
+                     if(unit == css_units_rem) return (doc_font_size * value).value();
+diff --git a/src/document.cpp b/src/document.cpp
+index 026378c..81d8ec1 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -8,6 +8,7 @@
+ #include "el_break.h"
+ #include "el_button.h"
+ #include "css_sharing.h"
++#include "css_queries.h"
+ #include "el_form.h"
+ #include "el_cdata.h"
+ #include "el_comment.h"
+@@ -721,7 +722,7 @@ namespace litehtml
+ 
+     // A container can be sized by layout itself (flex, grid, percentages, auto).
+     // Only remember ancestors actually referenced by a container-relative unit.
+-    pixel_t document::query_axis(bool horizontal) const
++    pixel_t document::query_axis(bool horizontal, string_id name) const
+     {
+         if(m_unit_element)
+         {
+@@ -729,7 +730,7 @@ namespace litehtml
+             {
+                 const auto type = parent->css().get_container_type();
+                 if(type != container_type_size && !(horizontal && type == container_type_inline_size)) continue;
+-                if(parent->css().get_display() == display_inline) continue;
++                if(!parent->css().contains_size(horizontal) || !container_has_name(*parent, name)) continue;
+                 const auto& box = m_query_boxes[parent];
+                 return horizontal ? box.width : box.height;
+             }
+@@ -774,15 +775,44 @@ namespace litehtml
+         return !changed.empty();
+     }
+ 
++    bool document::refresh_container_queries()
++    {
++        std::vector<element::ptr> changed;
++        std::unordered_set<const element*> dirty;
++        auto last = std::remove_if(m_query_targets.begin(), m_query_targets.end(), [&](const auto& target) {
++            auto el = std::dynamic_pointer_cast<html_tag>(target.lock());
++            if(!el) return true;
++            if(el->update_container_matches() && dirty.insert(el.get()).second) changed.push_back(el);
++            return false;
++        });
++        m_query_targets.erase(last, m_query_targets.end());
++        if(changed.empty()) return false;
++        // Collect all decisions against the same layout snapshot before changing styles.
++        for(const auto& el : changed)
++        {
++            auto ancestor = el->parent();
++            while(ancestor && !dirty.count(ancestor.get())) ancestor = ancestor->parent();
++            if(ancestor) continue;
++            el->refresh_styles();
++            el->compute_styles();
++        }
++        resolve_generated_quotes();
++        rebuild_render_tree();
++        return true;
++    }
++
+     pixel_t document::render(pixel_t max_width, render_type rt)
+     {
+         auto result = render_once(max_width, rt);
+         // Bound nested and cyclic dependencies. The normal path is one pass and
+         // does not allocate a query map entry or recalculate any styles.
+-        if(rt == render_all && !m_query_boxes.empty())
++        if(rt == render_all && (!m_query_boxes.empty() || !m_query_targets.empty()))
+         {
+-            for(int pass = 0; pass < 3 && refresh_query_units(); ++pass)
++            for(int pass = 0; pass < 6; ++pass)
+             {
++                const bool units_changed = !m_query_boxes.empty() && refresh_query_units();
++                const bool queries_changed = !m_query_targets.empty() && refresh_container_queries();
++                if(!units_changed && !queries_changed) break;
+                 invalidate_layout_cache();
+                 result = render_once(max_width, rt);
+             }
+@@ -961,7 +991,11 @@ namespace litehtml
+         {
+             auto resolved = val;
+             resolved.resolve_units(
+-                [&](float value, css_units unit) { return to_pixels(css_length(value, unit), metrics, size).value(); });
++                [&](float value, css_units unit, string_id query_name) {
++                    if(query_name != empty_id)
++                        return query_axis(unit == css_units_cqw, query_name).value() * (value / 100.0f);
++                    return to_pixels(css_length(value, unit), metrics, size).value();
++                });
+             return resolved.calc_percent(size);
+         }
+         pixel_t ret;
+@@ -1078,7 +1112,11 @@ namespace litehtml
+         if(val.is_expression())
+         {
+             val.resolve_units(
+-                [&](float value, css_units unit) { return to_pixels(css_length(value, unit), metrics, size).value(); });
++                [&](float value, css_units unit, string_id query_name) {
++                    if(query_name != empty_id)
++                        return query_axis(unit == css_units_cqw, query_name).value() * (value / 100.0f);
++                    return to_pixels(css_length(value, unit), metrics, size).value();
++                });
+             return;
+         }
+         if(!val.is_predefined() && val.units() != css_units_percentage)
+@@ -1289,7 +1327,7 @@ namespace litehtml
+     {
+         for(const auto& sel : stylesheet.selectors())
+         {
+-            if(is_universal_selection_selector(*sel))
++            if(!sel->m_container_query && is_universal_selection_selector(*sel))
+             {
+                 m_selection_selectors.push_back(sel);
+             }
+@@ -2304,7 +2342,10 @@ namespace litehtml
+             // The quote text of the generated content changed, so the render tree has to be rebuilt.
+             update.render_tree_changed = true;
+         }
+-        if(update.render_tree_changed || update.layout_changed)
++        // A paint-only change can switch a style query. Subtree relayout can
++        // also change query dimensions without refreshing dependent rules.
++        const bool revisit_queries = changed && (!m_query_targets.empty() || !m_query_boxes.empty());
++        if(update.render_tree_changed || update.layout_changed || revisit_queries)
+         {
+             // The cached intrinsic sizes and the layout feature flags describe the old styles.
+             invalidate_layout_cache();
+@@ -2326,7 +2367,8 @@ namespace litehtml
+             {
+                 redraw_everything();
+             }
+-        } else if(update.layout_changed && !relayout_after_style_change(update, redraw_box) && m_render_width)
++        } else if((revisit_queries || (update.layout_changed && !relayout_after_style_change(update, redraw_box))) &&
++                  m_render_width)
+         {
+             // The change could not be kept inside a subtree: lay out the whole document again.
+             redraw_everything();
+diff --git a/src/element.cpp b/src/element.cpp
+index 9cd7591..46619de 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -818,7 +818,7 @@ namespace litehtml
+     {
+         for(const auto& used_style : m_used_styles)
+         {
+-            if(used_style.m_selector->is_media_valid())
++            if(used_style.m_query_matches && used_style.m_selector->is_media_valid())
+             {
+                 int res = select(*(used_style.m_selector), true);
+                 if((res == select_no_match && used_style.m_used) || (res != select_no_match && !used_style.m_used))
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 61caa0b..cc3bf66 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -5,6 +5,7 @@
+ #include "html.h"
+ #include "document.h"
+ #include "css_sharing.h"
++#include "css_queries.h"
+ #include "document_container.h"
+ #include "html_microsyntaxes.h"
+ #include "html_tag.h"
+@@ -333,13 +334,16 @@ namespace litehtml
+             {
+                 // Universal ::selection rules are collected once by the document; the scoped ones
+                 // (for example p::selection) are kept per element.
+-                if(!is_universal_selection_selector(*sel))
++                if(sel->m_container_query)
+                 {
+-                    bool matched = false;
+-                    if(sel->is_media_valid())
++                    if(select(selector_without_selection_pseudo_element(*sel), false) != select_no_match)
+                     {
+-                        matched = apply_selection_rule(*sel);
++                        get_document()->note_query_target(shared_from_this());
++                        m_selection_used_styles.emplace_back(sel, false).m_query_matches = false;
+                     }
++                } else if(!is_universal_selection_selector(*sel))
++                {
++                    const bool matched = sel->is_media_valid() && apply_selection_rule(*sel);
+                     m_selection_used_styles.emplace_back(sel, matched);
+                 }
+                 continue;
+@@ -351,7 +355,12 @@ namespace litehtml
+             {
+                 used_selector us(sel, false);
+ 
+-                if(sel->is_media_valid())
++                if(sel->m_container_query)
++                {
++                    get_document()->note_query_target(shared_from_this());
++                    us.m_query_matches = false;
++                }
++                if(us.m_query_matches && sel->is_media_valid())
+                 {
+                     auto apply_before_after = [&]() {
+                         const auto& content_property = sel->m_style->get_property(_content_);
+@@ -2152,6 +2161,28 @@ namespace litehtml
+ 
+     void litehtml::html_tag::apply_placeholder_style(const style& /*style*/) {}
+ 
++    bool html_tag::update_container_matches()
++    {
++        bool changed = false;
++        for(auto* rules : {&m_used_styles, &m_selection_used_styles})
++        {
++            for(auto& rule : *rules)
++            {
++                const auto& selector = *rule.m_selector;
++                if(!selector.m_container_query) continue;
++                const auto& attrs = selector.m_right.m_attrs;
++                const bool pseudo = std::any_of(attrs.begin(), attrs.end(), [](const auto& attr) {
++                    return attr.type == select_pseudo_element && is_one_of(attr.name, _before_, _after_, _placeholder_);
++                });
++                const bool matches = selector.is_media_valid() &&
++                    matches_container_query(*selector.m_container_query, *this, pseudo);
++                changed |= rule.m_query_matches != matches;
++                rule.m_query_matches = matches;
++            }
++        }
++        return changed;
++    }
++
+     void litehtml::html_tag::refresh_styles(bool recursive)
+     {
+         for(auto& el : m_children)
+@@ -2187,7 +2218,7 @@ namespace litehtml
+ 
+             usel.m_used = false;
+ 
+-            if(usel.m_selector->is_media_valid())
++            if(usel.m_query_matches && usel.m_selector->is_media_valid())
+             {
+                 int apply = select(*usel.m_selector, false);
+ 
+@@ -2206,7 +2237,7 @@ namespace litehtml
+                         {
+                             if(apply & select_match_with_after)
+                             {
+-                                element::ptr el = get_element_after(*usel.m_selector->m_style, false);
++                                element::ptr el = get_element_after(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
+                                 if(el)
+                                 {
+                                     el->add_style(*usel.m_selector->m_style);
+@@ -2214,7 +2245,7 @@ namespace litehtml
+                                 usel.m_used = true;
+                             } else if(apply & select_match_with_before)
+                             {
+-                                element::ptr el = get_element_before(*usel.m_selector->m_style, false);
++                                element::ptr el = get_element_before(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
+                                 if(el)
+                                 {
+                                     el->add_style(*usel.m_selector->m_style);
+@@ -2228,7 +2259,7 @@ namespace litehtml
+                         }
+                     } else if(apply & select_match_with_after)
+                     {
+-                        element::ptr el = get_element_after(*usel.m_selector->m_style, false);
++                        element::ptr el = get_element_after(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
+                         if(el)
+                         {
+                             el->add_style(*usel.m_selector->m_style);
+@@ -2236,7 +2267,7 @@ namespace litehtml
+                         usel.m_used = true;
+                     } else if(apply & select_match_with_before)
+                     {
+-                        element::ptr el = get_element_before(*usel.m_selector->m_style, false);
++                        element::ptr el = get_element_before(*usel.m_selector->m_style, usel.m_selector->m_container_query != nullptr);
+                         if(el)
+                         {
+                             el->add_style(*usel.m_selector->m_style);
+@@ -2256,7 +2287,7 @@ namespace litehtml
+         for(auto& usel : m_selection_used_styles)
+         {
+             usel.m_used = false;
+-            if(usel.m_selector->is_media_valid() && apply_selection_rule(*usel.m_selector))
++            if(usel.m_query_matches && usel.m_selector->is_media_valid() && apply_selection_rule(*usel.m_selector))
+             {
+                 usel.m_used = true;
+             }
+diff --git a/src/media_query.cpp b/src/media_query.cpp
+index d7b5893..63a6a1b 100644
+--- a/src/media_query.cpp
++++ b/src/media_query.cpp
+@@ -406,9 +406,6 @@ namespace litehtml
+         }
+     }
+ 
+-    bool parse_media_feature(const css_token& token, media_feature& media_feature,
+-                             const std::shared_ptr<document>& doc);
+-
+     // https://drafts.csswg.org/mediaqueries-5/#typedef-media-in-parens
+     // <media-in-parens> = ( <media-condition> ) | <media-feature> | <general-enclosed>
+     // <general-enclosed> = [ <function-token> <any-value>? ) ] | [ ( <any-value>? ) ]
+@@ -452,7 +449,7 @@ namespace litehtml
+ 
+     bool parse_mf_value(const css_token_vector& tokens, int& index, css_token val[2]);
+     bool parse_mf_range(const css_token_vector& tokens, media_feature& media_feature,
+-                        const std::shared_ptr<document>& doc);
++                        const std::shared_ptr<document>& doc, std::vector<css_length>* lengths);
+ 
+     // https://drafts.csswg.org/mediaqueries/#mq-ranges
+     // Every media feature defines its “type” as either “range” or “discrete” in its definition table.
+@@ -540,7 +537,8 @@ namespace litehtml
+         {"device-aspect-ratio", {_range_, _ratio_}                                 },
+     };
+ 
+-    bool convert_units(const mf_info& mfi, css_token val[2], const std::shared_ptr<document>& doc)
++    bool convert_units(const mf_info& mfi, css_token val[2], const std::shared_ptr<document>& doc,
++                       std::vector<css_length>* lengths)
+     {
+         switch(mfi.value_type)
+         {
+@@ -555,10 +553,16 @@ namespace litehtml
+                     return false;
+                 }
+                 css_length length;
+-                if(val[0].type == CV_FUNCTION || !length.from_token(val[0], f_length))
++                if((!lengths && val[0].type == CV_FUNCTION) || !length.from_token(val[0], f_length))
+                 {
+                     return false;
+                 }
++                if(lengths)
++                {
++                    lengths->push_back(length);
++                    val[0] = css_token(NUMBER, 0);
++                    return true;
++                }
+                 font_metrics fm;
+                 fm.x_height = fm.font_size = doc->container()->get_default_font_size();
+                 if(length.units() == css_units_rem)
+@@ -641,7 +645,7 @@ namespace litehtml
+     }
+ 
+     bool media_feature::verify_and_convert_units(string_id syntax, css_token val[2], css_token val2[2],
+-                                                 const std::shared_ptr<document>& doc)
++                                                 const std::shared_ptr<document>& doc, std::vector<css_length>* lengths)
+     {
+         // https://drafts.csswg.org/mediaqueries/#mq-boolean-context
+         if(syntax == _boolean_) // (name)
+@@ -667,7 +671,7 @@ namespace litehtml
+                 {
+                     return false;
+                 }
+-                if(!convert_units(mf_info, val, doc))
++                if(!convert_units(mf_info, val, doc, lengths))
+                 {
+                     return false;
+                 }
+@@ -681,7 +685,7 @@ namespace litehtml
+             {
+                 return false;
+             }
+-            if(!convert_units(mf_info, val, doc))
++            if(!convert_units(mf_info, val, doc, lengths))
+             {
+                 return false;
+             }
+@@ -697,7 +701,7 @@ namespace litehtml
+         }
+         // if (val)
+         {
+-            if(!convert_units(mf_info, val, doc))
++            if(!convert_units(mf_info, val, doc, lengths))
+             {
+                 return false;
+             }
+@@ -705,7 +709,7 @@ namespace litehtml
+         }
+         if(val2)
+         {
+-            if(!convert_units(mf_info, val2, doc))
++            if(!convert_units(mf_info, val2, doc, lengths))
+             {
+                 return false;
+             }
+@@ -715,7 +719,8 @@ namespace litehtml
+     }
+ 
+     // <media-feature> = ( [ <mf-plain> | <mf-boolean> | <mf-range> ] )
+-    bool parse_media_feature(const css_token& token, media_feature& result, const std::shared_ptr<document>& doc)
++    bool parse_media_feature(const css_token& token, media_feature& result, const std::shared_ptr<document>& doc,
++                             std::vector<css_length>* lengths)
+     {
+         if(token.type != ROUND_BLOCK || token.value.empty())
+         {
+@@ -744,7 +749,7 @@ namespace litehtml
+             }
+ 
+             media_feature mf = {tokens[0].ident()};
+-            if(!mf.verify_and_convert_units(_plain_, val, nullptr, doc))
++            if(!mf.verify_and_convert_units(_plain_, val, nullptr, doc, lengths))
+             {
+                 return false;
+             }
+@@ -752,7 +757,7 @@ namespace litehtml
+             return true;
+         }
+ 
+-        return parse_mf_range(tokens, result, doc);
++        return parse_mf_range(tokens, result, doc, lengths);
+     }
+ 
+     // <mf-value> = <number> | <dimension> | <ident> | <ratio>
+@@ -763,7 +768,7 @@ namespace litehtml
+         const css_token& b = at(tokens, index + 1);
+         const css_token& c = at(tokens, index + 2);
+ 
+-        if(!is_one_of(a.type, NUMBER, DIMENSION, IDENT))
++        if(!is_one_of(a.type, NUMBER, DIMENSION, IDENT, CV_FUNCTION))
+         {
+             return false;
+         }
+@@ -810,7 +815,8 @@ namespace litehtml
+     // <mf-gt> = '>' '='?
+     // <mf-eq> = '='
+     // <mf-comparison> = <mf-lt> | <mf-gt> | <mf-eq>
+-    bool parse_mf_range(const css_token_vector& tokens, media_feature& result, const std::shared_ptr<document>& doc)
++    bool parse_mf_range(const css_token_vector& tokens, media_feature& result, const std::shared_ptr<document>& doc,
++                        std::vector<css_length>* lengths)
+     {
+         if(tokens.size() < 3)
+         {
+@@ -885,7 +891,7 @@ namespace litehtml
+         {
+             media_feature mf = {name};
+             mf.op            = op;
+-            if(!mf.verify_and_convert_units(_range_, val, nullptr, doc))
++            if(!mf.verify_and_convert_units(_range_, val, nullptr, doc, lengths))
+             {
+                 return false;
+             }
+@@ -900,7 +906,7 @@ namespace litehtml
+             media_feature mf = {name};
+             mf.op            = op;
+             mf.op2           = op2;
+-            if(!mf.verify_and_convert_units(_range_, val, val2, doc))
++            if(!mf.verify_and_convert_units(_range_, val, val2, doc, lengths))
+             {
+                 return false;
+             }
+diff --git a/src/style.cpp b/src/style.cpp
+index 6b613c4..95f3809 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -1,4 +1,5 @@
+ #include "css_values.h"
++#include "css_queries.h"
+ #include "css_interaction.h"
+ #include "css_fonts.h"
+ #include "css_motion.h"
+@@ -1407,6 +1408,49 @@ namespace litehtml
+         if(name > _text_shadow_)
+         {
+             const auto& key = _s(name);
++            if(key == "container-name" || key == "container")
++            {
++                const bool shorthand = key == "container";
++                const auto names = _id("container-name");
++                if(vars != var_check::none)
++                {
++                    property_value pending(value, important, true);
++                    if(shorthand) pending.m_var_shorthand = name;
++                    add_parsed_property(names, pending);
++                    if(shorthand) add_parsed_property(_container_type_, pending);
++                    return;
++                }
++                const auto first = value.front().ident();
++                if(value.size() == 1 && first == "inherit")
++                {
++                    inherit_property(names, important);
++                    if(shorthand) inherit_property(_container_type_, important);
++                    return;
++                }
++                string_vector identifiers;
++                int type = container_type_normal;
++                if(value.size() != 1 || !is_one_of(first, "initial", "unset"))
++                {
++                    size_t i = 0;
++                    if(first == "none") ++i;
++                    else
++                    {
++                        while(i < value.size() && is_container_name(value[i]))
++                            identifiers.push_back(value[i++].name());
++                        if(!i) return;
++                    }
++                    if(i != value.size())
++                    {
++                        if(!shorthand || value[i].ch != '/' || i + 2 != value.size()) return;
++                        auto parsed = css_values(container_type_strings).value_index(value[i + 1].ident());
++                        if(!parsed || *parsed == container_type_none) return;
++                        type = *parsed;
++                    }
++                }
++                add_parsed_property(names, property_value(identifiers, important));
++                if(shorthand) add_parsed_property(_container_type_, property_value(type, important));
++                return;
++            }
+             if(is_one_of(key, "contain-intrinsic-width", "contain-intrinsic-height", "contain-intrinsic-size"))
+             {
+                 const bool pair = key == "contain-intrinsic-size";
+@@ -1688,6 +1732,11 @@ namespace litehtml
+                 add_parsed_property(name, property_value(translations, important));
+                 return;
+             }
++        case _container_type_:
++            if(is_one_of(ident, "initial", "unset")) ident = "normal";
++            if(auto type = css_values(container_type_strings).value_index(ident); type && *type != container_type_none)
++                add_parsed_property(name, property_value(*type, important));
++            break;
+         case _display_:
+             if(value.size() > 1)
+             {
+@@ -1737,7 +1786,6 @@ namespace litehtml
+         case _flex_wrap_:
+ 
+         case _caption_side_:
+-        case _container_type_:
+         case _mix_blend_mode_:
+ 
+             if(auto index = m_valid_values.at(name).value_index(ident); index.has_value())
+diff --git a/src/stylesheet.cpp b/src/stylesheet.cpp
+index 24861d9..27c5651 100644
+--- a/src/stylesheet.cpp
++++ b/src/stylesheet.cpp
+@@ -1,6 +1,7 @@
+ #include "html.h"
+ #include "stylesheet.h"
+ #include "css_parser.h"
++#include "css_queries.h"
+ #include "document.h"
+ #include "document_container.h"
+ 
+@@ -296,7 +297,21 @@ namespace litehtml
+                 }
+ 
+             default:
+-                if(equal_i(rule->name, "property"))
++                if(equal_i(rule->name, "container"))
++                {
++                    if(rule->block.type != CURLY_BLOCK) break;
++                    auto previous = m_current_query;
++                    if(auto query = parse_container_query(rule->prelude, doc, previous))
++                    {
++                        m_current_query = std::move(query);
++                        parse_raw_rules(css_parser::parse_stylesheet(std::move(rule->block.value), false), baseurl,
++                                        doc, media, false, layer);
++                        m_current_query = std::move(previous);
++                        import_allowed = false;
++                    }
++                    break;
++                }
++                if(!m_current_query && equal_i(rule->name, "property"))
+                 {
+                     registered_property property;
+                     std::string name;
+@@ -525,6 +540,7 @@ namespace litehtml
+         {
+             sel->m_style       = style;
+             sel->m_media_query = media;
++            sel->m_container_query = m_current_query;
+             sel->m_layer       = layer;
+             sel->calc_specificity();
+             add_selector(sel);

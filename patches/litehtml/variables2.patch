@@ -1,0 +1,70 @@
+diff --git a/src/style.cpp b/src/style.cpp
+index 2d402ba..7055347 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -492,6 +492,49 @@ namespace litehtml
+         add(tokens, baseurl, container);
+     }
+ 
++    // CSS Variables 2, variable units: a dimension whose unit is a <dashed-ident> is
++    // equivalent to calc(X * (var(Y))). Rewriting to typed calc tokens lets var()
++    // substitution, cycle detection, and math evaluation handle it without textual
++    // replacement.
++    static bool is_variable_unit(const std::string& unit)
++    {
++        return unit.size() > 2 && unit[0] == '-' && unit[1] == '-';
++    }
++
++    static bool rewrite_variable_units(css_token_vector& tokens, int depth = 0)
++    {
++        if(depth > 128)
++        {
++            return false;
++        }
++        for(auto& tok : tokens)
++        {
++            if(tok.type == DIMENSION && is_variable_unit(tok.unit()))
++            {
++                css_token number(NUMBER, tok.n.number, tok.n.number_type);
++                css_token star(static_cast<css_token_type>('*'), 0.f);
++                star.whitespace_before = true;
++                star.whitespace_after  = true;
++                css_token var_fn(CV_FUNCTION, "var");
++                var_fn.value.push_back(css_token(IDENT, tok.unit()));
++                css_token group(ROUND_BLOCK);
++                group.value.push_back(std::move(var_fn));
++                css_token calc_fn(CV_FUNCTION, "calc");
++                calc_fn.value            = {std::move(number), std::move(star), std::move(group)};
++                calc_fn.whitespace_before = tok.whitespace_before;
++                calc_fn.whitespace_after  = tok.whitespace_after;
++                tok = std::move(calc_fn);
++                continue;
++            }
++            if(tok.is_component_value() && !tok.value.empty() &&
++               !rewrite_variable_units(tok.value, depth + 1))
++            {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     void style::add(const css_token_vector& tokens, const std::string& baseurl, document_container* container)
+     {
+         raw_declaration::vector decls;
+@@ -510,6 +553,7 @@ namespace litehtml
+         for(auto& decl : decls)
+         {
+             remove_whitespace(decl.value);
++            if(!rewrite_variable_units(decl.value)) continue;
+             // Note: decl.value is already componentized, see consume_qualified_rule and consume_style_block_contents.
+             // Note: decl.value may be empty.
+             std::string name = decl.name.substr(0, 2) == "--" ? decl.name : lowcase(decl.name);
+@@ -1991,6 +2035,7 @@ namespace litehtml
+                              document_container* container)
+     {
+         auto tokens = normalize(value, f_componentize | f_remove_whitespace);
++        if(!rewrite_variable_units(tokens)) return;
+         add_property(name, tokens, baseurl, important, container);
+     }
+ 

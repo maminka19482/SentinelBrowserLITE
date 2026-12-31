@@ -16,6 +16,14 @@ int main() {
     for (auto text : {L"javascript:alert(1)", L"file:///c:/x", L"data:text/html,x", L"shell:home", L"ht\ntps://test.org/", L"https://"}) CHECK(destination(text).empty());
     CHECK(resolve_link(L"https://site.test/foo/bar", L"../baz") == L"https://site.test/baz");
     CHECK(resolve_link(L"https://site.test/", L"//other.test/x") == L"https://other.test/x");
+    CHECK(resolve_link(L"https://site.test/app/", L"/app/../x?next=/a/../b#./f") == L"https://site.test/x?next=/a/../b#./f");
+    CHECK(resolve_link(L"https://site.test/", L"https://other.test/a/./b/../x") == L"https://other.test/a/x");
+    CHECK(resolve_link(L"https://site.test/", L"//other.test/a//b/..") == L"https://other.test/a//");
+    CHECK(resolve_link(L"https://site.test/", L"/../../first/.?v=1") == L"https://site.test/first/?v=1");
+    CHECK(resolve_link(L"https://site.test/", L"/path/.cache/..js") == L"https://site.test/path/.cache/..js");
+    CHECK(resolve_link(L"https://site.test/a/b/", L"%2E./c/.%2e/%2e/f%2Ejs?%2e#%2E") ==
+          L"https://site.test/a/f%2Ejs?%2e#%2E");
+    CHECK(resolve_link(L"https://site.test/", L"/a/b/%2e%2E/%2E..") == L"https://site.test/a/%2E..");
     CHECK(resolve_link(L"https://site.test/", L"javascript:foo").empty());
     CHECK(resolve_link(L"https://site.test/a?p=12#one", L"#two") == L"https://site.test/a?p=12#two");
     CHECK(resolve_link(L"https://site.test/a", L"/?next=https://other.test/") == L"https://site.test/?next=https://other.test/");

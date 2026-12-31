@@ -1,0 +1,138 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -231,5 +231,6 @@
+         pixel_t content_width() const;
+         pixel_t content_height() const;
+         void    add_stylesheet(const char* str, const char* baseurl, const char* media, const char* url = nullptr);
++        void    add_stylesheet(std::string&& str, const char* baseurl, const char* media, const char* url = nullptr);
+         // Set when a style declares a named anchor. Documents without anchors skip the index pass.
+         bool has_named_anchors = false;
+diff --git a/include/litehtml/el_style.h b/include/litehtml/el_style.h
+--- a/include/litehtml/el_style.h
++++ b/include/litehtml/el_style.h
+@@ -8,10 +8,13 @@
+     class el_style : public element
+     {
+-        elements_list m_children;
++        std::string m_text, m_media;
++        bool m_css_type = true;
+ 
+       public:
+         explicit el_style(const std::shared_ptr<document>& doc);
+ 
++        void        set_attr(const char* name, const char* val) override;
++        void        set_data(const char* val) override;
+         void        parse_attributes() override;
+         bool        appendChild(const ptr& el) override;
+         void        compute_styles(bool recursive) override;
+diff --git a/src/document.cpp b/src/document.cpp
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -493,5 +493,14 @@
+                             auto* part = static_cast<GumboNode*>(node->v.element.children.data[i]);
+                             if(part == summary) continue;
++                            // CSS is raw text. Preserve whitespace and escapes without constructing
++                            // a layout element and a shared_ptr for every word and space.
++                            if(node->v.element.tag == GUMBO_TAG_STYLE &&
++                               (part->type == GUMBO_NODE_TEXT || part->type == GUMBO_NODE_WHITESPACE) &&
++                               dynamic_cast<el_style*>(ret.get()))
++                            {
++                                ret->set_data(part->v.text.text);
++                                continue;
++                            }
+                             if(closed && !(part->type == GUMBO_NODE_ELEMENT &&
+                                (part->v.element.tag == GUMBO_TAG_STYLE || part->v.element.tag == GUMBO_TAG_LINK))) continue;
+                             child.clear();
+@@ -1148,7 +1157,15 @@
+             m_css.emplace_back(str, baseurl, media, url);
+         }
+     }
+ 
++    void document::add_stylesheet(std::string&& str, const char* baseurl, const char* media, const char* url)
++    {
++        if(!str.empty())
++        {
++            m_css.emplace_back(nullptr, baseurl, media, url).text = std::move(str);
++        }
++    }
++
+     namespace
+     {
+         // Pre-order walk over the text elements of the tree (words and spaces).
+diff --git a/src/el_link.cpp b/src/el_link.cpp
+--- a/src/el_link.cpp
++++ b/src/el_link.cpp
+@@ -2,6 +2,7 @@
+ #include "document.h"
+ #include "document_container.h"
+ #include "stylesheet_link.h"
++#include <utility>
+ 
+ litehtml::el_link::el_link(const std::shared_ptr<document>& doc) :
+     litehtml::html_tag(doc)
+@@ -16,7 +17,7 @@
+     document::ptr doc = get_document();
+ 
+     const char* rel = get_attr("rel");
+-    if(rel && !get_attr("disabled") && sbl::stylesheet_link(rel))
++    if(rel && !get_attr("disabled") && sbl::stylesheet_type(get_attr("type", "")) && sbl::stylesheet_link(rel))
+     {
+         const char* media = get_attr("media");
+         const char* href  = get_attr("href");
+@@ -27,7 +28,7 @@
+             doc->container()->import_css(css_text, href, css_baseurl);
+             if(!css_text.empty())
+             {
+-                doc->add_stylesheet(css_text.c_str(), css_baseurl.c_str(), media, href);
++                doc->add_stylesheet(std::move(css_text), css_baseurl.c_str(), media, href);
+                 processed = true;
+             }
+         }
+diff --git a/src/el_style.cpp b/src/el_style.cpp
+--- a/src/el_style.cpp
++++ b/src/el_style.cpp
+@@ -1,27 +1,35 @@
+ #include "el_style.h"
+ #include "document.h"
++#include "stylesheet_link.h"
++#include <cstring>
++#include <utility>
+ 
+ litehtml::el_style::el_style(const std::shared_ptr<document>& doc) :
+     element(doc)
+ {
+ }
+ 
+-void litehtml::el_style::parse_attributes()
++void litehtml::el_style::set_attr(const char* name, const char* value)
+ {
+-    std::string text;
++    if(!std::strcmp(name, "media")) m_media = value ? value : "";
++    if(!std::strcmp(name, "type")) m_css_type = sbl::stylesheet_type(value ? value : "");
++}
+ 
+-    for(auto& el : m_children)
+-    {
+-        el->get_text(text);
+-    }
+-    get_document()->add_stylesheet(text.c_str(), nullptr, get_attr("media"));
++void litehtml::el_style::set_data(const char* value)
++{
++    if(m_css_type && value) m_text += value;
++}
++
++void litehtml::el_style::parse_attributes()
++{
++    if(m_css_type) get_document()->add_stylesheet(std::move(m_text), nullptr, m_media.c_str());
+ }
+ 
+ bool litehtml::el_style::appendChild(const ptr& el)
+ {
+     if(el && el->is_text())
+     {
+-        m_children.push_back(el);
++        if(m_css_type) el->get_text(m_text);
+         return true;
+     }
+     return false;

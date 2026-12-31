@@ -474,6 +474,97 @@ void check_export_webp(const std::vector<unsigned char>& big) {
 int main() {
     CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
     {
+        auto svg = [](std::string_view xml, unsigned edge = 100, size_t budget = 40000) {
+            return sbl::decode_image({reinterpret_cast<const unsigned char*>(xml.data()), xml.size()}, edge, budget);
+        };
+        const auto icon = "<?xml version='1.0'?><svg xmlns='http://www.w3.org/2000/svg' width='80' height='40' viewBox='0 0 20 10'>"
+                          "<path d='M2 2H18V8H2Z' fill='#ff0000' fill-opacity='.5' stroke='blue' stroke-width='1'/></svg>";
+        auto r = svg(icon, 40, 3200);
+        CHECK(r.original_width == 80 && r.original_height == 40 && r.width == 40 && r.height == 20);
+        CHECK(r.pixels.size() == 3200 && r.pixels[3] == 0);
+        const auto center = (10 * 40 + 20) * 4;
+        CHECK(r.pixels[center+2] >= 126 && r.pixels[center+2] <= 129 && r.pixels[center+2] == r.pixels[center+3]);
+        CHECK(r.pixels[(10 * 40 + 4) * 4] > 240);
+        CHECK(svg(icon, 40, 3199).pixels.empty());
+        CHECK(svg("<svg width='9000' height='30'/>").pixels.empty());
+        auto fluid = svg("<svg width='auto' height='50%' viewBox='0 0 80 40'><rect width='80' height='40'/></svg>");
+        CHECK(fluid.width==80 && fluid.height==40);
+        auto overrideSize = svg("<svg width='60' height='80' style='width:100%;height:auto' viewBox='0 0 40 20'/>");
+        CHECK(overrideSize.width==40 && overrideSize.height==20);
+        CHECK(svg("<svg style='width:auto;height:100%' viewBox='0 0 9000 30'/>").pixels.empty());
+        CHECK(svg("<svg style='width:9000px;height:auto' viewBox='0 0 80 40'/>").pixels.empty());
+        CHECK(svg("<svg width='100%' height='auto' viewBox='0 0 80 40'/>",40,3199).pixels.empty());
+        CHECK(svg("<svg><path></svg>").pixels.empty());
+        CHECK(svg("<!DOCTYPE svg [<!ENTITY test 'x'>]><svg>&test;</svg>").pixels.empty());
+        CHECK(svg("<svg><use href='#loop' id='loop'/></svg>").pixels.empty());
+        CHECK(svg("<svg><g id='a'><use href='#b'/></g><g id='b'><use href='#a'/></g></svg>").pixels.empty());
+        CHECK(svg("<svg><use href='https://example.com/art.svg#shape'/></svg>").pixels.empty());
+        CHECK(svg("<svg xmlns:xlink='http://www.w3.org/1999/xlink'><use xlink:href='file:///bad'/></svg>").pixels.empty());
+        CHECK(svg("<svg><use href='#absent'/></svg>").pixels.empty());
+        CHECK(svg("<svg><style>@import 'bad.css';</style><rect/></svg>").pixels.empty());
+        CHECK(svg("<svg><style>.bad{fill:url(other.svg#x)}</style></svg>").pixels.empty());
+        CHECK(svg("<svg><path filter='url(other.svg#fx)'/></svg>").pixels.empty());
+        CHECK(svg("<?xml-stylesheet href='external.css'?><svg/>").pixels.empty());
+        CHECK(svg("<svg onload='throw 1'><rect/></svg>").pixels.empty());
+        std::string expansion = "<svg><defs><rect id='s0' width='2' height='2'/>";
+        for (int i=1; i<=13; ++i) {
+            const auto use = "<use href='#s" + std::to_string(i-1) + "'/>";
+            expansion += "<g id='s" + std::to_string(i) + "'>" + use + use + "</g>";
+        }
+        CHECK(svg(expansion + "</defs><use href='#s13'/></svg>").pixels.empty());
+        CHECK(svg("<svg><image href='file:///C:/ignored'/></svg>").pixels.empty());
+        CHECK(svg("<svg><script>throw 1</script></svg>").pixels.empty());
+        auto uses = svg("<svg viewBox='0 0 40 20' xmlns:xlink='http://www.w3.org/1999/xlink'>"
+            "<use href='#dot' x='5' fill='lime'/><use xlink:href='#pair' x='21' y='4' fill='red'/>"
+            "<defs><g id='pair'><use href='#dot'/><use href='#dot' x='10'/></g>"
+            "<circle id='dot' cx='4' cy='5' r='3'/></defs></svg>");
+        CHECK(uses.width==40 && pixel_at(uses,9,5)[1]==255 && !pixel_at(uses,4,5)[3]);
+        CHECK(pixel_at(uses,25,9)[2]==255 && pixel_at(uses,35,9)[2]==255 && !pixel_at(uses,30,9)[3]);
+        auto sheet = svg("<svg viewBox='0 0 40 10'><rect class='tile a' fill='blue' width='10' height='10'/>"
+            "<rect class='tile' id='b' x='10' width='10' height='10' style='fill:red'/>"
+            "<rect class='tile' id='c' x='20' width='10' height='10' style='fill:red'/>"
+            "<style><![CDATA[/* precedence */ .tile.a, circle{fill:lime} #b, #c{fill:blue}"
+            "rect.tile{fill:yellow} #c{fill:blue!important}]]></style></svg>");
+        CHECK(sheet.width==40 && pixel_at(sheet,5,5)[1]==255 && pixel_at(sheet,5,5)[2]==0);
+        CHECK(pixel_at(sheet,15,5)[2]==255 && pixel_at(sheet,25,5)[0]==255 && !pixel_at(sheet,35,5)[3]);
+        auto finished = svg("<svg viewBox='0 0 40 10'><style>.trace{stroke:blue;stroke-width:4px;"
+            "stroke-dasharray:40;stroke-dashoffset:40;animation:draw 1s forwards}"
+            "@keyframes draw{to{stroke-dashoffset:0}}</style><path class='trace' d='M0 5H40'/></svg>");
+        CHECK(finished.width==40 && pixel_at(finished,20,5)[0]==255 && !pixel_at(finished,20,1)[3]);
+        auto shadow = svg("<svg viewBox='0 0 60 40'><defs><rect width='14' height='14' x='10' y='16' id='tile'/>"
+            "<filter id='shade'><feOffset dx='18' dy='-8' in='SourceAlpha' result='shift'/>"
+            "<feGaussianBlur in='shift' stdDeviation='2' result='soft'/>"
+            "<feColorMatrix in='soft' values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 1 0'/></filter></defs>"
+            "<use href='#tile' filter='url(#shade)'/><use href='#tile' fill='red'/></svg>");
+        CHECK(shadow.width==60 && pixel_at(shadow,17,22)[2]==255 && pixel_at(shadow,34,15)[0]>=250);
+        CHECK(!pixel_at(shadow,34,15)[2] && !pixel_at(shadow,56,15)[3]);
+        CHECK(pixel_at(shadow,27,15)[3]>20 && pixel_at(shadow,27,15)[3]<150);
+        auto ratio = svg("<svg width='60' viewBox='0 0 40 10'><circle cx='20' cy='5' r='4' fill='lime'/></svg>");
+        CHECK(ratio.width == 60 && ratio.height == 15 && ratio.pixels[(7*60+30)*4+1] == 255);
+        auto styled = svg("<svg viewBox='0 0 20 10'><g transform='translate(5 0)'><rect width='10' height='10' fill='red' style='fill:lime'/></g></svg>");
+        CHECK(styled.width==20 && styled.pixels[3]==0 && styled.pixels[(5*20+10)*4+1]==255);
+        auto paints = svg("<svg viewBox='0 0 40 40'><circle cx='2' cy='2' r='1' fill='red' "
+            "style='cx:50%;cy:20px;r:25%;r:-4px;FILL-COLOR:lime;fill-opacity:45%;fill-opacity:4em;"
+            "stroke-color:blue;stroke-width:4px;stroke-opacity:75%;stroke-miterlimit:2'/></svg>");
+        CHECK(paints.width == 40 && paints.height == 40);
+        const auto* fill = pixel_at(paints,20,20);
+        const auto* stroke = pixel_at(paints,30,20);
+        CHECK(fill[0] == 0 && fill[1] >= 113 && fill[1] <= 116 && fill[1] == fill[3] && fill[2] == 0);
+        CHECK(stroke[0] >= 189 && stroke[0] <= 193 && stroke[0] == stroke[3] && stroke[2] == 0);
+        auto dashes = svg("<svg viewBox='0 0 40 40'><path style=\"d:path('M2 20H38');stroke:blue;"
+            "stroke-width:4px;stroke-linecap:butt;stroke-dasharray:8px 4px;stroke-dashoffset:2px\"/></svg>");
+        CHECK(dashes.width == 40 && pixel_at(dashes,4,20)[0] == 255 && pixel_at(dashes,9,20)[3] == 0);
+        CHECK(svg("<svg><path style='stroke:URL(other.svg)'/></svg>").pixels.empty());
+        CHECK(svg("<svg><path style='fill-color:url(#local)'/></svg>").pixels.empty());
+        auto grad = svg("<svg viewBox='0 0 100 20'><defs><linearGradient id='g'><stop offset='0' stop-color='red'/>"
+            "<stop offset='1' stop-color='blue'/></linearGradient></defs><rect width='100' height='20' fill='url(#g)'/></svg>");
+        CHECK(grad.width==100 && grad.pixels[5*4+2]>225 && grad.pixels[95*4]>225);
+        std::string deep = "<svg>";
+        for(int i=0;i<50;++i) deep+="<g>";
+        for(int i=0;i<50;++i) deep+="</g>";
+        CHECK(svg(deep+"</svg>").pixels.empty());
+    }
+    {
         ComPtr<IWICImagingFactory> factory;
         CHECK(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                          IID_PPV_ARGS(&factory))));
@@ -669,6 +760,24 @@ int main() {
         CHECK(bmp_native.width == 5 && bmp_native.height == 3);
         CHECK(bmp_native.original_width == 5 && bmp_native.original_height == 3);
         CHECK(bmp_native.pixels.size() == 60);
+        CHECK(bmp_native.resolution == 0);
+        auto dense = bmp;
+        put32(dense, 38, 7559); // 192 dots per inch, expressed as pixels per metre.
+        put32(dense, 42, 7559);
+        const auto density = sbl::decode_image(dense, 8, 60).resolution;
+        CHECK(density > 1.99f && density < 2.01f);
+        {
+            ComPtr<IWICBitmap> bitmap;
+            CHECK(SUCCEEDED(factory->CreateBitmap(5, 3, GUID_WICPixelFormat32bppBGRA,
+                                                   WICBitmapCacheOnLoad, &bitmap)));
+            auto jpeg = encode_wic(factory.Get(), GUID_ContainerFormatJpeg, bitmap.Get(), 5, 3);
+            // EXIF IFD with a single Orientation=6 tag, 90 degrees clockwise.
+            const unsigned char exif[] = {0xff, 0xe1, 0, 34, 'E', 'x', 'i', 'f', 0, 0,
+                'I', 'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0};
+            jpeg.insert(jpeg.begin() + 2, std::begin(exif), std::end(exif));
+            const auto oriented = sbl::decode_image(jpeg, 8, 60);
+            CHECK(oriented.width == 5 && oriented.height == 3 && oriented.orientation == 1);
+        }
         for (auto [x, y] : {std::pair{0u, 0u}, std::pair{4u, 2u}, std::pair{2u, 1u}}) {
             unsigned char want[3];
             bmp_colors(x, y, want);

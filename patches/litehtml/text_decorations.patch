@@ -1,0 +1,236 @@
+diff --git a/include/litehtml/css_values.h b/include/litehtml/css_values.h
+index fd3eda5..114e188 100644
+--- a/include/litehtml/css_values.h
++++ b/include/litehtml/css_values.h
+@@ -483,6 +483,7 @@ namespace litehtml
+         overflow_wrap_mode overflow_wrap = normal_wrap;
+         line_break_mode line_break = auto_line;
+         bool nowrap = false, tab_number = true, hanging = false, each_line = false;
++        bool decoration_edges = false;
+     };
+ 
+     // ==========================================================
+diff --git a/include/litehtml/document_container.h b/include/litehtml/document_container.h
+index 9cc3c8c..ccc2fcc 100644
+--- a/include/litehtml/document_container.h
++++ b/include/litehtml/document_container.h
+@@ -48,6 +48,8 @@ namespace litehtml
+         virtual void               draw_text(litehtml::uint_ptr hdc, const char* text, litehtml::uint_ptr hFont,
+                                              litehtml::web_color color, const litehtml::position& pos,
+                                              const litehtml::clipping* clip)                                     = 0;
++        virtual void draw_decoration(uint_ptr, const char*, uint_ptr, const font_description&, web_color,
++                                     const position&, const clipping*, unsigned, bool) {}
+         virtual void draw_faded_text(uint_ptr hdc, const char* text, uint_ptr font, web_color color,
+                                      const position& pos, const clipping* clip, float, float, float, float)
+         {
+diff --git a/include/litehtml/render_text.h b/include/litehtml/render_text.h
+index 771e0e9..45359ea 100644
+--- a/include/litehtml/render_text.h
++++ b/include/litehtml/render_text.h
+@@ -12,6 +12,7 @@ namespace litehtml
+         float shift = 0;
+         float left = 0, right = 0, fade_left = 0, fade_right = 0;
+         bool replace = false;
++        unsigned decoration_edges = 0;
+     };
+ 
+     class render_text : public render_item
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index 130bc52..276d5e5 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -454,9 +454,11 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+         return;
+     }
+ 
++    const auto& normal = el_parent->css().get_font_description();
++    std::optional<font_description> highlight_font;
+     if(has_decoration)
+     {
+-        font_description descr  = el_parent->css().get_font_description();
++        auto& descr = highlight_font.emplace(normal);
+         descr.decoration_line  |= *sel.decoration_line;
+         if(sel.decoration_style)
+         {
+@@ -490,12 +492,18 @@ void litehtml::el_text::draw(uint_ptr hdc, pixel_t x, pixel_t y, const position*
+             doc->container()->draw_text_shadow(hdc, rendered.c_str(), font, pos, sp, clip_chain);
+         }
+     }
++    const auto& decoration = highlight_font ? *highlight_font : normal;
++    const unsigned edges = effect ? effect->decoration_edges : 0;
++    if(decoration.decoration_line & (text_decoration_line_underline | text_decoration_line_overline))
++        doc->container()->draw_decoration(hdc, rendered.c_str(), font, decoration, color, pos, clip_chain, edges, false);
+     if(effect && (effect->fade_left || effect->fade_right))
+     {
+         doc->container()->draw_faded_text(hdc, rendered.c_str(), font, color, pos, clip_chain,
+                                           x.value() + effect->left, x.value() + effect->right,
+                                           effect->fade_left, effect->fade_right);
+     } else doc->container()->draw_text(hdc, rendered.c_str(), font, color, pos, clip_chain);
++    if(decoration.decoration_line & text_decoration_line_line_through)
++        doc->container()->draw_decoration(hdc, rendered.c_str(), font, decoration, color, pos, clip_chain, edges, true);
+ }
+ 
+ std::string litehtml::el_text::dump_get_name()
+diff --git a/src/line_box.cpp b/src/line_box.cpp
+index 692a16d..a828e82 100644
+--- a/src/line_box.cpp
++++ b/src/line_box.cpp
+@@ -603,6 +603,7 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+     current_context.start_item = std::nullopt;
+     // int va_top_bottom = 0;
+ 
++    bool has_decoration_edges = false;
+     // Second pass:
+     // 1. Vertical align top/bottom
+     // 2. Apply relative shift
+@@ -660,6 +661,7 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+                       line_box_item::type_inline_end))
+         {
+             lbi.get_el()->apply_relative_shift(containing_block_size);
++            has_decoration_edges |= lbi.get_el()->css().text().decoration_edges;
+         }
+ 
+         // Calculate and push inline box into the render item element
+@@ -727,6 +729,7 @@ std::vector<litehtml::line_box_item> litehtml::line_box::finish(bool
+     m_min_width += closing_width;
+     if(block.text_overflow() && block.get_overflow_x() != overflow_visible)
+         place_overflow_markers(*this, block, containing_block_size.render_width);
++    if(has_decoration_edges) place_decoration_edges(*this);
+     return ret_items;
+ }
+ 
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index 585c0b7..0e794d0 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -2,6 +2,7 @@
+ #include "css_interaction.h"
+ #include "css_transform.h"
+ #include "css_anchors.h"
++#include "css_text.h"
+ #include "css_values.h"
+ #include "document.h"
+ #include "document_container.h"
+@@ -2115,6 +2116,18 @@ void litehtml::render_item::draw_children(uint_ptr hdc, pixel_t x, pixel_t y, co
+                     {
+                         el->src_el()->draw(hdc, pos.x, pos.y, clip, draw_clipping, el);
+                     }
++                    if((el->src_el()->is_inline_box() || el->src_el()->is_replaced()) &&
++                       decorate_atomic_box(css(), el->css()))
++                    {
++                        const auto& descr = css().get_font_description();
++                        const auto& fm = css().get_font_metrics();
++                        position box(pos.x + el->left(), pos.y + el->top() + el->get_last_baseline() - fm.ascent,
++                                     el->width(), fm.height);
++                        auto* host = src_el()->get_document()->container();
++                        for(bool above : {false, true})
++                            host->draw_decoration(hdc, nullptr, css().get_font(), descr, css().get_color(),
++                                                  box, draw_clipping, 0, above);
++                    }
+                 }
+                 break;
+             default:
+diff --git a/src/style.cpp b/src/style.cpp
+index d4c131c..731ab20 100644
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -4292,42 +4292,44 @@ namespace litehtml
+         add_parsed_property(_font_family_, property_value(font_family, important));
+     }
+ 
++    static bool decoration_line(const css_token& token, int& lines, bool& none)
++    {
++        const auto index = css_values(style_text_decoration_line_strings).value_index(token.ident());
++        if(!index || none) return false;
++        if(*index == 0)
++        {
++            none = true;
++            return !lines;
++        }
++        const int bit = 1 << (*index - 1);
++        if(lines & bit) return false;
++        lines |= bit;
++        return true;
++    }
++
+     void style::parse_text_decoration(const css_token_vector& tokens, bool important, document_container* container)
+     {
+-        css_length       len;
+-        css_token_vector line_tokens;
++        if(tokens.empty()) return;
++        bool none = false, has_color = false, has_width = false, has_style = false;
++        int lines = 0, line_style = text_decoration_style_solid;
++        css_length width = css_length::predef_value(text_decoration_thickness_auto);
++        web_color color = web_color::current_color;
+         for(const auto& token : tokens)
+         {
+-            if(parse_text_decoration_color(token, important, container))
++            const auto pattern = css_values(style_text_decoration_style_strings).value_index(token.ident());
++            if(!has_style && pattern)
+             {
+-                continue;
+-            }
+-
+-            if(parse_length(token, len, f_length_percentage | f_positive, style_text_decoration_thickness_strings))
+-            {
+-                add_parsed_property(_text_decoration_thickness_, property_value(len, important));
+-            } else
+-            {
+-                if(token.type == IDENT)
+-                {
+-                    auto style = css_values(style_text_decoration_style_strings).value_index(token.ident());
+-                    if(style.has_value())
+-                    {
+-                        add_parsed_property(_text_decoration_style_, property_value(style.value(), important));
+-                    } else
+-                    {
+-                        line_tokens.push_back(token);
+-                    }
+-                } else
+-                {
+-                    line_tokens.push_back(token);
+-                }
+-            }
+-        }
+-        if(!line_tokens.empty())
+-        {
+-            parse_text_decoration_line(line_tokens, important);
++                line_style = *pattern;
++                has_style = true;
++            } else if(!has_width && parse_length(token, width, f_length_percentage | f_positive,
++                                                  style_text_decoration_thickness_strings)) has_width = true;
++            else if(!has_color && parse_color(token, color, container)) has_color = true;
++            else if(!decoration_line(token, lines, none)) return;
+         }
++        add_parsed_property(_text_decoration_line_, property_value(lines, important));
++        add_parsed_property(_text_decoration_color_, property_value(color, important));
++        add_parsed_property(_text_decoration_thickness_, property_value(width, important));
++        add_parsed_property(_text_decoration_style_, property_value(line_style, important));
+     }
+ 
+     bool style::parse_text_decoration_color(const css_token& token, bool important, document_container* container)
+@@ -4349,19 +4351,11 @@ namespace litehtml
+ 
+     void style::parse_text_decoration_line(const css_token_vector& tokens, bool important)
+     {
+-        int val = 0;
+-        for(const auto& token : tokens)
+-        {
+-            if(token.type == IDENT)
+-            {
+-                auto idx = css_values(style_text_decoration_line_strings).value_index(token.ident());
+-                if(idx.has_value())
+-                {
+-                    val |= 1 << (idx.value() - 1);
+-                }
+-            }
+-        }
+-        add_parsed_property(_text_decoration_line_, property_value(val, important));
++        if(tokens.empty()) return;
++        int lines = 0;
++        bool none = false;
++        for(const auto& token : tokens) if(!decoration_line(token, lines, none)) return;
++        add_parsed_property(_text_decoration_line_, property_value(lines, important));
+     }
+ 
+     void style::parse_text_emphasis(const css_token_vector& tokens, bool important, document_container* container)

@@ -9,6 +9,7 @@ std::wstring wide(std::string_view input);
 std::string utf8(std::wstring_view input);
 std::wstring destination(std::wstring_view text);
 std::wstring resolve_link(std::wstring_view base, std::wstring_view link);
+std::wstring form_query(std::wstring_view url, std::string_view encoded);
 
 struct Entry { std::wstring url, title; };
 class Library {

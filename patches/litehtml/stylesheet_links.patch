@@ -1,0 +1,21 @@
+diff --git a/src/el_link.cpp b/src/el_link.cpp
+--- a/src/el_link.cpp
++++ b/src/el_link.cpp
+@@ -1,7 +1,7 @@
+ #include "el_link.h"
+ #include "document.h"
+ #include "document_container.h"
+-#include <cstring>
++#include "stylesheet_link.h"
+ 
+ litehtml::el_link::el_link(const std::shared_ptr<document>& doc) :
+     litehtml::html_tag(doc)
+@@ -16,7 +16,7 @@ void litehtml::el_link::parse_attributes()
+     document::ptr doc = get_document();
+ 
+     const char* rel = get_attr("rel");
+-    if(rel && !strcmp(rel, "stylesheet"))
++    if(rel && !get_attr("disabled") && sbl::stylesheet_link(rel))
+     {
+         const char* media = get_attr("media");
+         const char* href  = get_attr("href");

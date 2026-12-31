@@ -1,0 +1,207 @@
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+index 3ebeb0f..3bd08fe 100644
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -14,8 +14,6 @@
+ #include <unordered_set>
+ #include <vector>
+ 
+-using GumboOutput = struct GumboInternalOutput;
+-
+ namespace litehtml
+ {
+     struct css_text
+@@ -331,7 +329,7 @@ namespace litehtml
+       private:
+         uint_ptr add_font(const font_description& descr, font_metrics* fm);
+ 
+-        GumboOutput* parse_html(estring& str, std::string& decoded);
++        std::shared_ptr<element> parse_html(estring str);
+         void         create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root,
+                                  const std::string* source);
+         bool         update_media_lists(const media_features& features);
+diff --git a/src/document.cpp b/src/document.cpp
+index 04dd49a..22e96d1 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -33,7 +33,7 @@
+ #include "el_textarea.h"
+ #include "el_title.h"
+ #include "el_tr.h"
+-#include "gumbo.h"
++#include "gumbo_tree.h"
+ #include "html_tag.h"
+ #include "render_block.h"
+ #include "render_item.h"
+@@ -170,40 +170,8 @@ namespace litehtml
+         // Create litehtml::document
+         document::ptr doc = std::make_shared<document>(container);
+ 
+-        // Parse document into GumboOutput
+-        std::string decoded;
+-        GumboOutput* output = doc->parse_html(str, decoded);
+-
+-        // mode must be set before doc->create_node because it is used in html_tag::set_attr
+-        switch(output->document->v.document.doc_type_quirks_mode)
+-        {
+-        case GUMBO_DOCTYPE_NO_QUIRKS:
+-            doc->m_mode = no_quirks_mode;
+-            break;
+-        case GUMBO_DOCTYPE_QUIRKS:
+-            doc->m_mode = quirks_mode;
+-            break;
+-        case GUMBO_DOCTYPE_LIMITED_QUIRKS:
+-            doc->m_mode = limited_quirks_mode;
+-            break;
+-        }
+-
+-        // Create litehtml::elements.
+-        elements_list root_elements;
+-        const std::string* source = str.encoding == encoding::utf_8 ? static_cast<const std::string*>(&str) : &decoded;
+-        doc->create_node(output->root, root_elements, true, true, source);
+-        element::ptr root;
+-        if(!root_elements.empty())
+-        {
+-            root = root_elements.back();
+-        }
+-
+-        // Destroy GumboOutput
+-        gumbo_destroy_output(&kGumboDefaultOptions, output);
+-
+-        // Only Gumbo and SVG source extraction borrow these bytes. Release them before layout.
+-        std::string().swap(str);
+-        std::string().swap(decoded);
++        // Release the source and temporary parse tree before applying CSS and laying out boxes.
++        auto root = doc->parse_html(std::move(str));
+         doc->finalize_from_external_root(root, master_styles, user_styles);
+ 
+         return doc;
+@@ -386,47 +354,50 @@ namespace litehtml
+         return encoding::null;
+     }
+ 
+-    // substitute for gumbo_parse that handles encodings
+-    GumboOutput* document::parse_html(estring& str, std::string& decoded)
++    element::ptr document::parse_html(estring str)
+     {
+-        // Keep the source alive through create_node. Only legacy encodings need another buffer.
+         encoding_sniffing_algorithm(str);
+-        GumboOptions options = kGumboDefaultOptions;
+-        options.max_errors = 0; // No caller consumes diagnostics.
+-        auto parse = [&]() {
+-            if(str.encoding == encoding::utf_8)
+-            {
+-                return gumbo_parse_with_options(&options, str.data(), str.size());
+-            }
+-            decoded.clear();
+-            decode(str, str.encoding, decoded);
+-            return gumbo_parse_with_options(&options, decoded.data(), decoded.size());
++        std::string decoded;
++        const std::string* source = &str;
++        sbl::GumboTree tree(str.size());
++        auto parse = [&](encoding charset) {
++            tree.clear(); // Release the previous tree before reusing its source buffer.
++            source = &str;
++            if(charset != encoding::utf_8)
++            {
++                decoded.clear();
++                decode(str, charset, decoded);
++                source = &decoded;
++            }
++            return tree.parse(*source);
+         };
+-        GumboOutput* output = parse();
+-
+-        if(str.confidence == confidence::certain)
+-        {
+-            return output;
+-        }
+-
+-        // Otherwise: confidence is tentative.
+-
+-        // If valid HTML encoding is specified in <meta> tag...
+-        encoding meta_encoding = get_meta_encoding(output->root);
+-        if(meta_encoding != encoding::null)
++        auto* output = parse(str.encoding);
++        if(!output || !output->root) return nullptr;
++        if(str.confidence == confidence::tentative)
+         {
+-            // ...and it is different from currently used encoding...
+-            encoding new_encoding = adjust_meta_encoding(meta_encoding, str.encoding);
+-            if(new_encoding != str.encoding)
++            // The prescan can miss a later meta charset. Keep the original bytes for one retry.
++            const auto meta = get_meta_encoding(output->root);
++            if(meta != encoding::null)
+             {
+-                // ...reparse with the new encoding.
+-                gumbo_destroy_output(&kGumboDefaultOptions, output);
+-                str.encoding = new_encoding;
+-                output = parse();
++                const auto charset = adjust_meta_encoding(meta, str.encoding);
++                if(charset != str.encoding)
++                {
++                    output = parse(charset);
++                    if(!output || !output->root) return nullptr;
++                }
+             }
+         }
+ 
+-        return output;
++        // Attribute matching depends on quirks mode during element creation.
++        switch(output->document->v.document.doc_type_quirks_mode)
++        {
++        case GUMBO_DOCTYPE_NO_QUIRKS:      m_mode = no_quirks_mode; break;
++        case GUMBO_DOCTYPE_QUIRKS:         m_mode = quirks_mode; break;
++        case GUMBO_DOCTYPE_LIMITED_QUIRKS: m_mode = limited_quirks_mode; break;
++        }
++        elements_list roots;
++        create_node(output->root, roots, true, true, source);
++        return roots.empty() ? nullptr : roots.back();
+     }
+ 
+     void document::create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root,
+@@ -3015,22 +2986,15 @@ namespace litehtml
+             return;
+         }
+ 
+-        GumboOptions opts = kGumboDefaultOptions;
+-        // This is require to prevent creating html, head, body tags around the fragment
+-        // Although Gumbo always creates html tag anyway. We have to ignore it in create_node.
+-        opts.fragment_context = GUMBO_TAG_BODY;
+-        opts.max_errors = 0;
+-        // parse document into GumboOutput
+-        GumboOutput* output = gumbo_parse_with_options(&opts, str, strlen(str));
+-
+-        // Create litehtml::elements.
+         elements_list child_elements;
+-        // Create elements excluding the root node
+-        const std::string source(str);
+-        create_node(output->root, child_elements, true, false, &source);
+-
+-        // Destroy GumboOutput
+-        gumbo_destroy_output(&kGumboDefaultOptions, output);
++        {
++            // A fragment uses the body context. Discard the enclosing root supplied by Gumbo.
++            const std::string source(str);
++            sbl::GumboTree tree(source.size(), GUMBO_TAG_BODY);
++            auto* output = tree.parse(source);
++            if(!output || !output->root) return;
++            create_node(output->root, child_elements, true, false, &source);
++        }
+ 
+         if(replace_existing)
+         {
+diff --git a/src/gumbo/src/gumbo.h b/src/gumbo/src/gumbo.h
+index 9f0f960..3a24e11 100644
+--- a/src/gumbo/src/gumbo.h
++++ b/src/gumbo/src/gumbo.h
+@@ -673,6 +673,9 @@ GumboOutput* gumbo_parse(const char* buffer);
+ GumboOutput* gumbo_parse_with_options(
+     const GumboOptions* options, const char* buffer, size_t buffer_length);
+ 
++/** Release a detached node and its descendants with the original allocator. */
++void gumbo_destroy_node(GumboOptions* options, GumboNode* node);
++
+ /** Release the memory used for the parse tree & parse errors. */
+ void gumbo_destroy_output(const GumboOptions* options, GumboOutput* output);
+ 

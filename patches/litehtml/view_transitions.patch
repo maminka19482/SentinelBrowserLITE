@@ -1,0 +1,133 @@
+diff --git a/src/css_selector.cpp b/src/css_selector.cpp
+--- a/src/css_selector.cpp
++++ b/src/css_selector.cpp
+@@ -432,6 +432,12 @@
+ 
+     css_selector::vector parse_relative_selector_list(const css_token_vector& tokens, selector_context ctx);
+ 
++    static bool transition_ident(const css_token& token)
++    {
++        return token.type == IDENT && !is_one_of(token.ident(), "default", "none", "initial", "inherit", "unset",
++                                                 "revert", "revert-layer");
++    }
++
+     css_attribute_selector parse_function_pseudo_class(const css_token& token, selector_context ctx)
+     {
+         if(ctx.query && ++ctx.depth > 32) return {};
+@@ -477,6 +483,21 @@
+                 return {};
+             }
+             return selector;
++        }
++        if(name == "active-view-transition-type" || name == "active-view-transition")
++        {
++            css_attribute_selector sel(select_pseudo_class, "active-view-transition");
++            int i = 0;
++            for(;;)
++            {
++                skip_whitespace(token.value, i);
++                if(!transition_ident(at(token.value, i))) return {};
++                if(!sel.value.empty()) sel.value += ' ';
++                sel.value += token.value[i++].name();
++                skip_whitespace(token.value, i);
++                if(i == static_cast<int>(token.value.size())) return sel;
++                if(token.value[i++].ch != ',') return {};
++            }
+         }
+         if(name == "lang") // https://www.w3.org/TR/selectors-4/#the-lang-pseudo
+         {
+@@ -498,6 +519,7 @@
+             "local-link",
+             "target",
+             "target-within",
++            "active-view-transition",
+             "scope",
+             // User Action Pseudo-classes  https://www.w3.org/TR/selectors-4/#useraction-pseudos
+             "hover",
+@@ -641,7 +663,7 @@
+             // Typographic Pseudo-elements  https://www.w3.org/TR/css-pseudo-4/#typographic-pseudos
+             "first-line", "first-letter",
+             // Highlight Pseudo-elements  https://www.w3.org/TR/css-pseudo-4/#highlight-pseudos
+-            "selection",
++            "selection", "view-transition",
+             // Tree-Abiding Pseudo-elements  https://www.w3.org/TR/css-pseudo-4/#treelike
+             "before", "after", "marker", "placeholder", "backdrop",
+             // https://html.spec.whatwg.org/multipage/rendering.html#the-file-selector-button-pseudo-element
+@@ -675,6 +697,28 @@
+             return {select_pseudo_element, b.ident()};
+         }
+ 
++        if(c.type == CV_FUNCTION && is_one_of(lowcase(c.name()), "view-transition-group", "view-transition-group-children",
++                                              "view-transition-image-pair", "view-transition-old", "view-transition-new"))
++        {
++            // A name or wildcard, optionally restricted by a chain of classes.
++            // Classes alone imply a wildcard. No whitespace inside the chain.
++            int i = 0;
++            skip_whitespace(c.value, i);
++            const int first = i;
++            if(at(c.value, i).ch == '*' || transition_ident(at(c.value, i))) ++i;
++            while(at(c.value, i).ch == '.')
++            {
++                if(!transition_ident(at(c.value, i + 1))) return {};
++                i += 2;
++            }
++            if(i == first) return {};
++            skip_whitespace(c.value, i);
++            if(i != static_cast<int>(c.value.size())) return {};
++            css_attribute_selector sel(select_pseudo_element, lowcase(c.name()));
++            sel.value = get_repr(c.value);
++            index += 3;
++            return sel;
++        }
+         if(c.type == IDENT) // normal syntax with '::'
+         {
+             if(!is_supported_simple_pseudo_element(c.ident()))
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -8,6 +8,7 @@
+ #include "document_container.h"
+ #include "html_microsyntaxes.h"
+ #include "html_tag.h"
++#include "css_interaction.h"
+ #include "internal.h"
+ #include "iterators.h"
+ #include "line_box.h"
+@@ -1007,6 +1008,16 @@
+             }
+             break;
+         default:
++            if(sel.name > _text_shadow_ && _s(sel.name) == "active-view-transition")
++            {
++                if(el_parent) return select_no_match;
++                const auto* state = dynamic_cast<const view_transition_state*>(get_document()->container());
++                if(!state || state->view_types.empty()) return select_no_match;
++                if(sel.value.empty()) return select_match;
++                for(const auto& type : split_string(sel.value))
++                    if(state->view_types.find(" " + type + " ") != std::string::npos) return select_match;
++                return select_no_match;
++            }
+             if(!(sel.name in m_pseudo_classes))
+             {
+                 return match_form_pseudoclass(*this, sel);
+diff --git a/include/litehtml/document.h b/include/litehtml/document.h
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -312,6 +312,9 @@
+                                          const std::string&              master_styles = litehtml::master_css,
+                                          const std::string&              user_styles   = {});
+ 
++        // Re-evaluate dynamic pseudo-classes changed by the embedding application.
++        bool         update_styles(const std::function<void(const position&)>& redraw_box);
++
+       private:
+         uint_ptr add_font(const font_description& descr, font_metrics* fm);
+ 
+@@ -319,7 +322,6 @@
+         void         create_node(void* gnode, elements_list& elements, bool parseTextNode, bool process_root,
+                                  const std::string* source);
+         bool         update_media_lists(const media_features& features);
+-        bool         update_styles(const std::function<void(const position&)>& redraw_box);
+         bool         change_focus(const std::shared_ptr<element>& el, bool focus_visible);
+         bool         is_focusable(const std::shared_ptr<element>& el) const;
+         void         collect_tabbable(const std::shared_ptr<element>& el, bool inert,

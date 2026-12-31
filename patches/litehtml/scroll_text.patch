@@ -1,0 +1,39 @@
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index ba75a62..1e6aa87 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -9,6 +9,7 @@
+ #include "utf8_strings.h"
+ #include <algorithm>
+ #include <optional>
++#include <cmath>
+ 
+ namespace
+ {
+@@ -405,7 +406,25 @@ void litehtml::el_text::draw_run(uint_ptr hdc, pixel_t x, pixel_t y, const posit
+     if(effect) pos.x += effect->shift;
+     pos.x        += x;
+     pos.y        += y;
+-    pos.round();
++    // Adding the viewport translation before several fractional line offsets
++    // can flip a half-pixel tie during scrolling. Resolve ambiguous edges in
++    // document space, then translate the snapped edges by whole device pixels.
++    // Use the actual displacement, since fixed ancestors and print strips can
++    // have a different offset from the document's current scroll position.
++    const auto near_tie = [](float v) { return std::abs((v - std::floor(v)) - .5f) < .001f; };
++    const bool check = near_tie(pos.y.value()) || near_tie(pos.bottom().value());
++    if(check)
++    {
++        const auto origin = ri->get_placement().y.value();
++        const auto delta = pos.y.value() - origin;
++        const auto shift = std::round(delta);
++        if(std::abs(delta - shift) < .001f)
++        {
++            pos.y = origin;
++            pos.round();
++            pos.y += shift;
++        } else pos.round();
++    } else pos.round();
+ 
+     const auto& styled = part && part->formatting ? *part->formatting : el_parent->css();
+     position paint_box  = pos;

@@ -1,0 +1,601 @@
+diff --git a/include/litehtml/element.h b/include/litehtml/element.h
+index 5adf29b..62c4145 100644
+--- a/include/litehtml/element.h
++++ b/include/litehtml/element.h
+@@ -43,12 +43,11 @@ namespace litehtml
+         // Identical cascades with identical inherited inputs may share their computed styles.
+         // Call writable_css() before applying an element-specific override.
+         std::shared_ptr<css_properties> m_css;
+-        // Computed styles shared by this element's text children. Created on demand by el_text::compute_styles.
+-        std::shared_ptr<css_properties>       m_text_css;
++        // Only elements that can style children need a text-style cache.
++        virtual std::shared_ptr<css_properties>* text_style_slot() { return nullptr; }
+         // The render tree owns the boxes. Only split elements need more than one weak link.
+         std::weak_ptr<render_item> m_render;
+         std::unique_ptr<std::vector<std::weak_ptr<render_item>>> m_extra_renders;
+-        selector_matches                      m_used_styles;
+ 
+         virtual void select_all(const css_selector& selector, elements_list& res);
+         element::ptr _add_before_after(int type, const style& style);
+@@ -281,7 +280,7 @@ namespace litehtml
+         std::tuple<element::ptr, element::ptr, element::ptr> split_inlines();
+         virtual std::shared_ptr<render_item> create_render_item(const std::shared_ptr<render_item>& parent_ri);
+ 
+-        bool requires_styles_update();
++        virtual bool requires_styles_update() { return false; }
+         void add_render(const std::shared_ptr<render_item>& ri);
+         bool find_styles_changes(const std::function<void(const position&)>& redraw_box,
+                                  bool*                                       render_tree_changed = nullptr);
+diff --git a/include/litehtml/html_tag.h b/include/litehtml/html_tag.h
+index d035881..3ad7e7e 100644
+--- a/include/litehtml/html_tag.h
++++ b/include/litehtml/html_tag.h
+@@ -81,6 +81,7 @@ namespace litehtml
+             cascaded_style hints;
+             size_t hints_position = 0;
+             cascaded_style selection;
++            selector_matches selection_rules;
+             std::vector<string_id> other_pseudos;
+         };
+         std::unique_ptr<extra_styles> m_extra;
+@@ -90,9 +91,10 @@ namespace litehtml
+             return *m_extra;
+         }
+         bool has_pseudo_class(string_id cls) const;
+-        // Element-scoped selection rules are held apart from their declarations.
+-        // Those rules, re-evaluated by refresh_styles() when media or pseudo classes change.
+-        selector_matches m_selection_used_styles;
++        // Selector matches and the style shared by text children belong to tags.
++        selector_matches m_used_styles;
++        std::shared_ptr<css_properties> m_text_css;
++        std::shared_ptr<css_properties>* text_style_slot() override { return &m_text_css; }
+ 
+         void select_all(const css_selector& selector, elements_list& res) override;
+ 
+@@ -102,6 +104,7 @@ namespace litehtml
+         void set_mathml() { m_mathml = true; }
+         uint32_t css_random_id() const;
+         bool update_container_matches();
++        bool requires_styles_update() override;
+         // constructor for anonymous wrapper boxes
+         explicit html_tag(const std::shared_ptr<element>& parent, const std::string& style = "display: block");
+ 
+diff --git a/include/litehtml/render_item.h b/include/litehtml/render_item.h
+index e019a55..d4e0a0c 100644
+--- a/include/litehtml/render_item.h
++++ b/include/litehtml/render_item.h
+@@ -81,16 +81,10 @@ namespace litehtml
+         {
+             return m_stacking ? m_stacking->owner.lock() : nullptr;
+         }
+-        std::shared_ptr<scroll_view> m_scroll_view;
+-
+-        // Border boxes the box is painted in when it is split across columns.
+-        std::unique_ptr<position::vector> m_fragment_boxes;
+ 
+         margins m_margins;
+         margins m_padding;
+         margins m_borders;
+-        // The borders the box is laid out with; the collapsed ones while the table renders a cell.
+-        std::unique_ptr<borders> m_paint_borders;
+         position               m_pos;
+         // Only containers eligible for independent relayout need to retain their inputs.
+         struct relayout_inputs
+@@ -99,7 +93,23 @@ namespace litehtml
+             position                 origin;
+             bool                     outer_floats;
+         };
+-        std::unique_ptr<relayout_inputs> m_relayout;
++        // Most boxes never scroll, fragment, collapse table borders or form a
++        // relayout root. Allocate their optional state together on first use.
++        struct extra_layout
++        {
++            std::shared_ptr<scroll_view>     scroll;
++            position::vector                 fragments;
++            std::unique_ptr<borders>         collapsed;
++            std::unique_ptr<relayout_inputs> relayout;
++        };
++        std::unique_ptr<extra_layout> m_extra;
++        extra_layout& extra()
++        {
++            if(!m_extra) m_extra = std::make_unique<extra_layout>();
++            return *m_extra;
++        }
++        scroll_view* scrollport() const { return m_extra ? m_extra->scroll.get() : nullptr; }
++        const relayout_inputs* relayout() const { return m_extra ? m_extra->relayout.get() : nullptr; }
+         size                     m_intrinsic_min_size;
+         size                     m_intrinsic_max_size;
+         pixel_t                  m_intrinsic_content_min_width = 0_px;
+@@ -118,6 +128,9 @@ namespace litehtml
+         unsigned char            m_trimmed_margins = 0;
+         void                     apply_block_step();
+         bool                     m_height_dependent             = false;
++        bool                     m_layout_stale                 = false;
++        // Set on stale items and their ancestors, so ensure_layout_tree() visits only those branches.
++        bool                     m_stale_subtree                = false;
+         uint64_t                 m_height_dependency_generation = 0;
+ 
+         // Results of recent layouts of a subtree with its own formatting context, valid during one
+@@ -146,9 +159,6 @@ namespace litehtml
+         };
+         // Allocated on first use, so items that never take the cached path stay small.
+         std::unique_ptr<layout_cache> m_layout_cache;
+-        bool                          m_layout_stale = false;
+-        // Set on stale items and their ancestors, so ensure_layout_tree() visits only those branches.
+-        bool m_stale_subtree = false;
+ 
+         void    update_height_dependency(uint64_t generation);
+         void    mark_stale_subtree();
+@@ -209,26 +219,29 @@ namespace litehtml
+ 
+         pixel_t get_scroll_left() const
+         {
+-            return m_scroll_view ? m_scroll_view->get_left() : 0_px;
++            const auto* scroll = scrollport();
++            return scroll ? scroll->get_left() : 0_px;
+         }
+ 
+         pixel_t get_scroll_top() const
+         {
+-            return m_scroll_view ? m_scroll_view->get_top() : 0_px;
++            const auto* scroll = scrollport();
++            return scroll ? scroll->get_top() : 0_px;
+         }
+ 
+         size get_scroll_range() const
+         {
+-            return m_scroll_view ? size(m_scroll_view->get_max_h_scroll() - m_scroll_view->get_min_h_scroll(),
+-                                        m_scroll_view->get_max_v_scroll()) : size{};
++            const auto* scroll = scrollport();
++            return scroll ? size(scroll->get_max_h_scroll() - scroll->get_min_h_scroll(),
++                                 scroll->get_max_v_scroll()) : size{};
+         }
+ 
+         void scroll_box(position& box) const
+         {
+-            if(m_scroll_view)
++            if(const auto* scroll = scrollport())
+             {
+-                box.x -= m_scroll_view->get_left();
+-                box.y -= m_scroll_view->get_top();
++                box.x -= scroll->get_left();
++                box.y -= scroll->get_top();
+             }
+         }
+ 
+@@ -270,20 +283,23 @@ namespace litehtml
+         const containing_block_context& cb_context() const
+         {
+             static const containing_block_context empty;
+-            return m_relayout ? m_relayout->context : empty;
++            const auto* inputs = relayout();
++            return inputs ? inputs->context : empty;
+         }
+ 
+         const position& render_origin() const
+         {
+             static const position empty;
+-            return m_relayout ? m_relayout->origin : empty;
++            const auto* inputs = relayout();
++            return inputs ? inputs->origin : empty;
+         }
+ 
+         // The formatting context this item was laid out in had floats, so it cannot be laid out
+         // again with a fresh context without changing where its content flows.
+         bool has_outer_floats() const
+         {
+-            return m_relayout && m_relayout->outer_floats;
++            const auto* inputs = relayout();
++            return inputs && inputs->outer_floats;
+         }
+ 
+         // Called before descendants are changed outside of the item's render().
+@@ -307,14 +323,16 @@ namespace litehtml
+ 
+         pixel_t h_scroll(pixel_t dx)
+         {
+-            const auto delta = m_scroll_view ? m_scroll_view->h_scroll(dx) : 0_px;
++            auto* scroll = scrollport();
++            const auto delta = scroll ? scroll->h_scroll(dx) : 0_px;
+             if(delta != 0_px) scroll_changed();
+             return delta;
+         }
+ 
+         virtual pixel_t v_scroll(pixel_t dy)
+         {
+-            const auto delta = m_scroll_view ? m_scroll_view->v_scroll(dy) : 0_px;
++            auto* scroll = scrollport();
++            const auto delta = scroll ? scroll->v_scroll(dy) : 0_px;
+             if(delta != 0_px) scroll_changed();
+             return delta;
+         }
+@@ -322,15 +340,17 @@ namespace litehtml
+         bool is_h_scrollable(const pixel_t dx) const
+         {
+             const auto overflow_x = css().get_overflow_x();
+-            return m_scroll_view && is_visible() && is_one_of(overflow_x, overflow_auto, overflow_scroll) &&
+-                   m_scroll_view->is_h_scrollable(dx);
++            const auto* scroll = scrollport();
++            return scroll && is_visible() && is_one_of(overflow_x, overflow_auto, overflow_scroll) &&
++                   scroll->is_h_scrollable(dx);
+         }
+ 
+         virtual bool is_v_scrollable(const pixel_t dy) const
+         {
+             const auto overflow_y = css().get_overflow_y();
+-            return m_scroll_view && is_visible() && is_one_of(overflow_y, overflow_auto, overflow_scroll) &&
+-                   m_scroll_view->is_v_scrollable(dy);
++            const auto* scroll = scrollport();
++            return scroll && is_visible() && is_one_of(overflow_y, overflow_auto, overflow_scroll) &&
++                   scroll->is_v_scrollable(dy);
+         }
+ 
+         std::vector<std::shared_ptr<render_item>>& children()
+@@ -562,15 +582,16 @@ namespace litehtml
+         // its own otherwise.
+         margins paint_border_widths() const
+         {
+-            if(!m_paint_borders)
++            const auto* collapsed = paint_borders();
++            if(!collapsed)
+             {
+                 return m_borders;
+             }
+             margins ret;
+-            ret.left   = m_paint_borders->left.width;
+-            ret.right  = m_paint_borders->right.width;
+-            ret.top    = m_paint_borders->top.width;
+-            ret.bottom = m_paint_borders->bottom.width;
++            ret.left   = collapsed->left.width;
++            ret.right  = collapsed->right.width;
++            ret.top    = collapsed->top.width;
++            ret.bottom = collapsed->bottom.width;
+             return ret;
+         }
+ 
+@@ -584,18 +605,19 @@ namespace litehtml
+         // The collapsed borders the table resolved for this item, painted instead of the element's own ones.
+         const borders* paint_borders() const
+         {
+-            return m_paint_borders.get();
++            return m_extra ? m_extra->collapsed.get() : nullptr;
+         }
+ 
+         void set_paint_borders(const borders& val)
+         {
+-            if(m_paint_borders) *m_paint_borders = val;
+-            else m_paint_borders = std::make_unique<borders>(val);
++            auto& collapsed = extra().collapsed;
++            if(collapsed) *collapsed = val;
++            else collapsed = std::make_unique<borders>(val);
+         }
+ 
+         void reset_paint_borders()
+         {
+-            m_paint_borders.reset();
++            if(m_extra) m_extra->collapsed.reset();
+         }
+ 
+         // True when this item paints the collapsed borders of its grid itself.
+@@ -928,17 +950,16 @@ namespace litehtml
+         const position::vector& fragment_boxes() const
+         {
+             static const position::vector empty;
+-            return m_fragment_boxes ? *m_fragment_boxes : empty;
++            return m_extra ? m_extra->fragments : empty;
+         }
+         void set_fragment_boxes(position::vector boxes)
+         {
+             if(boxes.empty()) clear_fragment_boxes();
+-            else if(m_fragment_boxes) *m_fragment_boxes = std::move(boxes);
+-            else m_fragment_boxes = std::make_unique<position::vector>(std::move(boxes));
++            else extra().fragments = std::move(boxes);
+         }
+         void clear_fragment_boxes()
+         {
+-            m_fragment_boxes.reset();
++            if(m_extra) position::vector().swap(m_extra->fragments);
+         }
+         // Gap decorations use the tracks and lines retained by each layout mode.
+         virtual void draw_gap_rules(uint_ptr, pixel_t, pixel_t, const position*, const clipping*) const {}
+diff --git a/src/document.cpp b/src/document.cpp
+index 058b915..e46ac23 100644
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -2326,9 +2326,9 @@ namespace litehtml
+                              display_table_header_group, display_table_footer_group, display_inline) && block->parent())
+                 block = block->parent();
+             position cb{0_px, 0_px, block->m_pos.width, block->m_pos.height};
+-            if(block->m_scroll_view)
++            if(auto* scroll = block->scrollport())
+             {
+-                cb.x += block->m_scroll_view->get_min_h_scroll();
++                cb.x += scroll->get_min_h_scroll();
+                 cb.width += block->get_scroll_range().width;
+                 cb.height += block->get_scroll_range().height;
+             }
+@@ -2397,9 +2397,9 @@ namespace litehtml
+         // Reuse scroll state for surviving boxes; layout will clamp it to their new sizes.
+         std::map<element::ptr, std::shared_ptr<scroll_view>> scroll_views;
+         const auto save_scroll_views = [&](const auto& self, const std::shared_ptr<render_item>& item) -> void {
+-            if(item->m_scroll_view)
++            if(item->scrollport())
+             {
+-                scroll_views.emplace(item->src_el(), item->m_scroll_view);
++                scroll_views.emplace(item->src_el(), item->m_extra->scroll);
+             }
+             for(const auto& child : item->children())
+             {
+@@ -2432,7 +2432,7 @@ namespace litehtml
+                     auto saved = scroll_views.find(item->src_el());
+                     if(saved != scroll_views.end() && item->uses_overflow_scroll_view())
+                     {
+-                        item->m_scroll_view = saved->second;
++                        item->extra().scroll = saved->second;
+                     }
+                     for(const auto& child : item->children())
+                     {
+diff --git a/src/el_text.cpp b/src/el_text.cpp
+index ceb4869..f241190 100644
+--- a/src/el_text.cpp
++++ b/src/el_text.cpp
+@@ -156,21 +156,22 @@ void litehtml::el_text::compute_styles(bool /*recursive*/)
+     // Generated text can be created after the parent finished computing
+     // its own styles, so intern text at the point it is actually needed.
+     std::shared_ptr<css_properties>* shared = nullptr;
+-    if(el_parent && !el_parent->m_text_css)
++    auto* local = el_parent ? el_parent->text_style_slot() : nullptr;
++    if(local && !*local)
+     {
+         auto doc = get_document();
+         if(doc && doc->sharing) shared = doc->sharing->text_for(el_parent->m_css);
+-        if(shared && *shared) el_parent->m_text_css = *shared;
++        if(shared && *shared) *local = *shared;
+     }
+-    if(el_parent && el_parent->m_text_css)
++    if(local && *local)
+     {
+-        m_css = el_parent->m_text_css;
++        m_css = *local;
+     } else
+     {
+         m_css = std::make_shared<css_properties>();
+         if(el_parent)
+         {
+-            el_parent->m_text_css = m_css;
++            if(local) *local = m_css;
+             if(shared) *shared = m_css;
+             css().line_height() = el_parent->css().line_height();
+             css().set_font(el_parent->css().get_font());
+diff --git a/src/element.cpp b/src/element.cpp
+index 3dd6732..dd1e6e8 100644
+--- a/src/element.cpp
++++ b/src/element.cpp
+@@ -807,22 +807,6 @@ namespace litehtml
+         return ret;
+     }
+ 
+-    bool element::requires_styles_update()
+-    {
+-        for(const auto& used_style : m_used_styles.read())
+-        {
+-            if(used_style.m_query_matches && used_style.m_selector->is_media_valid())
+-            {
+-                int res = select(*(used_style.m_selector), true);
+-                if((res == select_no_match && used_style.m_used) || (res != select_no_match && !used_style.m_used))
+-                {
+-                    return true;
+-                }
+-            }
+-        }
+-        return false;
+-    }
+-
+     void element::add_render(const std::shared_ptr<render_item>& ri)
+     {
+         if(m_render.expired() && !m_extra_renders)
+diff --git a/src/html_tag.cpp b/src/html_tag.cpp
+index 9ed430a..9f93e3c 100644
+--- a/src/html_tag.cpp
++++ b/src/html_tag.cpp
+@@ -355,12 +355,12 @@ namespace litehtml
+                     if(select(selector_without_selection_pseudo_element(*sel), false) != select_no_match)
+                     {
+                         get_document()->note_query_target(shared_from_this());
+-                        m_selection_used_styles.write().emplace_back(sel, false).m_query_matches = false;
++                        extra().selection_rules.write().emplace_back(sel, false).m_query_matches = false;
+                     }
+                 } else if(!is_universal_selection_selector(*sel))
+                 {
+                     const bool matched = sel->is_media_valid() && apply_selection_rule(*sel);
+-                    m_selection_used_styles.append({sel, matched});
++                    extra().selection_rules.append({sel, matched});
+                 }
+                 continue;
+             }
+@@ -577,7 +577,7 @@ namespace litehtml
+         if(pass)
+         {
+             pass->share(m_used_styles);
+-            pass->share(m_selection_used_styles);
++            if(m_extra) pass->share(m_extra->selection_rules);
+         }
+         auto* entry = pass && !is_mathml() ? pass->computed(m_style, ancestor ? ancestor->m_css : nullptr, tag(), is_replaced()) : nullptr;
+         if(entry && entry->computed)
+@@ -2258,11 +2258,28 @@ namespace litehtml
+ 
+     void litehtml::html_tag::apply_placeholder_style(const style& /*style*/) {}
+ 
++    bool html_tag::requires_styles_update()
++    {
++        for(const auto& used_style : m_used_styles.read())
++        {
++            if(used_style.m_query_matches && used_style.m_selector->is_media_valid())
++            {
++                int res = select(*(used_style.m_selector), true);
++                if((res == select_no_match && used_style.m_used) || (res != select_no_match && !used_style.m_used))
++                {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
+     bool html_tag::update_container_matches()
+     {
+         bool changed = false;
+-        for(auto* rules : {&m_used_styles, &m_selection_used_styles})
++        for(auto* rules : {&m_used_styles, m_extra ? &m_extra->selection_rules : nullptr})
+         {
++            if(!rules) continue;
+             for(size_t i = 0; i < rules->read().size(); ++i)
+             {
+                 const auto& rule = rules->read()[i];
+@@ -2387,11 +2404,13 @@ namespace litehtml
+ 
+         apply_hints();
+ 
+-        for(size_t i = 0; i < m_selection_used_styles.read().size(); ++i)
++        if(!m_extra) return;
++        auto& selection_rules = m_extra->selection_rules;
++        for(size_t i = 0; i < selection_rules.read().size(); ++i)
+         {
+-            const auto& usel = m_selection_used_styles.read()[i];
++            const auto& usel = selection_rules.read()[i];
+             bool used = usel.m_query_matches && usel.m_selector->is_media_valid() && apply_selection_rule(*usel.m_selector);
+-            if(used != usel.m_used) m_selection_used_styles.write()[i].m_used = used;
++            if(used != usel.m_used) selection_rules.write()[i].m_used = used;
+         }
+     }
+ 
+diff --git a/src/render_item.cpp b/src/render_item.cpp
+index c914bac..a74f36d 100644
+--- a/src/render_item.cpp
++++ b/src/render_item.cpp
+@@ -516,14 +516,15 @@ litehtml::pixel_t litehtml::render_item::render(pixel_t x, pixel_t y,
+ {
+     // A style change can only be contained by a definite-size ancestor. Flex and grid
+     // items depend on their parent, and the document always lays out the root in full.
+-    // A subtree relayout may pass m_relayout->context itself as the input.
+-    if(m_relayout || (!m_children.empty() && !css().get_width().is_predefined() && !css().get_height().is_predefined() &&
++    // A subtree relayout may pass relayout()->context itself as the input.
++    if(relayout() || (!m_children.empty() && !css().get_width().is_predefined() && !css().get_height().is_predefined() &&
+                       !is_root() && !is_flex_item() && !is_grid_item()))
+     {
+-        if(!m_relayout) m_relayout = std::make_unique<relayout_inputs>();
+-        m_relayout->context      = containing_block_size;
+-        m_relayout->origin       = position(x, y, 0_px, 0_px);
+-        m_relayout->outer_floats = fmt_ctx && fmt_ctx->has_floats();
++        auto& inputs = extra().relayout;
++        if(!inputs) inputs = std::make_unique<relayout_inputs>();
++        inputs->context      = containing_block_size;
++        inputs->origin       = position(x, y, 0_px, 0_px);
++        inputs->outer_floats = fmt_ctx && fmt_ctx->has_floats();
+     }
+ 
+     if(src_el()->is_block_formatting_context() || (fmt_ctx == nullptr))
+@@ -600,7 +601,10 @@ litehtml::pixel_t litehtml::render_item::execute_render(pixel_t x, pixel_t y,
+     fmt.apply_relative_shift(containing_block_size);
+     if(css().spacing().step > 0 && src_el()->is_block_box()) apply_block_step();
+ 
+-    if(generation != 0)
++    // A box containing a single text run has no nested formatting contexts.
++    // Reflow that run directly instead of caching two full box measurements.
++    const bool single_run = m_children.size() == 1 && m_children.front()->src_el()->is_text();
++    if(generation != 0 && (!single_run || m_layout_cache))
+     {
+         if(!m_layout_cache)
+         {
+@@ -706,7 +710,8 @@ std::optional<litehtml::pixel_t> litehtml::render_item::get_first_in_flow_baseli
+ 
+ bool litehtml::render_item::has_definite_size() const
+ {
+-    if(!m_relayout) return false;
++    const auto* inputs = relayout();
++    if(!inputs) return false;
+     const auto& style = css();
+     if(style.get_width().is_intrinsic_sizing() || style.get_height().is_intrinsic_sizing())
+     {
+@@ -718,14 +723,14 @@ bool litehtml::render_item::has_definite_size() const
+     {
+         return false;
+     }
+-    const containing_block_context self_size = calculate_containing_block_context(m_relayout->context);
++    const containing_block_context self_size = calculate_containing_block_context(inputs->context);
+     const auto                     definite  = [](const containing_block_context::typed_pixel& value,
+                                                   const containing_block_context::typed_pixel& base) {
+         return value.type == containing_block_context::cbc_value_type_absolute ||
+                (value.type == containing_block_context::cbc_value_type_percentage &&
+                 base.type == containing_block_context::cbc_value_type_absolute);
+     };
+-    return definite(self_size.width, m_relayout->context.width) && definite(self_size.height, m_relayout->context.height);
++    return definite(self_size.width, inputs->context.width) && definite(self_size.height, inputs->context.height);
+ }
+ 
+ void litehtml::render_item::calc_outlines(pixel_t parent_width)
+@@ -1787,6 +1792,9 @@ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t
+     }
+     if(options != nullptr)
+     {
++        // Only a single render generation can reuse these measurements. Wait
++        // until all positioning passes are done and retain any pending layout.
++        if(!m_layout_stale) m_layout_cache.reset();
+         if(options->fixed && options->rt != render_no_fixed && css().get_display() != display_none &&
+            is_viewport_fixed())
+         {
+@@ -1804,9 +1812,9 @@ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t
+         m_bounds += shadow_extents;
+     }
+     const bool scroll_container = uses_overflow_scroll_view();
+-    if(!scroll_container)
++    if(!scroll_container && m_extra)
+     {
+-        m_scroll_view.reset();
++        m_extra->scroll.reset();
+     }
+ 
+     auto add_inline_box = [this, &sz, &x, &y, min_x, shadow_extents](const position& box, bool, bool) {
+@@ -1881,12 +1889,13 @@ void litehtml::render_item::calc_document_size_impl(litehtml::size& sz, pixel_t
+                         scrolls_left = !scrolls_left;
+                     }
+                 }
+-                if(!m_scroll_view)
++                auto& scroll = extra().scroll;
++                if(!scroll)
+                 {
+-                    m_scroll_view = std::make_shared<scroll_view>(m_pos, child_size, scrolls_left, child_min_x);
++                    scroll = std::make_shared<scroll_view>(m_pos, child_size, scrolls_left, child_min_x);
+                 } else
+                 {
+-                    m_scroll_view->set(m_pos, child_size, scrolls_left, child_min_x);
++                    scroll->set(m_pos, child_size, scrolls_left, child_min_x);
+                 }
+             } else
+             {
+@@ -2747,11 +2756,11 @@ void litehtml::render_item::get_rendering_boxes(const std::function<void(const p
+ 
+     if(!inline_processed)
+     {
+-        if(m_fragment_boxes)
++        if(!fragment_boxes().empty())
+         {
+             // A box split across columns is painted once per column, so every fragment has to be
+             // redrawn; its own box only covers the first one.
+-            for(const auto& fragment : *m_fragment_boxes)
++            for(const auto& fragment : fragment_boxes())
+             {
+                 position box = fragment;
+                 scroll_box(box);
+@@ -3241,9 +3250,9 @@ void litehtml::render_item::clip_to_first_column(const fragment_shifts& shifts,
+         return; // no content of its own, or the whole content is in one column
+     }
+     // The box is cut at the column it starts in; the rest of it is painted as further fragments.
+-    if(css().get_box_decoration_break() == box_decoration_break_clone && m_fragment_boxes)
++    if(css().get_box_decoration_break() == box_decoration_break_clone && !fragment_boxes().empty())
+     {
+-        m_pos.height = std::max(0_px, m_fragment_boxes->front().bottom() - m_padding.bottom - m_borders.bottom);
++        m_pos.height = std::max(0_px, fragment_boxes().front().bottom() - m_padding.bottom - m_borders.bottom);
+     } else
+     {
+         m_pos.height = std::max(0_px, column_bottom - y);
