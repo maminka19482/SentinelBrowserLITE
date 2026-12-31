@@ -193,7 +193,8 @@ void weak_targets() {
     // Force growth to fail with all 4095 usable slots occupied. The
     // original keys must survive and the same insertion must be retryable.
     check(R"JS(
-        const pool = Array.from({length: 3072}, () => ({}));
+        if (!set.delete(sym)) throw Error('symbol slot');
+        const pool = Array.from({length: 3072}, (_, i) => i % 2 ? Symbol(i) : {});
         for (let i = 0; i < 3071; ++i) set.add(pool[i]);
         function grow() { set.add(pool[3071]); }
         true
@@ -208,6 +209,19 @@ void weak_targets() {
     JS_SetMemoryLimit(rt, 0);
     JS_FreeValue(ctx, JS_GetException(ctx));
     check("!set.has(pool[3071]) && (grow(), pool.every(k => set.has(k) && set.delete(k)))");
+    check(R"JS(
+        const symbols = Array.from({length: 4200}, (_, i) => Symbol('key' + i));
+        const witnesses = symbols.map((s, i) => {
+            map.set(s, i);
+            registry.register(s, 1, token);
+            return new WeakRef(s);
+        });
+        registry.unregister(token) && symbols.every((s, i) =>
+            witnesses[i].deref() === s && map.get(s) === i && map.delete(s))
+    )JS");
+    check("symbols.length = 0; true");
+    JS_RunGC(rt);
+    check("witnesses.every(ref => ref.deref() === undefined)");
     JS_FreeValue(ctx, grow);
     JS_FreeValue(ctx, global);
     JS_FreeContext(ctx);

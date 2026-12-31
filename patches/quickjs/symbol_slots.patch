@@ -1,0 +1,165 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -736,7 +736,7 @@
+     uint32_t kind : 2;
+     uint32_t atom_type : 2; /* != 0 if atom, JS_ATOM_TYPE_x */
+     uint32_t hash_next; /* atom_index for JS_ATOM_TYPE_SYMBOL */
+-    JSWeakRefRecord *first_weak_ref;
++    uint32_t weak_slot; /* only non-registered symbols can have observers */
+ #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+     struct list_head link; /* string list */
+ #endif
+@@ -1625,6 +1625,13 @@
+                              int flags);
+ static int js_string_memcmp(JSString *p1, JSString *p2, int len);
+ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord **first_weak_ref);
++
++static void release_symbol_slot(JSRuntime *rt, JSAtomStruct *p)
++{
++    rt->weak_slots[p->weak_slot].next_free = rt->weak_free;
++    rt->weak_free = p->weak_slot;
++    p->weak_slot = 0;
++}
+ 
+ static void release_weak_slot(JSRuntime *rt, JSObject *p)
+ {
+@@ -3916,7 +3923,7 @@
+     p->hash = h;
+     p->hash_next = i;   /* atom_index */
+     p->atom_type = atom_type;
+-    p->first_weak_ref = NULL;
++    p->weak_slot = 0;
+ 
+     rt->atom_count++;
+ 
+@@ -4007,8 +4014,11 @@
+     /* insert in free atom list */
+     rt->atom_array[i] = atom_set_free(rt->atom_free_index);
+     rt->atom_free_index = i;
+-    if (unlikely(p->first_weak_ref)) {
+-        reset_weak_ref(rt, &p->first_weak_ref);
++    if (unlikely(p->weak_slot)) {
++        /* Finalization can grow the table, so detach the list first. */
++        JSWeakRefRecord *head = rt->weak_slots[p->weak_slot].head;
++        release_symbol_slot(rt, p);
++        reset_weak_ref(rt, &head);
+     }
+     /* free the string structure */
+ #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+@@ -54495,7 +54505,8 @@
+         case JS_TAG_SYMBOL:
+             {
+                 JSAtomStruct *p = JS_VALUE_GET_PTR(key);
+-                return &p->first_weak_ref;
++                assert(p->weak_slot);
++                return &rt->weak_slots[p->weak_slot].head;
+             }
+             break;
+         default:
+@@ -54552,6 +54563,16 @@
+    reference list. we don't use a doubly linked list to
+    save space, assuming a given object has few weak
+        references to it */
++static void release_empty_weak_slot(JSRuntime *rt, JSValueConst key)
++{
++    if (*get_first_weak_ref(rt, key))
++        return;
++    if (JS_IsObject(key))
++        release_weak_slot(rt, JS_VALUE_GET_OBJ(key));
++    else
++        release_symbol_slot(rt, JS_VALUE_GET_PTR(key));
++}
++
+ static void delete_map_weak_ref(JSRuntime *rt, JSMapRecord *mr)
+ {
+     JSWeakRefRecord **pwr, *wr;
+@@ -54565,8 +54586,7 @@
+         pwr = &wr->next_weak_ref;
+     }
+     *pwr = wr->next_weak_ref;
+-    if (JS_IsObject(mr->key) && !*get_first_weak_ref(rt, mr->key))
+-        release_weak_slot(rt, JS_VALUE_GET_OBJ(mr->key));
++    release_empty_weak_slot(rt, mr->key);
+     js_free_rt(rt, wr);
+ }
+ 
+@@ -64110,8 +64130,7 @@
+         pwr = &wr->next_weak_ref;
+     }
+     *pwr = wr->next_weak_ref;
+-    if (JS_IsObject(wrd->target) && !*get_first_weak_ref(rt, wrd->target))
+-        release_weak_slot(rt, JS_VALUE_GET_OBJ(wrd->target));
++    release_empty_weak_slot(rt, wrd->target);
+     js_free_rt(rt, wrd);
+     js_free_rt(rt, wr);
+ }
+@@ -64201,8 +64220,7 @@
+         pwr = &wr->next_weak_ref;
+     }
+     *pwr = wr->next_weak_ref;
+-    if (JS_IsObject(fre->target) && !*get_first_weak_ref(rt, fre->target))
+-        release_weak_slot(rt, JS_VALUE_GET_OBJ(fre->target));
++    release_empty_weak_slot(rt, fre->target);
+     js_free_rt(rt, wr);
+ }
+ 
+@@ -64513,30 +64531,35 @@
+                                  struct JSWeakRefRecord *wr)
+ {
+     JSRuntime *rt = ctx->rt;
+-    if (JS_IsObject(target)) {
+-        JSObject *p = JS_VALUE_GET_OBJ(target);
+-        if (!js_rc(p)->has_weak) {
+-            if (!rt->weak_free) {
+-                uint32_t old = rt->weak_capacity;
+-                uint32_t cap = old ? old * 2 : 16;
+-                if (cap <= old || cap > SIZE_MAX / sizeof(JSWeakSlot)) {
+-                    JS_ThrowOutOfMemory(ctx);
+-                    return -1;
+-                }
+-                JSWeakSlot *slots = js_realloc(ctx, rt->weak_slots, cap * sizeof(*slots));
+-                if (!slots)
+-                    return -1;
+-                rt->weak_slots = slots;
+-                rt->weak_capacity = cap;
+-                rt->weak_free = old ? old : 1;
+-                for (uint32_t i = rt->weak_free; i < cap; i++)
+-                    slots[i].next_free = i + 1 < cap ? i + 1 : 0;
+-            }
+-            rt->weak_slots[rt->weak_free].bytecode_id = p->bytecode_id;
+-            p->weak_slot = rt->weak_free;
+-            js_rc(p)->has_weak = true;
+-            rt->weak_free = rt->weak_slots[p->weak_slot].next_free;
+-            rt->weak_slots[p->weak_slot].head = NULL;
++    JSObject *obj = JS_IsObject(target) ? JS_VALUE_GET_OBJ(target) : NULL;
++    JSAtomStruct *sym = obj ? NULL : JS_VALUE_GET_PTR(target);
++    if (obj ? !js_rc(obj)->has_weak : !sym->weak_slot) {
++        if (!rt->weak_free) {
++            uint32_t old = rt->weak_capacity;
++            uint32_t cap = old ? old * 2 : 16;
++            if (cap <= old || cap > SIZE_MAX / sizeof(JSWeakSlot)) {
++                JS_ThrowOutOfMemory(ctx);
++                return -1;
++            }
++            JSWeakSlot *slots = js_realloc(ctx, rt->weak_slots, cap * sizeof(*slots));
++            if (!slots)
++                return -1;
++            rt->weak_slots = slots;
++            rt->weak_capacity = cap;
++            rt->weak_free = old ? old : 1;
++            for (uint32_t i = rt->weak_free; i < cap; i++)
++                slots[i].next_free = i + 1 < cap ? i + 1 : 0;
++        }
++        uint32_t index = rt->weak_free;
++        JSWeakSlot *slot = &rt->weak_slots[index];
++        rt->weak_free = slot->next_free;
++        slot->head = NULL;
++        if (obj) {
++            slot->bytecode_id = obj->bytecode_id;
++            obj->weak_slot = index;
++            js_rc(obj)->has_weak = true;
++        } else {
++            sym->weak_slot = index;
+         }
+     }
+     JSWeakRefRecord **pwr = get_first_weak_ref(rt, target);
