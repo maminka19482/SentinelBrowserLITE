@@ -191,6 +191,21 @@ void property_transitions() {
     CHECK(ctx);
     const std::string source = R"JS((function () {
         'use strict';
+        const dense = [1, 2];
+        dense.push(3);
+        dense.label = 'stored';
+        dense.push(4);
+        dense.length = 2;
+        if (dense.label !== 'stored' || dense.join() !== '1,2' || 2 in dense) return false;
+        const sparse = [7, 8];
+        sparse[100000] = 9;
+        if (sparse.length !== 100001 || sparse[1] !== 8) return false;
+        sparse.length = 1;
+        if (100000 in sparse || sparse[0] !== 7) return false;
+        const fixed = [4];
+        Object.defineProperty(fixed, 'length', {writable: false});
+        fixed.label = 42;
+        if (Reflect.set(fixed, 1, 5) || fixed.length !== 1 || fixed[0] !== 4) return false;
         const obj = {x: 1}, get = () => obj.y, set = v => obj.y = v;
         Object.defineProperty(obj, 'x', {get});
         Object.defineProperty(obj, 'x', {set});

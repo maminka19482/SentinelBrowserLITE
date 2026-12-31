@@ -1,0 +1,150 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1240,7 +1240,7 @@
+     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable */
+     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
+     uint8_t shared_props : 1; /* immutable until first modification */
+-    uint8_t inline_props : 1; /* ordinary properties stored in u.small */
++    uint8_t inline_props : 1; /* ordinary slots or array length */
+     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
+     uint16_t class_id; /* see JS_CLASS_x */
+     uint32_t weak_slot;
+@@ -1285,7 +1285,7 @@
+         /* array part for fast arrays and typed arrays */
+         struct { /* JS_CLASS_ARRAY, JS_CLASS_ARGUMENTS, JS_CLASS_MAPPED_ARGUMENTS, JS_CLASS_UINT8C_ARRAY..JS_CLASS_FLOAT64_ARRAY */
+             union {
+-                uint32_t size;          /* JS_CLASS_ARRAY */
++                JSProperty length;      /* inline length for JS_CLASS_ARRAY */
+                 struct JSTypedArray *typed_array; /* JS_CLASS_UINT8C_ARRAY..JS_CLASS_FLOAT64_ARRAY */
+             } u1;
+             union {
+@@ -1305,7 +1305,8 @@
+                 double *double_ptr;     /* JS_CLASS_FLOAT64_ARRAY */
+             } u;
+             uint32_t count; /* <= 2^31-1. 0 for a detached typed array */
+-        } array;    /* 12/20 bytes */
++            uint32_t size; /* element capacity for JS_CLASS_ARRAY */
++        } array;
+         JSRegExp regexp;    /* JS_CLASS_REGEXP: 8/16 bytes */
+         JSValue object_data;    /* for JS_SetObjectData(): 8/16/16 bytes */
+     } u;
+@@ -5992,7 +5993,7 @@
+ }
+
+ /* make space to hold at least 'count' properties */
+-/* Small ordinary objects have no class payload. Copy only populated slots
++/* Small objects and length-only arrays use inline slots. Copy live slots
+    when a larger shape finally needs separate storage. */
+ static JSProperty *resize_object_slots(JSContext *ctx, JSObject *p, uint32_t count)
+ {
+@@ -6000,7 +6001,7 @@
+     assert(!p->shared_props);
+     if (!p->inline_props)
+         return js_realloc(ctx, p->prop, sizeof(*slots) * count);
+-    if (count <= countof(p->u.small))
++    if (count <= (p->class_id == JS_CLASS_ARRAY ? 1 : countof(p->u.small)))
+         return p->prop;
+     slots = js_malloc(ctx, sizeof(*slots) * count);
+     if (slots) {
+@@ -6310,7 +6311,9 @@
+
+     /* A closure's reference vector never grows. Both the compiler and
+        bytecode reader bound the number of captures. */
+-    bool inlined = class_id == JS_CLASS_OBJECT && sh->prop_size <= countof(p->u.small);
++    bool inline_length = class_id == JS_CLASS_ARRAY && sh->prop_size == 1;
++    bool inlined = inline_length ||
++        (class_id == JS_CLASS_OBJECT && sh->prop_size <= countof(p->u.small));
+     size_t bytes = sizeof(*p) + sizeof(JSVarRef *) * (size_t)captures;
+     js_trigger_gc(ctx->rt, bytes + (inlined || shared ? 0 : sizeof(JSProperty) * sh->prop_size));
+     p = js_malloc(ctx, bytes);
+@@ -6331,7 +6334,8 @@
+     p->shape = sh;
+     p->inline_props = inlined;
+     p->shared_props = shared;
+-    p->prop = shared ? props : inlined ? p->u.small :
++    p->prop = shared ? props : inline_length ? &p->u.array.u1.length :
++              inlined ? p->u.small :
+               js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
+     if (unlikely(!p->prop)) {
+         js_free(ctx, p);
+@@ -6357,7 +6361,7 @@
+             p->fast_array = 1;
+             p->u.array.u.values = NULL;
+             p->u.array.count = 0;
+-            p->u.array.u1.size = 0;
++            p->u.array.size = 0;
+             if (!props) {
+                 /* XXX: remove */
+                 /* the length property is always the first one */
+@@ -10505,7 +10509,7 @@
+     js_free(ctx, p->u.array.u.values);
+     p->u.array.count = 0;
+     p->u.array.u.values = NULL; /* fail safe */
+-    p->u.array.u1.size = 0;
++    p->u.array.size = 0;
+     p->fast_array = 0;
+     return 0;
+ }
+@@ -10721,7 +10725,7 @@
+         return -1;
+     }
+
+-    old_size = p->u.array.u1.size;
++    old_size = p->u.array.size;
+     new_size = old_size + old_size/2;
+     if (new_size < old_size) {
+         JS_ThrowOutOfMemory(ctx);
+@@ -10732,7 +10736,7 @@
+     if (!new_array_prop)
+         return -1;
+     p->u.array.u.values = new_array_prop;
+-    p->u.array.u1.size = new_size;
++    p->u.array.size = new_size;
+     return 0;
+ }
+
+@@ -10757,7 +10761,7 @@
+             p->prop[0].u.value = js_int32(new_len);
+         }
+     }
+-    if (unlikely(new_len > p->u.array.u1.size)) {
++    if (unlikely(new_len > p->u.array.size)) {
+         if (expand_fast_array(ctx, p, new_len)) {
+             JS_FreeValue(ctx, val);
+             return -1;
+@@ -12416,7 +12420,7 @@
+     p = JS_VALUE_GET_OBJ(obj);
+     if (p->class_id != class_id)
+         return NULL;
+-    return p->class_id == JS_CLASS_OBJECT ? NULL : p->u.opaque;
++    return (p->class_id == JS_CLASS_OBJECT || p->class_id == JS_CLASS_ARRAY) ? NULL : p->u.opaque;
+ }
+
+ void *JS_GetOpaque2(JSContext *ctx, JSValueConst obj, JSClassID class_id)
+@@ -12437,7 +12441,7 @@
+     }
+     p = JS_VALUE_GET_OBJ(obj);
+     *class_id = p->class_id;
+-    return p->class_id == JS_CLASS_OBJECT ? NULL : p->u.opaque;
++    return (p->class_id == JS_CLASS_OBJECT || p->class_id == JS_CLASS_ARRAY) ? NULL : p->u.opaque;
+ }
+
+ static JSValue JS_ToPrimitiveFree(JSContext *ctx, JSValue val, int hint)
+@@ -20336,7 +20340,7 @@
+                             if (likely(JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT)) {
+                                 uint32_t new_len = idx + 1;
+                                 array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
+-                                if (likely(new_len <= p->u.array.u1.size)) {
++                                if (likely(new_len <= p->u.array.size)) {
+                                     p->u.array.u.values[idx] = val;
+                                     p->u.array.count = new_len;
+                                     if (new_len > array_len)
+@@ -44881,7 +44885,7 @@
+                 new_len = array_len + argc;
+                 if (likely(array_len == p->u.array.count &&
+                            new_len >= array_len && new_len <= (uint32_t)INT32_MAX)) { /* no overflow and within fast-array bounds */
+-                    if (unlikely(new_len > p->u.array.u1.size)) {
++                    if (unlikely(new_len > p->u.array.size)) {
+                         if (expand_fast_array(ctx, p, new_len))
+                             return JS_EXCEPTION;
+                     }
