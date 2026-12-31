@@ -1,0 +1,401 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -1361,17 +1361,22 @@
+     return (JSObject **)(object_payload(p) + 1);
+ }
+ 
+-static inline uint32_t closure_slots(const JSFunctionBytecode *b)
+-{
+-    return b->closure_var_count + b->need_home_object;
+-}
+-
+-static inline JSVarRef **function_refs(JSObject *p)
++/* Captures always reference stable runtime allocations, even while a
++   binding is open and its GC links hold frame coordinates. Zero denotes
++   an unbound module import or a partially initialized closure. */
++typedef uint32_t JSCapture;
++
++static inline size_t closure_bytes(const JSFunctionBytecode *b)
++{
++    return b->closure_var_count * sizeof(JSCapture) + b->need_home_object * sizeof(JSObject *);
++}
++
++static inline JSCapture *function_refs(JSObject *p)
+ {
+     JSFunctionBytecode *b = object_payload(p)->function_bytecode;
+     if (!b || !b->closure_var_count)
+         return NULL;
+-    return (JSVarRef **)(home_slot(p) + b->need_home_object);
++    return (JSCapture *)(home_slot(p) + b->need_home_object);
+ }
+ 
+ static inline JSObject *function_home(JSObject *p)
+@@ -1990,6 +1995,11 @@
+     return (JSGCObjectHeader *)(rt->arena_state.regions[id >> 9].base + (id & 511) * 8);
+ }
+ 
++static inline JSVarRef *capture_ref(JSRuntime *rt, JSCapture id)
++{
++    return id ? (JSVarRef *)gc_node(rt, id) : NULL;
++}
++
+ static inline void gc_init(JSRuntime *rt, uint32_t head)
+ {
+     rt->gc_heads[head].prev = rt->gc_heads[head].next = head;
+@@ -6443,7 +6453,7 @@
+        bytecode reader bound the number of captures. */
+     uint32_t capacity = class_id == JS_CLASS_OBJECT && sh->prop_size <= 3 ?
+         max_int(2, sh->prop_size) : 0;
+-    uint32_t captures = bytecode ? closure_slots(bytecode) : 0;
++    size_t captures = bytecode ? closure_bytes(bytecode) : 0;
+     /* Non-shared functions start with length, name and sometimes prototype.
+        Their property slots follow the immutable capture vector. */
+     if (bytecode && !shared && sh->prop_size <= 3)
+@@ -6452,8 +6462,7 @@
+     if (class_id == JS_CLASS_ARRAY && sh->prop_size == 1)
+         capacity = 1;
+     bool inlined = capacity != 0;
+-    size_t bytes = sizeof(*p) + object_payload_size(class_id, capacity) +
+-        sizeof(JSVarRef *) * (size_t)captures;
++    size_t bytes = sizeof(*p) + object_payload_size(class_id, capacity) + captures;
+     js_trigger_gc(ctx->rt, bytes + (inlined || shared ? 0 : sizeof(JSProperty) * sh->prop_size));
+     p = js_malloc(ctx, bytes);
+     if (unlikely(!p))
+@@ -7307,7 +7316,7 @@
+ {
+     JSObject *p1, *p = JS_VALUE_GET_OBJ(val);
+     JSFunctionBytecode *b;
+-    JSVarRef **var_refs;
++    JSCapture *var_refs;
+     int i;
+ 
+     p1 = function_home(p);
+@@ -7319,7 +7328,7 @@
+         var_refs = function_refs(p);
+         if (var_refs) {
+             for(i = 0; i < b->closure_var_count; i++)
+-                free_var_ref(rt, var_refs[i]);
++                free_var_ref(rt, capture_ref(rt, var_refs[i]));
+             /* The vector belongs to the function allocation. */
+         }
+         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
+@@ -7330,7 +7339,7 @@
+                                       JS_MarkFunc *mark_func)
+ {
+     JSObject *p = JS_VALUE_GET_OBJ(val);
+-    JSVarRef **var_refs = function_refs(p);
++    JSCapture *var_refs = function_refs(p);
+     JSFunctionBytecode *b = object_payload(p)->function_bytecode;
+     int i;
+ 
+@@ -7341,7 +7350,7 @@
+     if (b) {
+         if (var_refs) {
+             for(i = 0; i < b->closure_var_count; i++) {
+-                JSVarRef *var_ref = var_refs[i];
++                JSVarRef *var_ref = capture_ref(rt, var_refs[i]);
+                 /* Detached var_refs are GC objects; open var_refs are GC
+                    objects only when they capture a coroutine local (see
+                    get_var_ref). Only those may be marked. */
+@@ -8077,21 +8086,22 @@
+         case JS_CLASS_BYTECODE_FUNCTION: /* u.func */
+             {
+                 JSFunctionBytecode *b = object_payload(p)->function_bytecode;
+-                JSVarRef **var_refs = function_refs(p);
++                JSCapture *var_refs = function_refs(p);
+                 /* home_object: object will be accounted for in list scan */
+                 if (b)
+-                    s->obj_size += closure_slots(b) * sizeof(*var_refs);
++                    s->obj_size += closure_bytes(b);
+                 if (var_refs) {
+                     for (i = 0; i < b->closure_var_count; i++) {
+-                        if (var_refs[i]) {
+-                            double ref_count = JS_REF_COUNT(var_refs[i]);
++                        JSVarRef *ref = capture_ref(rt, var_refs[i]);
++                        if (ref) {
++                            double ref_count = JS_REF_COUNT(ref);
+                             hp->memory_used_count += 1 / ref_count;
+-                            hp->js_func_size += (sizeof(*var_refs[i]) +
+-                                (js_rc(var_refs[i])->coro_storage ? sizeof(JSOpenBinding) : 0)) / ref_count;
++                            hp->js_func_size += (sizeof(*ref) +
++                                (js_rc(ref)->coro_storage ? sizeof(JSOpenBinding) : 0)) / ref_count;
+                             /* handle non object closed values */
+-                            if (js_rc(var_refs[i])->detached) {
++                            if (js_rc(ref)->detached) {
+                                 /* potential multiple count */
+-                                compute_value_size(var_refs[i]->value, hp);
++                                compute_value_size(ref->value, hp);
+                             }
+                         }
+                     }
+@@ -15289,13 +15299,14 @@
+ 
+     if (js_class_has_bytecode(p->class_id)) {
+         JSFunctionBytecode *b = object_payload(p)->function_bytecode;
+-        JSVarRef **var_refs;
++        JSCapture *var_refs;
+         if (b->closure_var_count) {
+             var_refs = function_refs(p);
+             printf(" Closure:");
+             for(i = 0; i < b->closure_var_count; i++) {
+                 printf(" ");
+-                JS_DumpValue(rt, var_refs[i]->value);
++                JSVarRef *ref = capture_ref(rt, var_refs[i]);
++                if (ref) JS_DumpValue(rt, *var_ref_slot(ref));
+             }
+             if (function_home(p)) {
+                 printf(" HomeObject: ");
+@@ -18002,11 +18013,11 @@
+ 
+ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
+                            JSFunctionBytecode *b,
+-                           JSVarRef **cur_var_refs,
++                           JSCapture *cur_var_refs,
+                            JSStackFrame *sf)
+ {
+     JSObject *p;
+-    JSVarRef **var_refs;
++    JSCapture *var_refs;
+     int i;
+ 
+     p = JS_VALUE_GET_OBJ(func_obj);
+@@ -18031,7 +18042,7 @@
+                 break;
+             case JS_CLOSURE_REF:
+             case JS_CLOSURE_GLOBAL_REF:
+-                var_ref = cur_var_refs[cv->var_idx];
++                var_ref = capture_ref(ctx->rt, cur_var_refs[cv->var_idx]);
+                 JS_REF_COUNT(var_ref)++;
+                 break;
+             default:
+@@ -18039,7 +18050,7 @@
+             }
+             if (!var_ref)
+                 goto fail;
+-            var_refs[i] = var_ref;
++            var_refs[i] = gc_id(&var_ref->header);
+         }
+     }
+     return func_obj;
+@@ -18115,7 +18126,7 @@
+ }
+ 
+ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
+-                          JSVarRef **cur_var_refs,
++                          JSCapture *cur_var_refs,
+                           JSStackFrame *sf)
+ {
+     JSFunctionBytecode *b;
+@@ -18184,7 +18195,7 @@
+ 
+ static int js_op_define_class(JSContext *ctx, JSValue *sp,
+                               JSAtom class_name, int class_flags,
+-                              JSVarRef **cur_var_refs,
++                              JSCapture *cur_var_refs,
+                               JSStackFrame *sf, bool is_computed_name)
+ {
+     JSValue bfunc, parent_class, proto = JS_UNDEFINED;
+@@ -18531,7 +18542,7 @@
+     uint8_t *pc;
+     int opcode, arg_allocated_size, i;
+     JSValue *local_buf, *stack_buf, *var_buf, *arg_buf, *sp, ret_val, *pval;
+-    JSVarRef **var_refs;
++    JSCapture *var_refs;
+     size_t alloca_size;
+ 
+ #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_STEP
+@@ -19451,18 +19462,18 @@
+         CASE(OP_set_arg1): set_value(ctx, &arg_buf[1], js_dup(sp[-1])); BREAK;
+         CASE(OP_set_arg2): set_value(ctx, &arg_buf[2], js_dup(sp[-1])); BREAK;
+         CASE(OP_set_arg3): set_value(ctx, &arg_buf[3], js_dup(sp[-1])); BREAK;
+-        CASE(OP_get_var_ref0): *sp++ = js_dup(*var_ref_slot(var_refs[0])); BREAK;
+-        CASE(OP_get_var_ref1): *sp++ = js_dup(*var_ref_slot(var_refs[1])); BREAK;
+-        CASE(OP_get_var_ref2): *sp++ = js_dup(*var_ref_slot(var_refs[2])); BREAK;
+-        CASE(OP_get_var_ref3): *sp++ = js_dup(*var_ref_slot(var_refs[3])); BREAK;
+-        CASE(OP_put_var_ref0): set_value(ctx, var_ref_slot(var_refs[0]), *--sp); BREAK;
+-        CASE(OP_put_var_ref1): set_value(ctx, var_ref_slot(var_refs[1]), *--sp); BREAK;
+-        CASE(OP_put_var_ref2): set_value(ctx, var_ref_slot(var_refs[2]), *--sp); BREAK;
+-        CASE(OP_put_var_ref3): set_value(ctx, var_ref_slot(var_refs[3]), *--sp); BREAK;
+-        CASE(OP_set_var_ref0): set_value(ctx, var_ref_slot(var_refs[0]), js_dup(sp[-1])); BREAK;
+-        CASE(OP_set_var_ref1): set_value(ctx, var_ref_slot(var_refs[1]), js_dup(sp[-1])); BREAK;
+-        CASE(OP_set_var_ref2): set_value(ctx, var_ref_slot(var_refs[2]), js_dup(sp[-1])); BREAK;
+-        CASE(OP_set_var_ref3): set_value(ctx, var_ref_slot(var_refs[3]), js_dup(sp[-1])); BREAK;
++        CASE(OP_get_var_ref0): *sp++ = js_dup(*var_ref_slot(capture_ref(rt, var_refs[0]))); BREAK;
++        CASE(OP_get_var_ref1): *sp++ = js_dup(*var_ref_slot(capture_ref(rt, var_refs[1]))); BREAK;
++        CASE(OP_get_var_ref2): *sp++ = js_dup(*var_ref_slot(capture_ref(rt, var_refs[2]))); BREAK;
++        CASE(OP_get_var_ref3): *sp++ = js_dup(*var_ref_slot(capture_ref(rt, var_refs[3]))); BREAK;
++        CASE(OP_put_var_ref0): set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[0])), *--sp); BREAK;
++        CASE(OP_put_var_ref1): set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[1])), *--sp); BREAK;
++        CASE(OP_put_var_ref2): set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[2])), *--sp); BREAK;
++        CASE(OP_put_var_ref3): set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[3])), *--sp); BREAK;
++        CASE(OP_set_var_ref0): set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[0])), js_dup(sp[-1])); BREAK;
++        CASE(OP_set_var_ref1): set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[1])), js_dup(sp[-1])); BREAK;
++        CASE(OP_set_var_ref2): set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[2])), js_dup(sp[-1])); BREAK;
++        CASE(OP_set_var_ref3): set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[3])), js_dup(sp[-1])); BREAK;
+ 
+         CASE(OP_get_var_ref):
+             {
+@@ -19470,7 +19481,7 @@
+                 JSValue val;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                val = *var_ref_slot(var_refs[idx]);
++                val = *var_ref_slot(capture_ref(rt, var_refs[idx]));
+                 sp[0] = js_dup(val);
+                 sp++;
+             }
+@@ -19480,7 +19491,7 @@
+                 int idx;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                set_value(ctx, var_ref_slot(var_refs[idx]), sp[-1]);
++                set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[idx])), sp[-1]);
+                 sp--;
+             }
+             BREAK;
+@@ -19489,7 +19500,7 @@
+                 int idx;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                set_value(ctx, var_ref_slot(var_refs[idx]), js_dup(sp[-1]));
++                set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[idx])), js_dup(sp[-1]));
+             }
+             BREAK;
+         CASE(OP_get_var_ref_check):
+@@ -19498,7 +19509,7 @@
+                 JSValue val;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                val = *var_ref_slot(var_refs[idx]);
++                val = *var_ref_slot(capture_ref(rt, var_refs[idx]));
+                 if (unlikely(JS_IsUninitialized(val))) {
+                     JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
+                     goto exception;
+@@ -19512,11 +19523,11 @@
+                 int idx;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                if (unlikely(JS_IsUninitialized(*var_ref_slot(var_refs[idx])))) {
++                if (unlikely(JS_IsUninitialized(*var_ref_slot(capture_ref(rt, var_refs[idx]))))) {
+                     JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
+                     goto exception;
+                 }
+-                set_value(ctx, var_ref_slot(var_refs[idx]), sp[-1]);
++                set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[idx])), sp[-1]);
+                 sp--;
+             }
+             BREAK;
+@@ -19525,11 +19536,11 @@
+                 int idx;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                if (unlikely(!JS_IsUninitialized(*var_ref_slot(var_refs[idx])))) {
++                if (unlikely(!JS_IsUninitialized(*var_ref_slot(capture_ref(rt, var_refs[idx]))))) {
+                     JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
+                     goto exception;
+                 }
+-                set_value(ctx, var_ref_slot(var_refs[idx]), sp[-1]);
++                set_value(ctx, var_ref_slot(capture_ref(rt, var_refs[idx])), sp[-1]);
+                 sp--;
+             }
+             BREAK;
+@@ -19607,7 +19618,7 @@
+                 if (unlikely(JS_IsException(sp[-1])))
+                     goto exception;
+                 if (opcode == OP_make_var_ref_ref) {
+-                    var_ref = var_refs[idx];
++                    var_ref = capture_ref(rt, var_refs[idx]);
+                     JS_REF_COUNT(var_ref)++;
+                 } else {
+                     var_ref = get_var_ref(ctx, sf, idx, opcode == OP_make_arg_ref);
+@@ -31637,7 +31648,7 @@
+ 
+     if (!var_ref) {
+         JSObject *p = JS_VALUE_GET_OBJ(m->func_obj);
+-        var_ref = function_refs(p)[me->u.local.var_idx];
++        var_ref = capture_ref(ctx->rt, function_refs(p)[me->u.local.var_idx]);
+     }
+     if (var_ref)
+         return var_ref;
+@@ -32028,7 +32039,7 @@
+ {
+     JSFunctionBytecode *b;
+     int i;
+-    JSVarRef **var_refs;
++    JSCapture *var_refs;
+     JSValue func_obj, bfunc;
+     JSObject *p;
+ 
+@@ -32061,7 +32072,7 @@
+ 
+                 module_trace(ctx, "local %d: %p\n", i, (void *)var_ref);
+ 
+-                var_refs[i] = var_ref;
++                var_refs[i] = gc_id(&var_ref->header);
+             }
+         }
+     }
+@@ -32122,7 +32133,8 @@
+     int i;
+     JSImportEntry *mi;
+     JSModuleDef *m1;
+-    JSVarRef **var_refs, *var_ref;
++    JSCapture *var_refs;
++    JSVarRef *var_ref;
+     JSObject *p;
+     bool is_c_module;
+     JSValue ret_val;
+@@ -32230,7 +32242,7 @@
+                 val = JS_GetModuleNamespace(ctx, m1);
+                 if (JS_IsException(val))
+                     goto fail;
+-                set_value(ctx, &var_refs[mi->var_idx]->value, val);
++                set_value(ctx, &capture_ref(ctx->rt, var_refs[mi->var_idx])->value, val);
+ 
+                 module_trace(ctx, "namespace\n");
+ 
+@@ -32259,7 +32271,7 @@
+                         goto fail;
+                     }
+                     set_value(ctx, &var_ref->value, val);
+-                    var_refs[mi->var_idx] = var_ref;
++                    var_refs[mi->var_idx] = gc_id(&var_ref->header);
+ 
+                     module_trace(ctx, "namespace from\n");
+ 
+@@ -32277,7 +32289,7 @@
+                         goto fail;
+                     }
+                     JS_REF_COUNT(var_ref)++;
+-                    var_refs[mi->var_idx] = var_ref;
++                    var_refs[mi->var_idx] = gc_id(&var_ref->header);
+ 
+                     module_trace(ctx, "local export (var_ref=%p)\n", (void *)var_ref);
+                 }
+@@ -32290,7 +32302,7 @@
+         for(i = 0; i < m->export_entries_count; i++) {
+             JSExportEntry *me = &m->export_entries[i];
+             if (me->export_type == JS_EXPORT_TYPE_LOCAL) {
+-                var_ref = var_refs[me->u.local.var_idx];
++                var_ref = capture_ref(ctx->rt, var_refs[me->u.local.var_idx]);
+                 JS_REF_COUNT(var_ref)++;
+                 me->u.local.var_ref = var_ref;
+             }
+@@ -38900,7 +38912,7 @@
+ 
+ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
+                                        JSValueConst this_obj,
+-                                       JSVarRef **var_refs, JSStackFrame *sf)
++                                       JSCapture *var_refs, JSStackFrame *sf)
+ {
+     JSValue ret_val;
+     uint32_t tag;
+@@ -38948,7 +38960,7 @@
+     int err, eval_type;
+     JSValue fun_obj, ret_val;
+     JSStackFrame *sf;
+-    JSVarRef **var_refs;
++    JSCapture *var_refs;
+     JSFunctionBytecode *b;
+     JSFunctionDef *fd;
+     JSModuleDef *m;

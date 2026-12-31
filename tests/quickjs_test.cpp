@@ -334,6 +334,28 @@ void closure_storage() {
     JS_SetMemoryLimit(rt, 12u * 1024 * 1024);
     auto* ctx = JS_NewContext(rt);
     CHECK(ctx);
+    // An odd number of captures in a standalone allocation. Forward them
+    // through another closure, then read and update them after collection.
+    std::string wide = "(function(){";
+    for (int i = 0; i < 513; ++i)
+        wide += "let v" + std::to_string(i) + "=" + std::to_string(i) + ";";
+    wide += "return () => () => 0";
+    for (int i = 0; i < 513; ++i)
+        wide += " + ++v" + std::to_string(i);
+    wide += "})()";
+    auto outer = JS_Eval(ctx, wide.data(), wide.size(), "wide.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsFunction(ctx, outer));
+    JS_RunGC(rt);
+    auto inner = JS_Call(ctx, outer, JS_UNDEFINED, 0, nullptr);
+    CHECK(JS_IsFunction(ctx, inner));
+    JS_FreeValue(ctx, outer);
+    for (int step = 1; step <= 2; ++step) {
+        JS_RunGC(rt);
+        auto sum = JS_Call(ctx, inner, JS_UNDEFINED, 0, nullptr);
+        CHECK(JS_VALUE_GET_TAG(sum) == JS_TAG_INT && JS_VALUE_GET_INT(sum) == 513 * (256 + step));
+        JS_FreeValue(ctx, sum);
+    }
+    JS_FreeValue(ctx, inner);
     auto obj = JS_NewObject(ctx);
     const auto id = JS_GetClassID(obj);
     JSClassID actual = 0;
