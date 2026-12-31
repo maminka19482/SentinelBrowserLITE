@@ -5,6 +5,45 @@ fixtures recorded in each section; later code may supersede them. See the
 [current compatibility notes](compatibility.md) and [build instructions](../CONTRIBUTING.md)
 for the maintained overview.
 
+## Completed parser bodies, January 1, 2027
+
+Completed parser instruction buffers now store integer operands as reversible
+varints and share their allocation with the compact function descriptor. They
+return to the ordinary instruction representation before binding. Class methods,
+accessors, constructors and field initializers become compactable after their
+last parser edit. Cleanup reads compact instructions on the stack without a
+new allocation. Parser reads stop after a bytecode-buffer allocation failure,
+and failed buffers no longer accept additional atom references.
+
+These MSVC x64 Release compile-only comparisons use the same original input
+bytes and the allocator in script_bench. Figures are live backing allocations
+above the 175,320-byte runtime baseline, excluding the input string and native
+browser memory. Both large inputs still fail at the shipping 12 MiB heap limit;
+successful diagnostic comparisons use the existing 96 MiB limit.
+
+| Input | Bytes | Previous peak | Current peak | Previous retained | Current retained |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original Gemini classic bundle | 6,084,806 | 35,232,870 | 27,233,022 | 19,795,766 | 17,192,982 |
+| Original YouTube late bundle | 9,805,999 | 35,786,880 | 31,532,931 | 24,219,769 | 20,993,345 |
+
+Retained figures include allocator fragmentation, not just compiled instructions.
+The representation changes add encoding, copying and allocation work. They do
+not establish faster compilation or full-page rendering below 50,000,000 bytes.
+Shipping script-response and heap limits are unchanged.
+
+A fresh build passed all 100 native CTests and the five report tests. The new
+compiler regression checks class metadata, private brands, getters/setters,
+generators, late captures, source locations beyond one million columns, signed
+operands, source recovery, bytecode serialization and retry after allocation
+failure. The generated DOM bridge bytecode is byte-for-byte identical to the
+previous build. React, Vue, jQuery and Lodash replays passed, as did desktop smoke,
+modules, startup and cancellation checks. The lifecycle check first timed out
+waiting for a resume event while other builds were active, then passed in an
+isolated rerun; the initial intermittent failure remains unexplained.
+
+The overall original-homepage rendering and peak-memory requirement remains
+unmet. These are compiler measurements, not a browser acceptance result.
+
 ## Response text decoding, January 1, 2027
 
 HTML responses now become UTF-8 before DOM parsing, with BOM, HTTP charset and

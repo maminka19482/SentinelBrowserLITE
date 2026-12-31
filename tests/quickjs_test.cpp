@@ -6,6 +6,68 @@
 #include <string>
 
 namespace {
+void completed_class_bodies() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // Class methods become compactable at different times: accessors after
+    // their brand metadata, constructors after source capture, and initializers
+    // after all field and static-block patches have been applied.
+    std::string source = "/*" + std::string(1100000, 'x') + "*/(function(){"
+        "let checks=0;class Base{value(){return 2}}const all=[];";
+    for (int i = 0; i < 512; ++i) {
+        source += R"JS(all.push(class extends Base{
+            #v=late; static #n=1; static count;
+            static{this.count=this.#n}
+            #read(){return this.#v}
+            get value(){try{return this.#read()+super.value()}finally{checks++}}
+            set value(n){this.#v=n}
+            *items(){yield this.value}
+            bounds(){return [-2147483648,2147483647,0x80000000,0xffffffff]}
+        )JS";
+        if (i % 2) source += "constructor(n){super();this.value=n}";
+        source += "});";
+    }
+    source += R"JS(const late=40;let sum=0;for(const C of all){
+        const n=new C(40);n.value=40;
+        if(!C.toString().includes('#read') || n.bounds()[3]!==4294967295)throw Error('class body');
+        sum+=n.value+n.items().next().value+C.count;
+    }return sum+checks})())JS";
+    JSMemoryUsage before{}, after{};
+    JS_ComputeMemoryUsage(rt, &before);
+    for (auto extra : {65536, 262144, 524288}) {
+        JS_SetMemoryLimit(rt, before.malloc_size + extra);
+        auto code = JS_Eval(ctx, source.c_str(), source.size(), "classes.js",
+                            JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        CHECK(JS_IsException(code));
+        JS_SetMemoryLimit(rt, 0);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_RunGC(rt);
+        JS_ComputeMemoryUsage(rt, &after);
+        CHECK(after.js_func_count == before.js_func_count);
+        CHECK(after.atom_count == before.atom_count);
+    }
+    JS_SetMemoryLimit(rt, 12u * 1024 * 1024);
+    auto code = JS_Eval(ctx, source.c_str(), source.size(), "classes.js",
+                        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(code));
+    // Serialized code must contain ordinary executable instructions, never
+    // the temporary parser representation.
+    size_t length = 0;
+    auto* bytes = JS_WriteObject(ctx, &length, code, JS_WRITE_OBJ_BYTECODE);
+    CHECK(bytes && length);
+    JS_FreeValue(ctx, code);
+    code = JS_ReadObject(ctx, bytes, length, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, bytes);
+    CHECK(!JS_IsException(code));
+    auto result = JS_EvalFunction(ctx, code);
+    CHECK(JS_IsNumber(result) && JS_VALUE_GET_INT(result) == 44544);
+    JS_FreeValue(ctx, result);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void completed_definitions() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -1074,6 +1136,7 @@ void packed_positions() {
 }
 
 int main() {
+    completed_class_bodies();
     completed_definitions();
     discarded_compiler_tables();
     collector_regions();
