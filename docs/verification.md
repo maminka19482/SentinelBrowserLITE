@@ -5,6 +5,30 @@ fixtures recorded in each section; later code may supersede them. See the
 [current compatibility notes](compatibility.md) and [build instructions](../CONTRIBUTING.md)
 for the maintained overview.
 
+## Response text decoding, January 1, 2027
+
+HTML responses now become UTF-8 before DOM parsing, with BOM, HTTP charset and
+HTML meta declarations taking precedence in that order. Plain text and JSON
+navigation use BOM and HTTP metadata without HTML sniffing. The renderer receives
+an explicit UTF-8 encoding for normalized markup, so an obsolete meta declaration
+cannot decode it again. This change does not decode external scripts or CSS.
+
+The existing WHATWG encoding decoders now borrow their input and replay malformed
+sequences by rewinding a cursor. Bounded conversion counts output before reserving
+one buffer; a size failure preserves the input. Valid UTF-8 uses the original
+buffer. Native checks cover aliases, precedence, malformed input, legacy encodings,
+allocation bounds and Unicode selection after rendering. The desktop fixture
+checks Windows-1252 HTTP metadata against a conflicting UTF-8 meta declaration
+and a UTF-16BE BOM against conflicting HTTP and HTML metadata.
+
+A fresh MSVC x64 Release build passed all 100 native CTests and five report tests.
+Desktop encoding, smoke and modules checks passed. A live Google run with a fresh
+profile, a 1550 by 800 window, 25 ms samples, six seconds of settling and scrolling
+peaked at 43,913,216 bytes of whole-process working set. The screenshot displayed
+Unicode labels correctly, but Google still served the older search interface.
+This is not acceptance of the requested full modern front page. The overall
+YouTube, Google, Gemini and Twitch rendering and memory requirement remains unmet.
+
 ## CORS module downloads, December 31, 2026
 
 HTTP(S) module graphs can now load from a CDN when each cross-origin response

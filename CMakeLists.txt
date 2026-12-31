@@ -35,7 +35,7 @@ prepare_litehtml(lite ${rev} ${css_patches} conditions scrollmetrics registered_
     inline_styles selector_fidelity line_storage text_storage2 inline_storage descendant_layout flex_storage svg_descendants
     streamed_stylesheets snapshot_styles pending_images whitespace_runs style_cache scroll_overlays mixed_spaces
     candidate_index compact_declarations scroll_text raw_text borrow_stylesheets selector_branches raw_prefix sparse_styles
-    viewport_overflow stylesheet_sources shared_tokens)
+    viewport_overflow stylesheet_sources shared_tokens response_decoding)
 add_subdirectory("${lite}" litehtml-build EXCLUDE_FROM_ALL)
 # Page-defined CSS and HTML names must be released with their layout document.
 set_source_files_properties("${lite}/src/string_id.cpp" TARGET_DIRECTORY litehtml PROPERTIES HEADER_FILE_ONLY ON)
@@ -111,6 +111,11 @@ foreach(unit article navigation reader filter image http script file_actions doc
 endforeach()
 target_link_libraries(article PRIVATE gumbo)
 target_link_libraries(document PRIVATE gumbo)
+add_library(text_encoding STATIC src/text_encoding.cpp)
+target_link_libraries(text_encoding PUBLIC native PRIVATE litehtml)
+add_executable(text_encoding_test tests/text_encoding_test.cpp)
+target_link_libraries(text_encoding_test PRIVATE text_encoding document reader)
+add_test(NAME text_encoding COMMAND text_encoding_test)
 target_link_libraries(navigation PRIVATE ws2_32 normaliz)
 target_link_libraries(reader PRIVATE litehtml msimg32 navigation usp10 image)
 target_sources(reader PRIVATE src/svg_paint.cpp)
@@ -214,7 +219,7 @@ add_test(NAME video COMMAND video_test)
 set_tests_properties(video PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 
 add_executable(SentinelBrowserLITE WIN32 src/main.cpp src/browser.cpp src/web.cpp src/loader.cpp src/shell.cpp src/video.cpp src/heap.manifest)
-target_link_libraries(SentinelBrowserLITE PRIVATE reader article navigation filter image file_actions http script document
+target_link_libraries(SentinelBrowserLITE PRIVATE reader article navigation filter image file_actions http script document text_encoding
     comctl32 comdlg32 shell32 dwmapi mp4 mfuuid oleaut32)
 target_link_options(SentinelBrowserLITE PRIVATE /OPT:REF /OPT:ICF /STACK:8388608
     "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")
