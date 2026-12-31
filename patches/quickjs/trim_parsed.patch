@@ -1,0 +1,22 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -37440,7 +37440,8 @@
+    buffer is optional, so a failed shrink must leave no exception. */
+ static void trim_bytecode(JSContext *ctx, DynBuf *code)
+ {
+-    if (code->size && code->allocated_size - code->size >= 16384) {
++    if (code->size && code->allocated_size >= JS_ARENA_MAX_SMALL_SIZE &&
++        code->allocated_size - code->size >= 64) {
+         uint8_t *smaller = js_realloc_rt(ctx->rt, code->buf, code->size);
+         if (smaller) {
+             code->buf = smaller;
+@@ -38504,6 +38505,9 @@
+             }
+         }
+     }
++    /* The enclosing script can still have thousands of sibling functions
++       to parse before the variable resolution pass visits this one. */
++    trim_bytecode(ctx, &fd->byte_code);
+     return 0;
+  fail:
+     s->cur_func = fd->parent;

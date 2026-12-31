@@ -108,7 +108,16 @@ int wmain(int argc, wchar_t** argv) try {
         if (!compiler_memory("ordinary", "function run(x,n){" + body + "return x;}") ||
             !compiler_memory("finally", "function run(x,n){try{" + body + "}finally{x++}return x;}") ||
             !compiler_memory("iterator", "function run(x,ns){for(const n of ns){" + body + "}return x;}")) return 1;
-        return 0;
+        // Sibling bodies stay live together until the enclosing function
+        // finishes parsing. Vary the sizes across buffer growth boundaries.
+        std::string siblings = "(function bundle(n){return [";
+        for (unsigned i = 0; i < 2500; ++i) {
+            siblings += "function(x){";
+            siblings.append(body, 0, 5 * (24 + i % 48));
+            siblings += "return x},";
+        }
+        siblings += "]})";
+        return compiler_memory("siblings", siblings) ? 0 : 1;
     }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--compile-file") {
         // Compare the ordinary heap with a diagnostic ceiling in an isolated
