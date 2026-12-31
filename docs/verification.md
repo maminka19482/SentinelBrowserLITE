@@ -5,6 +5,69 @@ fixtures recorded in each section; later code may supersede them. See the
 [current compatibility notes](compatibility.md) and [build instructions](../CONTRIBUTING.md)
 for the maintained overview.
 
+## Compiler descriptor storage, December 31, 2026
+
+Completed QuickJS function definitions now retain their tree links and pack
+their other fields until binding visits them. Restoration preserves the whole
+descriptor, including inline scopes. Class definitions still held by the parser
+and diagnostic bytecode dumps keep the ordinary representation. Destruction
+can restore a descriptor on the stack without allocating, including after OOM.
+The change has no hostname checks and does not alter executable bytecode,
+source text, network response limits or the shipping 12 MiB JavaScript limit.
+
+The following MSVC x64 Release compile-only comparisons use the same input
+bytes before and after the change. Peak figures are additional live backing
+allocations above an isolated QuickJS runtime baseline of 175,320 bytes,
+measured with the allocator in `script_bench`; they exclude the input string
+and Windows overhead. They are not process working-set measurements.
+
+| Input | Bytes | Peak before | Peak after | Retained after compilation, both versions |
+| --- | ---: | ---: | ---: | ---: |
+| Generated 16,000 sibling functions with a forward capture | 516,946 | 9,427,883 | 4,911,717 | 2,277,865 |
+| Saved original homepage `late,app` bundle | 9,805,999 | 47,314,254 | 35,786,880 | 24,219,769 |
+
+The large bundle comparison uses the existing 96 MiB diagnostic compiler
+ceiling. It still fails under the shipping 12 MiB ceiling. The reduction is
+24.4% for this compiler workload; it does not establish a comparable decrease
+in browser RAM or successful homepage rendering. In these single timing
+samples, compilation took about 577 ms before and 671 ms after; compacting
+descriptors adds CPU and allocation work.
+
+A fresh build passed all 98 native CTests and the five Python load-report
+tests. The additional compiler regression executes the generated sibling
+script within 8 MiB, verifies OOM cleanup and retry, and exercises eval, nested
+captures, argument scopes, generators, async functions and private class
+fields. The updated compiler test passed after adding the mixed-syntax case.
+React, Vue, jQuery and Lodash framework replays passed, along with desktop
+smoke, interaction, startup, cancellation and lifecycle checks.
+
+The same Release browser was checked against all four requested homepages
+with a fresh profile per site, a 1550 by 800 window, 25 ms sampling, a 6-second
+settle and scrolling. The counter is the Windows whole-process peak working
+set, including loading. Screenshots were inspected independently of the
+memory threshold.
+
+| Page | Peak process working set, bytes | Visible result |
+| --- | ---: | --- |
+| YouTube | 50,884,608 | Placeholder grid |
+| Google | 43,716,608 | Older search form with encoding defects; full modern interface unverified |
+| Gemini | 50,147,328 | Blank page |
+| Twitch | 60,092,416 | Placeholders and a script runtime-error banner |
+
+The requested full original interfaces below 50,000,000 bytes remain unmet.
+The Google memory-only exit status is not a rendering acceptance result.
+Local screenshots and samples are in the worktree's `build-memory/live-*`
+directories. These live samples are observations, not controlled memory
+comparisons with earlier live content.
+
+```powershell
+.\build.cmd script_bench framework_bench
+.\build-release\script_bench.exe --compiler-memory
+.\build-release\script_bench.exe --compile-file PATH_TO_SAVED_BUNDLE
+.\build-release\framework_bench.exe PATH_TO_FRAMEWORK_FIXTURES
+pwsh -NoProfile -File tests/load-profile.ps1 -Exe build-release/SentinelBrowserLITE.exe -Url https://www.youtube.com/ -Output build-release/live-youtube -LimitMB 50 -SettleMs 6000 -Scroll
+```
+
 ## Initial GitHub preview, December 31, 2026
 
 A fresh MSVC x64 Release build with `SBL_TRACE_LOAD=OFF` passed the native

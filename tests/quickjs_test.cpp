@@ -6,6 +6,75 @@
 #include <string>
 
 namespace {
+void completed_definitions() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // Many siblings keep completed definitions alive until the forward
+    // declaration is available. This used to need over 9 MiB to compile.
+    std::string source = "(function(){const f=[";
+    for (int i = 0; i < 16000; ++i)
+        source += "function(a){return late+a+" + std::to_string(i) + "},";
+    source += "];var late=40;return f[15999](2)})()";
+    JSMemoryUsage before{}, after{};
+    JS_ComputeMemoryUsage(rt, &before);
+    // OOM must release packed descriptors without allocating a decoder.
+    for (auto extra : {262144, 1048576, 2097152}) {
+        JS_SetMemoryLimit(rt, before.malloc_size + extra);
+        auto failed = JS_Eval(ctx, source.c_str(), source.size(), "siblings.js",
+                              JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        CHECK(JS_IsException(failed));
+        JS_SetMemoryLimit(rt, 0);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_RunGC(rt);
+        JS_ComputeMemoryUsage(rt, &after);
+        CHECK(after.js_func_count == before.js_func_count);
+        CHECK(after.atom_count == before.atom_count);
+    }
+    JS_SetMemoryLimit(rt, 8u * 1024 * 1024);
+    auto code = JS_Eval(ctx, source.c_str(), source.size(), "siblings.js",
+                        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(code));
+    auto result = JS_EvalFunction(ctx, code);
+    CHECK(JS_IsNumber(result) && JS_VALUE_GET_INT(result) == 16041);
+    JS_FreeValue(ctx, result);
+    // Exercise fields that are sparse in simple sibling functions: eval,
+    // argument scopes, nested captures, generators and private class names.
+    std::string mixed = R"JS((function(){
+        const late=40; let finalized=0;
+        const make=(a=2,...rest)=>{let x=a;{const y=rest[0]??0;return ()=>late+x+y}};
+        function direct(a){return eval('late+a')}
+        function* sequence(a){try{yield late+a;return 'done'}finally{finalized++}}
+        class Base{value(){return 2}}
+        class Child extends Base{
+            #x=late; static #n=1; static offset;
+            static{this.offset=this.#n+1}
+            value(){return this.#x+super.value()}
+            capture(){return ()=>this.#x}
+        }
+        async function later(a){return await Promise.resolve(late+a)}
+        globalThis.descriptorAsync=false;
+        later(2).then(value=>descriptorAsync=value===42);
+        const iterator=sequence(2), child=new Child;
+        return make(1,1)()===42 && direct(2)===42 && iterator.next().value===42 &&
+            iterator.next().value==='done' && finalized===1 && child.value()===42 &&
+            child.capture()()===40 && Child.offset===2 &&
+            make.toString().includes('...rest') && sequence.toString().includes('finally');
+    })())JS";
+    mixed += "/*" + std::string(70000, 'x') + "*/";
+    result = JS_Eval(ctx, mixed.c_str(), mixed.size(), "mixed.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+    JS_FreeValue(ctx, result);
+    JSContext* job = nullptr;
+    while (JS_IsJobPending(rt)) CHECK(JS_ExecutePendingJob(rt, &job) > 0);
+    result = JS_Eval(ctx, "descriptorAsync", 15, "async.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+    JS_FreeValue(ctx, result);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void discarded_compiler_tables() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -1005,6 +1074,7 @@ void packed_positions() {
 }
 
 int main() {
+    completed_definitions();
     discarded_compiler_tables();
     collector_regions();
     compiler_recovery();
