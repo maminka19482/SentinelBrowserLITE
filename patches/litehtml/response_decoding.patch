@@ -1,0 +1,437 @@
+--- a/include/litehtml/encodings.h
++++ b/include/litehtml/encodings.h
+@@ -2,6 +2,7 @@
+ #define LITEHTML_ENCODINGS_H
+ 
+ #include <string>
++#include <string_view>
+ namespace litehtml
+ {
+ 
+@@ -87,16 +88,18 @@
+         }
+     };
+ 
+-    bool     is_valid_utf8(const std::string& input);
+-    encoding bom_sniff(const std::string& str);
++    bool     is_valid_utf8(std::string_view input);
++    encoding bom_sniff(std::string_view str);
+     void     encoding_sniffing_algorithm(const std::string& str, encoding& charset, confidence& certainty);
+     void     encoding_sniffing_algorithm(estring& str);
+ 
+     encoding get_encoding(std::string label);
+     encoding extract_encoding_from_meta_element(std::string str);
+ 
+-    void        decode(std::string input, encoding coding, std::string& output);
+-    std::string decode(std::string input, encoding coding);
++    void        decode(std::string_view input, encoding coding, std::string& output);
++    std::string decode(std::string_view input, encoding coding);
++    // Transactional bounded conversion. Neither failure nor decoder replay modifies input.
++    bool decode(std::string_view input, encoding coding, std::string& output, size_t max_bytes);
+ 
+ } // namespace litehtml
+ 
+--- a/src/encodings.cpp
++++ b/src/encodings.cpp
+@@ -4,6 +4,7 @@
+ #include "encodings.h"
+ #include <cassert>
+ #include <utility>
++#include <limits>
+ 
+ #define out
+ #define inout
+@@ -61,15 +62,15 @@
+             result_codepoint
+         };
+ 
+-        result process_a_queue(std::string& input, std::string& output, error_mode mode);
+-        result process_an_item(std::string& input, int& input_index, std::string& output, error_mode mode);
+-
+-        // NOTE: input can be modified by GB18030, ISO-2022-JP and UTF-16 decoders (search for "input.insert")
+-        virtual result handler(inout std::string& input, inout int& index, out int ch[2]) = 0;
++        result process_a_queue(std::string_view input, std::string& output, error_mode mode);
++        result process_an_item(std::string_view input, int& input_index, std::string& output, error_mode mode);
++
++        // Replay consumed bytes by rewinding the view index; never copy or grow the source.
++        virtual result handler(inout std::string_view input, inout int& index, out int ch[2]) = 0;
+     };
+ 
+     // https://encoding.spec.whatwg.org/#concept-encoding-run
+-    decoder::result decoder::process_a_queue(std::string& input, std::string& output, error_mode mode)
++    decoder::result decoder::process_a_queue(std::string_view input, std::string& output, error_mode mode)
+     {
+         int index = 0;
+         while(true)
+@@ -85,9 +86,9 @@
+ 
+     // https://encoding.spec.whatwg.org/#concept-encoding-process
+     // ioQueue is represented by the pair {input, index}, index points to the head of the queue.
+-    // Some decoders may modify input (so they're not just incrementing the index).
++    // Some decoders replay consumed bytes by rewinding the index.
+     // "item" is the current input byte, input[index].
+-    decoder::result decoder::process_an_item(std::string& input, int& index, std::string& output, error_mode mode)
++    decoder::result decoder::process_an_item(std::string_view input, int& index, std::string& output, error_mode mode)
+     {
+         // 1. Assert: if encoderDecoder is an encoder instance, mode is not "replacement".
+ 
+@@ -144,7 +145,7 @@
+     }
+ 
+     // https://encoding.spec.whatwg.org/#bom-sniff
+-    encoding bom_sniff(const std::string& str)
++    encoding bom_sniff(std::string_view str)
+     {
+         if(str.substr(0, 3) == "\xEF\xBB\xBF")
+         {
+@@ -164,7 +165,7 @@
+     decoder::ptr get_decoder(encoding _encoding);
+ 
+     // Returns true if the utf-8 decoder would decode input without errors, i.e. into an identical string.
+-    bool is_valid_utf8(const std::string& input)
++    bool is_valid_utf8(const std::string_view input)
+     {
+         const auto* p   = reinterpret_cast<const unsigned char*>(input.data());
+         const auto* end = p + input.size();
+@@ -221,8 +222,8 @@
+     }
+ 
+     // https://encoding.spec.whatwg.org/#decode
+-    // input is copied because it can be modified by GB18030, ISO-2022-JP and UTF-16 decoders
+-    void decode(std::string input, encoding _encoding, std::string& output)
++    // Decoders borrow immutable input and replay bytes through their cursor.
++    void decode(std::string_view input, encoding _encoding, std::string& output)
+     {
+         // 1.
+         encoding bom_encoding = bom_sniff(input);
+@@ -232,12 +233,12 @@
+         {
+             _encoding = bom_encoding;
+             int len   = (_encoding == encoding::utf_8 ? 3 : 2);
+-            input.erase(0, len); // remove BOM
++            input.remove_prefix(len); // remove BOM
+         }
+ 
+         if(_encoding == encoding::utf_8 && is_valid_utf8(input))
+         {
+-            if(output.empty()) output = std::move(input);
++            if(output.empty()) output.assign(input);
+             else output += input;
+             return;
+         }
+@@ -247,11 +248,49 @@
+         decoder->process_a_queue(input, output, error_mode::replacement);
+     }
+ 
+-    std::string decode(std::string input, encoding encoding)
++    std::string decode(std::string_view input, encoding encoding)
+     {
+         std::string output;
+         decode(std::move(input), encoding, output);
+         return output;
++    }
++
++    // Count before allocating output. The second pass writes into one reserved
++    // buffer; malformed multi-byte input cannot expand an intermediate queue.
++    bool decode(std::string_view input, encoding coding, std::string& output, size_t max_bytes)
++    {
++        if(input.size() > size_t(std::numeric_limits<int>::max()) || coding == encoding::null) return false;
++        const auto bom = bom_sniff(input);
++        if(bom != encoding::null)
++        {
++            coding = bom;
++            input.remove_prefix(bom == encoding::utf_8 ? 3 : 2);
++        }
++        auto decoder = get_decoder(coding);
++        size_t bytes = 0;
++        int index = 0;
++        for(;;)
++        {
++            int points[2] = {};
++            const auto result = decoder->handler(input,index,points);
++            if(result == decoder::result_finished) break;
++            if(result == decoder::result_continue) continue;
++            if(result == decoder::result_error) points[0] = 0xFFFD;
++            for(int i = 0; i < 2; ++i)
++            {
++                if(i && !points[i]) break;
++                const auto cp = points[i];
++                const size_t length = cp <= 0x7F ? 1 : cp <= 0x7FF ? 2 : cp <= 0xFFFF ? 3 : 4;
++                if(length > max_bytes - bytes) return false;
++                bytes += length;
++            }
++        }
++        std::string decoded;
++        decoded.reserve(bytes);
++        decoder = get_decoder(coding);
++        decoder->process_a_queue(input,decoded,error_mode::replacement);
++        output.swap(decoded);
++        return true;
+     }
+ 
+     /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+@@ -265,11 +304,11 @@
+         int m_lower_boundary = 0x80;
+         int m_upper_boundary = 0xBF;
+ 
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+     };
+ 
+     // https://encoding.spec.whatwg.org/#utf-8-decoder
+-    decoder::result utf_8_decoder::handler(inout std::string& input, inout int& index, out int ch[2])
++    decoder::result utf_8_decoder::handler(inout std::string_view input, inout int& index, out int ch[2])
+     {
+         int b =
+             index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read byte from input
+@@ -389,7 +428,7 @@
+             m_index = m_indexes[static_cast<int>(_encoding) - static_cast<int>(encoding::ibm866)];
+         }
+ 
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+ 
+         static int* m_indexes[static_cast<int>(encoding::x_mac_cyrillic) - static_cast<int>(encoding::ibm866) + 1];
+ 
+@@ -660,7 +699,7 @@
+     };
+ 
+     // https://encoding.spec.whatwg.org/#single-byte-decoder
+-    decoder::result single_byte_decoder::handler(std::string& input, int& index, int ch[2])
++    decoder::result single_byte_decoder::handler(std::string_view input, int& index, int ch[2])
+     {
+         int b = index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read input byte
+ 
+@@ -699,7 +738,7 @@
+         int m_second = 0;
+         int m_third  = 0;
+ 
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+ 
+         static int ranges_code_point(int pointer);
+ 
+@@ -2452,7 +2491,7 @@
+     }
+ 
+     // https://encoding.spec.whatwg.org/#gb18030-decoder
+-    decoder::result gb18030_decoder::handler(std::string& input, int& index, int ch[2])
++    decoder::result gb18030_decoder::handler(std::string_view input, int& index, int ch[2])
+     {
+         int b = index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read input byte
+ 
+@@ -2478,7 +2517,7 @@
+             if(b < 0x30 || b > 0x39)
+             {
+                 // 1. Restore « gb18030 second, gb18030 third, byte » to ioQueue.
+-                input.insert(index, {static_cast<char>(m_second), static_cast<char>(m_third), static_cast<char>(b)});
++                index -= 3;
+ 
+                 // 2. Set gb18030 first, gb18030 second, and gb18030 third to 0x00.
+                 m_first  = 0;
+@@ -2520,7 +2559,7 @@
+             }
+ 
+             // Restore « gb18030 second, byte » to ioQueue
+-            input.insert(index, {static_cast<char>(m_second), static_cast<char>(b)});
++            index -= 2;
+             m_first  = 0;
+             m_second = 0;
+             return result_error;
+@@ -2601,7 +2640,7 @@
+     {
+         int m_lead = 0;
+ 
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+ 
+         static int m_index[19782];
+     };
+@@ -4023,7 +4062,7 @@
+         35072,  26882,  31104,  153687, 31133,  162617, 31036,  31145,  28202,  160038, 16040,  31174,  168205, 31188};
+ 
+     // https://encoding.spec.whatwg.org/#big5-decoder
+-    decoder::result big5_decoder::handler(inout std::string& input, inout int& index, out int ch[2])
++    decoder::result big5_decoder::handler(inout std::string_view input, inout int& index, out int ch[2])
+     {
+         int b = index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read input byte
+ 
+@@ -5391,11 +5430,11 @@
+         int  m_lead    = 0;
+         bool m_jis0212 = false;
+ 
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+     };
+ 
+     // https://encoding.spec.whatwg.org/#euc-jp-decoder
+-    decoder::result euc_jp_decoder::handler(inout std::string& input, inout int& index, out int ch[2])
++    decoder::result euc_jp_decoder::handler(inout std::string_view input, inout int& index, out int ch[2])
+     {
+         int b = index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read input byte
+ 
+@@ -5505,11 +5544,11 @@
+         state m_output_state = ASCII;
+         bool  m_output       = false;
+ 
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+     };
+ 
+     // https://encoding.spec.whatwg.org/#iso-2022-jp-decoder
+-    decoder::result iso_2022_jp_decoder::handler(inout std::string& input, inout int& index, out int ch[2])
++    decoder::result iso_2022_jp_decoder::handler(inout std::string_view input, inout int& index, out int ch[2])
+     {
+         int b = index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read input byte
+ 
+@@ -5669,7 +5708,7 @@
+                     state = LEAD_BYTE;
+                 }
+                 // 7.
+-                if(m_state)
++                if(state)
+                 {
+                     m_state = m_output_state = state;
+                     bool output              = m_output;
+@@ -5680,10 +5719,10 @@
+                 // ioQueue.
+                 if(b == EOF)
+                 {
+-                    input.insert(index, 1, static_cast<char>(lead));
++                    --index;
+                 } else
+                 {
+-                    input.insert(index, {static_cast<char>(lead), static_cast<char>(b)});
++                    index -= 2;
+                 }
+                 // 9.
+                 m_output = false;
+@@ -5705,11 +5744,11 @@
+     {
+         int m_lead = 0;
+ 
+-        decoder::result handler(std::string& input, int& index, int ch[2]) override;
++        decoder::result handler(std::string_view input, int& index, int ch[2]) override;
+     };
+ 
+     // https://encoding.spec.whatwg.org/#shift_jis-decoder
+-    decoder::result shift_jis_decoder::handler(inout std::string& input, inout int& index, out int ch[2])
++    decoder::result shift_jis_decoder::handler(inout std::string_view input, inout int& index, out int ch[2])
+     {
+         int b = index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read input byte
+ 
+@@ -5801,7 +5840,7 @@
+     {
+         int m_lead = 0;
+ 
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+ 
+         static int m_index[23940];
+     };
+@@ -7307,7 +7346,7 @@
+         null,  null,  null,  null};
+ 
+     // https://encoding.spec.whatwg.org/#euc-kr-decoder
+-    decoder::result euc_kr_decoder::handler(inout std::string& input, inout int& index, out int ch[2])
++    decoder::result euc_kr_decoder::handler(inout std::string_view input, inout int& index, out int ch[2])
+     {
+         int b = index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read input byte
+ 
+@@ -7381,11 +7420,11 @@
+     {
+         bool error_returned = false;
+ 
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+     };
+ 
+     // https://encoding.spec.whatwg.org/#replacement-decoder
+-    decoder::result replacement_decoder::handler(inout std::string& input, inout int& index, int[2])
++    decoder::result replacement_decoder::handler(inout std::string_view input, inout int& index, int[2])
+     {
+         // 1. If byte is end-of-queue, return finished.
+         if(index == static_cast<int>(input.size()))
+@@ -7417,11 +7456,11 @@
+         {
+         }
+ 
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+     };
+ 
+     // https://encoding.spec.whatwg.org/#shared-utf-16-decoder
+-    decoder::result utf_16_decoder::handler(inout std::string& input, inout int& index, out int ch[2])
++    decoder::result utf_16_decoder::handler(inout std::string_view input, inout int& index, out int ch[2])
+     {
+         int b = index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read input byte
+ 
+@@ -7465,16 +7504,8 @@
+                 return result_codepoint;
+             }
+ 
+-            // 2,3.
+-            char b1 = static_cast<char>(code_unit >> 8);
+-            char b2 = static_cast<char>(code_unit & 0xFF);
+-
+-            // 4. Let bytes be two bytes whose values are byte1 and byte2, if is UTF-16BE decoder is true, and byte2 and
+-            // byte1 otherwise.
+-            std::string bytes = m_utf_16be ? std::string{b1, b2} : std::string{b2, b1};
+-
+-            // 5. Restore bytes to ioQueue and return error.
+-            input.insert(index, bytes);
++            // Restore the two bytes of this non-low-surrogate code unit.
++            index -= 2;
+             return result_error;
+         }
+ 
+@@ -7500,11 +7531,11 @@
+ 
+     struct x_user_defined_decoder final : decoder
+     {
+-        result handler(std::string& input, int& index, int ch[2]) override;
++        result handler(std::string_view input, int& index, int ch[2]) override;
+     };
+ 
+     // https://encoding.spec.whatwg.org/#x-user-defined-decoder
+-    decoder::result x_user_defined_decoder::handler(inout std::string& input, inout int& index, out int ch[2])
++    decoder::result x_user_defined_decoder::handler(inout std::string_view input, inout int& index, out int ch[2])
+     {
+         int b = index == static_cast<int>(input.size()) ? EOF : static_cast<byte>(input[index++]); // read input byte
+ 
+@@ -8048,6 +8079,7 @@
+         } else // A..Z or anything else
+         {
+             value += static_cast<char>(lowcase(str[index]));
++            increment(index, str);
+         }
+ 
+         // 11.
+--- a/include/litehtml/document.h
++++ b/include/litehtml/document.h
+@@ -358,7 +358,8 @@
+         // Parse synchronously from a caller-owned buffer. No reference survives the call.
+         static document::ptr createFromBytes(const std::string& bytes, document_container* container,
+                                              const std::string& master_styles = litehtml::master_css,
+-                                             const std::string& user_styles   = {});
++                                             const std::string& user_styles   = {},
++                                             encoding initial = encoding::null);
+ 
+         // see doc/document_createFromString.txt
+         static document::ptr createFromString(estring str, document_container* container,
+--- a/src/document.cpp
++++ b/src/document.cpp
+@@ -172,11 +172,11 @@
+     }
+ 
+     document::ptr document::createFromBytes(const std::string& bytes, document_container* container,
+-                                            const std::string& master_styles, const std::string& user_styles)
++                                            const std::string& master_styles, const std::string& user_styles, encoding initial)
+     {
+         auto doc = std::make_shared<document>(container);
+         sbl::load_profile::mark("parse_start", bytes.size());
+-        auto root = doc->parse_html(bytes, encoding::null, confidence::certain);
++        auto root = doc->parse_html(bytes, initial, confidence::certain);
+         sbl::load_profile::mark("parser_released");
+         doc->finalize_from_external_root(root, master_styles, user_styles);
+         return doc;

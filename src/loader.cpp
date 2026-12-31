@@ -4,6 +4,7 @@
 #include "image.h"
 #include "mp4.h"
 #include "script.h"
+#include "text_encoding.h"
 #include <algorithm>
 #include <cmath>
 #include <objbase.h>
@@ -212,11 +213,16 @@ void Loader::execute(Result& result) {
     const auto type = media_type(reply);
     if (job.kind == Kind::Page) {
         const auto end = std::chrono::steady_clock::now();
-        if (type == L"text/plain" || type == L"application/json") reply.body = plain_text(reply.body);
-        else if (!type.empty() && type != L"text/html" && type != L"application/xhtml+xml") {
+        const bool plain = type == L"text/plain" || type == L"application/json";
+        if (!plain && !type.empty() && type != L"text/html" && type != L"application/xhtml+xml") {
             reply.error = L"This file type cannot be displayed as a web page.";
             return;
         }
+        if (!decode_response_text(reply.body,reply.type,document_limit,!plain)) {
+            reply.error = L"The decoded page exceeds the browser's size limit.";
+            return;
+        }
+        if (plain) reply.body = plain_text(reply.body);
         const load_profile::Span duration("parse_page");
         result.document = parse_document(reply.body,load.stop.get_token());
         result.document.navigation_start = load.started;
@@ -255,7 +261,7 @@ void Loader::execute(Result& result) {
             duration.size(result.image.pixels.size());
         }
     } else if (job.kind == Kind::Frame && type == L"text/html" && same_web_origin(job.origin, reply.url)) {
-        result.document.markup = article(reply.body);
+        if (decode_response_text(reply.body,reply.type,limit(job.kind))) result.document.markup = article(reply.body);
     }
     std::string{}.swap(reply.body);
 }

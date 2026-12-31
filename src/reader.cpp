@@ -3214,7 +3214,8 @@ img { max-width: 100%; }
         static const std::string defaults_css = std::string(litehtml::master_css) +
             "\nmain,details{display:block}details>summary:first-of-type{display:list-item;cursor:pointer;list-style:inside disc}";
         doc = litehtml::document::createFromBytes(markup, &container, defaults_css,
-                                                   markup.find("<video") == markup.npos ? "svg[hidden]{display:none}" : video_style);
+                                                   markup.find("<video") == markup.npos ? "svg[hidden]{display:none}" : video_style,
+                                                   litehtml::encoding::utf_8);
         if(!doc)
         {
             container.attach(nullptr);

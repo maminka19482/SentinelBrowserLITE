@@ -39,7 +39,26 @@ function Start-TestSite {
                 $type = 'text/html; charset=utf-8'
                 $status = '200 OK'
                 $extra = ''
+                $wireEncoding = $null
+                $wireBom = $false
                 $html = switch ($url) {
+                    '/encoding-http' {
+                        $type='text/html; charset=ISO-8859-1'
+                        $wireEncoding=[Text.Encoding]::GetEncoding(1252)
+                        @'
+<!doctype html><meta charset=utf-8><title>Waiting</title><p id=text>Menü € “tea”</p>
+<script>window.onload=()=>document.title=document.getElementById('text').textContent === 'Men\u00fc \u20ac \u201ctea\u201d' ? 'HTTP encoding passed' : 'FAILED: HTTP encoding';</script>
+'@
+                    }
+                    '/encoding-bom' {
+                        $type='text/html; charset=ISO-8859-1'
+                        $wireEncoding=[Text.Encoding]::BigEndianUnicode
+                        $wireBom=$true
+                        @'
+<!doctype html><meta charset=windows-1252><title>Waiting</title><p id=text>日本 € 😀</p>
+<script>window.onload=()=>document.title=document.getElementById('text').textContent === '\u65e5\u672c \u20ac \ud83d\ude00' ? 'BOM encoding passed' : 'FAILED: BOM encoding';</script>
+'@
+                    }
                     '/cors-seed' { $extra="Set-Cookie: module=secret; Path=/`r`n"; '<title>CORS seeded</title>' }
                     { $_ -match '^/module-cors\?port=\d+$' } {
                         $port = $url.Split('=')[-1]
@@ -774,6 +793,10 @@ if (location.hash) document.title = 'Redirected ' + location.hash;</script>
                     default  { $story }
                 }
                 $bytes = [Text.Encoding]::UTF8.GetBytes($html)
+                if ($wireEncoding) {
+                    $bytes = $wireEncoding.GetBytes($html)
+                    if ($wireBom) { $bytes = [byte[]]($wireEncoding.GetPreamble() + $bytes) }
+                }
                 if ($url -eq '/clips/sample.mp4' -and $cookie -eq 'media=ok') { $bytes = [IO.File]::ReadAllBytes($clipPath) }
                 if ($url -in '/pixel.png','/article/icon.png','/theme/icon.png','/theme/small.png','/shared.png','/last.png','/over.png') {
                     $bytes = [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
