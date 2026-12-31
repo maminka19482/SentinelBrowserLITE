@@ -1,5 +1,38 @@
 # Native browser verification
 
+## YouTube on 31 December 2026
+
+Windows x64 Release at `f8cf77d` passed all 98 native tests serially and all 13 desktop scripts, including `web-api`. The live YouTube requirement remains unmet. Each fresh process stopped at loading placeholders. No search submission, result navigation, playback or player controls were verified. A local MP4 test cannot establish YouTube playback.
+
+| Live page | Peak process working set in bytes | Visible result |
+| --- | ---: | --- |
+| Search for NASA space station | 48,705,536 | Empty results area |
+| Me at the zoo | 51,142,656 | Placeholder rows |
+| Home | 51,085,312 | Placeholder grid |
+
+Run these from the repository root. Each run writes screenshots and samples. Inspect the captures even when the memory check passes. The threshold is strictly below 50,000,000 bytes across the whole interaction.
+
+```powershell
+$exe = 'build-smooth/SentinelBrowserLITE.exe'
+foreach ($path in 'watch?v=jNQXAC9IVRw','results?search_query=NASA+space+station','') {
+    pwsh -NoProfile -File tests/load-profile.ps1 -Exe $exe -Url "https://www.youtube.com/$path" -Output build-smooth/youtube-checks -LimitMB 50 -SettleMs 6000 -Scroll
+}
+```
+
+### Compiler diagnostics
+
+For a locally saved script, run `build-smooth/script_bench.exe --compile-file FILE`. This compiles without executing, using a fresh runtime. A failure under 12 MiB triggers a diagnostic retry under 96 MiB and still returns a failing exit code. The deltas below exclude the input file and runtime baseline. All three samples exceed the browser's 1 MiB external script limit.
+
+| Saved watch script | Input bytes | Peak heap delta in bytes | Retained heap delta in bytes | Fits 12 MiB alone |
+| --- | ---: | ---: | ---: | --- |
+| app.js | 1,258,673 | 9,954,330 | 4,843,520 | Yes |
+| player.js | 3,435,949 | 25,762,032 | 11,643,860 | No |
+| late.js | 9,805,979 | 56,493,984 | 27,642,694 | No |
+
+A separate local instrumented replay loaded the saved watch scripts with a 184 MiB heap ceiling, 12-second deadline, 2 MiB stack, relayout and 45 ticks. Across three runs per revision the median peak working set fell from 222.17 MB before the QuickJS optimizations to 207.23 MB at `f8cf77d`. Median final QuickJS allocations fell from 138,309,319 to 122,285,606 bytes. The replay retained 5,196,633 bytes of instructions and produced a layout height of 3,893 in both cases. These observations depend on a local capture and diagnostic executable outside the repository. The shipping limits were unchanged.
+
+## Earlier release checks
+
 The Windows x64 Release build passed 15 native tests and 12 desktop scripts on 23 December 2026. The live-site checks below cover a smaller set of interactions. A responsive window alone cannot establish a benchmark result.
 
 The tested `SentinelBrowserLITE.exe` is 4,555,264 bytes. Its SHA-256 is `A15B9C1A227CB026178D1C9CA2C747DF1AC378D5CAD37C630A4E9315ECCFF604`. Run `Get-FileHash .\SentinelBrowserLITE.exe` in the extracted folder to compare your copy. Rebuilding can change the hash.
@@ -17,7 +50,7 @@ cmake --install $env:SBL_BUILD_DIR --prefix $stage
 if ($LASTEXITCODE) { throw 'Installation failed' }
 $exe = (Resolve-Path (Join-Path $stage 'SentinelBrowserLITE.exe')).Path
 foreach ($test in 'modules','startup','site-data','controls','smoke','interaction','blocking',
-                  'lifecycle','cancellation','export','video','video-print') {
+                  'lifecycle','cancellation','export','video','video-print','web-api') {
     pwsh -NoProfile -File ".\tests\$test.ps1" -Exe $exe
     if ($LASTEXITCODE) { throw "$test failed" }
 }
