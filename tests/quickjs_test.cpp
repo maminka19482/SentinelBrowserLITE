@@ -294,6 +294,31 @@ void closure_storage() {
     CHECK(!JS_GetAnyOpaque(obj, &actual) && actual == id && !JS_GetOpaque(obj, id));
     CHECK(JS_SetOpaque(obj, &actual) < 0);
     JS_FreeValue(ctx, obj);
+    const char spill[] = R"JS((function () {
+        const buffer = new ArrayBuffer(24);
+        const view = new DataView(buffer, 4, 12);
+        const words = new Uint32Array(buffer, 4, 3);
+        const list = [view, words];
+        const owner = {__proto__: {base: 40}, read() { return super.base + list[1][0]; }};
+        for (const value of [view, words, list, owner, owner.read]) {
+            value.self = value;
+            for (let i = 0; i < 40; ++i) value['p' + i] = i;
+            for (let i = 0; i < 36; ++i) delete value['p' + i];
+        }
+        return () => {
+            view.setUint32(0, 2, true);
+            return list.length === 2 && words.buffer === view.buffer && owner.read() === 42 &&
+                [view, words, list, owner, owner.read].every(x => x.self === x && x.p39 === 39);
+        };
+    })())JS";
+    auto verify = JS_Eval(ctx, spill, sizeof(spill) - 1, "spill.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsFunction(ctx, verify));
+    JS_RunGC(rt);
+    auto checked = JS_Call(ctx, verify, JS_UNDEFINED, 0, nullptr);
+    CHECK(JS_IsBool(checked) && JS_ToBool(ctx, checked));
+    JS_FreeValue(ctx, checked);
+    JS_FreeValue(ctx, verify);
+    JS_RunGC(rt);
     const std::string source = R"JS((function () {
         'use strict';
         function make(x) { return function (y) { return x += y; }; }
