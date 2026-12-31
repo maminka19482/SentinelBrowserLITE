@@ -6,6 +6,70 @@
 #include <string>
 
 namespace {
+void weak_targets() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    auto check = [&](const std::string& source) {
+        auto result = JS_Eval(ctx, source.data(), source.size(), "weak.js", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+        JS_FreeValue(ctx, result);
+    };
+    check(R"JS(
+        const map = new WeakMap(), set = new WeakSet(), token = {};
+        let finalized = 0;
+        const registry = new FinalizationRegistry(n => finalized += n);
+        const keys = Array.from({length: 2048}, (_, i) => ({i}));
+        const refs = keys.map(key => {
+            map.set(key, key.i);
+            set.add(key);
+            registry.register(key, 1, token);
+            return new WeakRef(key);
+        });
+        const sym = Symbol();
+        set.add(sym);
+        registry.unregister(token) && keys.every((key, i) =>
+            set.delete(key) && refs[i].deref() === key && map.get(key) === i)
+    )JS");
+    check(R"JS(
+        for (let i = 0; i < keys.length; i += 2) {
+            registry.register(keys[i], 1);
+            keys[i] = null;
+        }
+        true
+    )JS");
+    JS_RunGC(rt);
+    JSContext* job = nullptr;
+    while (JS_IsJobPending(rt)) CHECK(JS_ExecutePendingJob(rt, &job) > 0);
+    check(R"JS(
+        finalized === 1024 && set.has(sym) && refs.every((ref, i) =>
+            i % 2 ? map.get(ref.deref()) === i : ref.deref() === undefined)
+    )JS");
+    // Force growth to fail with all 4095 usable slots occupied. The
+    // original keys must survive and the same insertion must be retryable.
+    check(R"JS(
+        const pool = Array.from({length: 3072}, () => ({}));
+        for (let i = 0; i < 3071; ++i) set.add(pool[i]);
+        function grow() { set.add(pool[3071]); }
+        true
+    )JS");
+    auto global = JS_GetGlobalObject(ctx);
+    auto grow = JS_GetPropertyStr(ctx, global, "grow");
+    JSMemoryUsage usage{};
+    JS_ComputeMemoryUsage(rt, &usage);
+    JS_SetMemoryLimit(rt, usage.malloc_size + 4096);
+    auto failed = JS_Call(ctx, grow, JS_UNDEFINED, 0, nullptr);
+    CHECK(JS_IsException(failed));
+    JS_SetMemoryLimit(rt, 0);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    check("!set.has(pool[3071]) && (grow(), pool.every(k => set.has(k) && set.delete(k)))");
+    JS_FreeValue(ctx, grow);
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void value_roundtrips() {
 #if defined(_WIN64) && defined(_M_X64)
     static_assert(sizeof(JSValue) == 8);
@@ -440,6 +504,7 @@ void packed_positions() {
 }
 
 int main() {
+    weak_targets();
     value_roundtrips();
     property_transitions();
     closure_storage();
