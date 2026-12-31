@@ -41,6 +41,7 @@ struct Job {
     ModuleKey next_module{};
     ModuleType module_type = ModuleType::JavaScript;
     FetchOptions fetch{};
+    CorsOptions cors{};
 };
 struct Result {
     Job job;

@@ -30,9 +30,10 @@ Text caption_text(std::string_view title) {
     return result;
 }
 
-Job module_job(const Tab& tab, Kind kind, const ModuleKey& target, unsigned index = 0) {
+Job module_job(const Tab& tab, Kind kind, const ModuleKey& target, unsigned index = 0, bool credentials = false) {
     Job job{tab.load,kind,wide(target.url),tab.url,index,{}};
     job.module_type=target.type;
+    job.cors.include_credentials=credentials;
     return job;
 }
 
@@ -42,7 +43,7 @@ void receive_module(Tab& tab, Result& result) {
     // request completes, even on failure: other entries may need the second.
     const auto& job=result.job;
     if (job.next_module.url.empty()) --page.critical;
-    else page.pending.push_front(module_job(tab,Kind::Module,job.next_module));
+    else page.pending.push_front(module_job(tab,Kind::Module,job.next_module,0,job.cors.include_credentials));
     auto name=job.kind==Kind::InlineModule ? page.document.resources.at(job.index).value : utf8(job.url);
     auto fail=[&] { page.modules.push_back({std::move(name),{},{},true,job.module_type}); };
     if (!result.imports) return fail();
@@ -52,13 +53,14 @@ void receive_module(Tab& tab, Result& result) {
     if (slots>page.data.resource_slots || (slots && !tab.load->remaining)) return fail();
     page.data.resource_slots-=slots;
     for (std::size_t i=0;i<imports.size();i+=2) {
-        Job next=module_job(tab,Kind::Module,imports[i]);
+        Job next=module_job(tab,Kind::Module,imports[i],0,job.cors.include_credentials);
         if (i+1<imports.size()) next.next_module=imports[i+1];
         page.pending.push_front(std::move(next));
         ++page.critical;
     }
     for (auto& dep:imports) page.requested_modules.insert(std::move(dep));
-    page.modules.push_back({std::move(name),std::move(result.reply.body),utf8(result.reply.url),false,job.module_type});
+    page.modules.push_back({std::move(name),std::move(result.reply.body),utf8(result.reply.url),false,job.module_type,
+                           job.cors.include_credentials});
 }
 }
 
@@ -176,6 +178,7 @@ void Browser::queue_resources(Tab& t) {
         auto& resource=resources[i];
         if (resource.kind==Resource::Module) {
             Job job{t.load,Kind::InlineModule,page.data.base,t.url,i,{}};
+            job.cors.include_credentials=resource.include_credentials;
             job.inline_module=std::move(resource.value);
             resource.value="<inline-"+std::to_string(i)+">";
             page.pending.insert(page.pending.begin()+page.critical,std::move(job));
@@ -206,6 +209,7 @@ void Browser::queue_resources(Tab& t) {
         if (url.empty()) url=resolve_link(page.data.base,wide(resource.value));
         if (url.empty()) continue;
         Job job{t.load,kind,std::move(url),t.url,i,{}};
+        job.cors.include_credentials=resource.include_credentials;
         if (kind==Kind::Code || kind==Kind::Module || kind==Kind::Style) {
             page.pending.insert(page.pending.begin()+page.critical,std::move(job));
             ++page.critical;
@@ -304,7 +308,7 @@ void Browser::received(Result result) {
             // Runtime imports never contribute to the initial load barrier.
             if (page.script) {
                 if (!job.next_module.url.empty())
-                    page.pending.push_front(module_job(t,Kind::DynamicModule,job.next_module));
+                    page.pending.push_front(module_job(t,Kind::DynamicModule,job.next_module,0,job.cors.include_credentials));
                 auto name=job.kind==Kind::DynamicInlineModule ? inserted_module_name(job.index) : utf8(job.url);
                 apply(t,page.script->module_response({std::move(name),std::move(reply.body),utf8(reply.url),false,job.module_type},
                                                      std::move(result.imports)));
@@ -612,7 +616,7 @@ bool Browser::apply(Tab& t, ScriptUpdate update, bool gesture) {
     if (update.import_map) t.load->import_map=std::move(update.import_map);
     for (auto& request:update.modules) {
         const auto kind=request.inline_id ? Kind::DynamicInlineModule : Kind::DynamicModule;
-        Job job=module_job(t,kind,request.target,request.inline_id);
+        Job job=module_job(t,kind,request.target,request.inline_id,request.include_credentials);
         if (request.inline_id) job.inline_module=std::move(request.code);
         job.next_module=std::move(request.next);
         page.pending.push_front(std::move(job));

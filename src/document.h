@@ -22,6 +22,7 @@ struct Resource {
     enum Kind { Inline, ScriptFile, Module, ModuleFile, Style, Image, Frame } kind;
     std::string value;
     std::string script_url{}; // Final URL for relative import() in external classic scripts.
+    bool include_credentials = false;
 };
 // Inert JSON and templates own their bytes. Large styles normally point into
 // the current markup by offset, so moving a Document cannot dangle a view.

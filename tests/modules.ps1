@@ -46,7 +46,7 @@ try {
     if ((($requests | Sort-Object) -join ',') -cne (($expected | Sort-Object) -join ',')) {
         throw "Wrong mapped requests: $requests"
     }
-    if (@(Receive-Job $second.Job).Count) { throw 'A mapped cross-origin module reached the second server.' }
+    if ((@(Receive-Job $second.Job) -join ',') -cne '/foreign.js') { throw 'Wrong rejected mapped CORS request.' }
     $path = "/module-json?port=$($second.Listener.LocalEndpoint.Port)"
     Go-To "$($first.Url)$path"
     Expect-Title 'JSON modules passed'
@@ -60,7 +60,9 @@ try {
         [array]::IndexOf($requests,'/data/value') -gt [array]::IndexOf($requests,'/data/second.js')) {
         throw "Wrong JSON import counts or sibling order: $requests"
     }
-    if (@(Receive-Job $second.Job).Count) { throw 'A cross-origin JSON import reached the second server.' }
+    if (((@(Receive-Job $second.Job) | Sort-Object) -join ',') -cne '/foreign,/foreign-hop.js') {
+        throw 'Wrong rejected JSON CORS requests.'
+    }
     Go-To "$($first.Url)/module-inserted-map"
     Expect-Title 'Inserted map 2:1'
     $requests = @(Receive-Job $first.Job)
@@ -79,7 +81,9 @@ try {
         [array]::IndexOf($requests,'/assets/b.js') -lt [array]::IndexOf($requests,'/assets/a.js')) {
         throw "Wrong dynamic dependencies or sibling order: $requests"
     }
-    if (@(Receive-Job $second.Job).Count) { throw 'A cross-origin dynamic import reached the second server.' }
+    if (((@(Receive-Job $second.Job) | Sort-Object) -join ',') -cne '/foreign-hop.js,/foreign.js') {
+        throw 'Wrong rejected dynamic CORS requests.'
+    }
 
     $path = "/inserted-scripts?port=$($second.Listener.LocalEndpoint.Port)"
     Go-To "$($first.Url)$path"
@@ -90,14 +94,30 @@ try {
     if ((($requests | Sort-Object) -join ',') -cne (($expected | Sort-Object) -join ',')) {
         throw "Wrong inserted script requests: $requests"
     }
-    if (@(Receive-Job $second.Job).Count) { throw 'A cross-origin module element reached the second server.' }
+    if ((@(Receive-Job $second.Job) -join ',') -cne '/foreign.js') { throw 'Wrong rejected inserted CORS request.' }
 
     Go-To "$($first.Url)/module-errors?port=$($second.Listener.LocalEndpoint.Port)"
     Expect-Title 'Errors 5 ok false'
     $requests = @(Receive-Job $first.Job)
     if ($requests -contains '/forbidden.js' -or $requests -notcontains '/module-text.js' -or
         $requests -notcontains '/too-large.js' -or !($requests -like '/module-out?*')) { throw "Wrong policy requests: $requests" }
-    if (@(Receive-Job $second.Job).Count) { throw 'A cross-origin module request reached the second server.' }
+    if (((@(Receive-Job $second.Job) | Sort-Object) -join ',') -cne '/foreign-dep.js,/foreign-hop.js,/foreign.js') {
+        throw 'Wrong rejected static CORS requests.'
+    }
+
+    Go-To "$($second.Url)/cors-seed"
+    Expect-Title 'CORS seeded'
+    [void](Receive-Job $second.Job)
+    $path = "/module-cors?port=$($second.Listener.LocalEndpoint.Port)"
+    Go-To "$($first.Url)$path"
+    Expect-Title 'CORS modules 42:42:42:true:1:false'
+    $requests = @(Receive-Job $second.Job)
+    $expected = @('/cors/start.js','/cors/value.js','/cors/empty.js','/cors/config','/cors/later.js',
+                  '/cors/secure.js','/cors/secure-value.js','/cors/secure-later.js','/cors/inserted.js')
+    if ((($requests | Sort-Object) -join ',') -cne (($expected | Sort-Object) -join ',')) {
+        throw "Wrong CORS module graph requests: $requests"
+    }
+    if ((@(Receive-Job $first.Job) -join ',') -cne $path) { throw 'Unexpected page-origin CORS graph requests.' }
 
     Go-To "$($first.Url)/module-pair"
     Expect-Title 'Pair 1 false ok'

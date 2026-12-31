@@ -164,7 +164,7 @@ void Loader::execute(Result& result) {
         if (job.origin.starts_with(L"https://") && !url.starts_with(L"https://")) return false;
         if ((job.kind == Kind::Image || job.kind == Kind::Style || job.kind == Kind::ImportedStyle) &&
             !same_web_origin(job.origin, url)) result.cross_origin = true;
-        if ((job.kind == Kind::Fetch || module) && !same_web_origin(job.origin, url)) return false;
+        if (job.kind == Kind::Fetch && !same_web_origin(job.origin, url)) return false;
         std::lock_guard lock(policy_);
         return !sites_.blocks(site, url);
     };
@@ -194,7 +194,7 @@ void Loader::execute(Result& result) {
             return request(job.url, limit(job.kind), token, permit, job.post, &load.remaining, job.head_only,
                            {data_.get(), job.origin, job.kind == Kind::Page},
                            job.kind == Kind::Fetch ? &job.fetch : nullptr,
-                           job.kind == Kind::Fetch ? &result.metadata : nullptr);
+                           job.kind == Kind::Fetch ? &result.metadata : nullptr, module ? &job.cors : nullptr);
         };
         if (job.cancel.stop_possible()) {
             std::stop_source combined;

@@ -5,6 +5,49 @@ fixtures recorded in each section; later code may supersede them. See the
 [current compatibility notes](compatibility.md) and [build instructions](../CONTRIBUTING.md)
 for the maintained overview.
 
+## CORS module downloads, December 31, 2026
+
+HTTP(S) module graphs can now load from a CDN when each cross-origin response
+passes the CORS check. The transport sends a serialized Origin without a default
+port, rejects missing, mismatched or duplicate grants, checks redirect responses
+before following Location, and uses an opaque Origin after a redirect between
+foreign origins. Mixed-content checks, MIME validation, cancellation, filtering
+and all existing resource budgets remain in force. This adds module GET support;
+fetch/XHR remains same-origin.
+
+Anonymous module graphs omit cross-origin cookies. Module elements using
+crossorigin=use-credentials require an exact origin grant and
+Access-Control-Allow-Credentials: true, including their static dependencies and
+later import() calls. The module map still fetches each URL/type pair once.
+Import-map resolution and linking accept external URLs without bypassing
+transport authorization. Classic-script import credential propagation remains
+incomplete.
+
+The native CORS transport fixture covers successful and denied responses,
+duplicate and oversized headers, credentialed and anonymous requests, default
+port and IPv6 serialization, redirect taint, and permission checks at each hop.
+The desktop modules fixture loads a two-server graph with import maps, JSON,
+empty modules, static and dynamic imports, inserted modules and both credentials
+modes. Existing rejected-module checks now verify that a response without CORS
+permission cannot execute, rather than expecting no network request at all.
+
+A live Release Gemini check with a fresh profile, a 1550 by 800 window,
+25 ms sampling, a six-second settle and scrolling remained blank and reached
+51,580,928 bytes of peak whole-process working set. A separate diagnostic
+capture confirmed successful downloads of the original CDN module graph. Its
+next required classic bundle was 6,084,806 bytes and exceeded the shipping
+1 MiB response limit. Isolated compilation of those exact bytes failed at the
+12 MiB heap ceiling; at the diagnostic 96 MiB ceiling it needed 35,232,870
+additional peak allocator bytes and retained 19,795,766. These compiler numbers
+exclude the input buffer and native browser memory. Full original homepage
+rendering below 50,000,000 bytes remains unmet.
+
+The transport follows the WHATWG Fetch CORS-check and redirect-origin rules,
+and the HTML module credentials-mode mapping. These focused fixtures do not
+establish full Fetch or HTML conformance.
+The fresh Release build passed all 99 native CTests and five report tests.
+The desktop modules and web-api fixtures also passed.
+
 ## Compiler descriptor storage, December 31, 2026
 
 Completed QuickJS function definitions now retain their tree links and pack

@@ -253,6 +253,14 @@ bool same_origin(const Target& a, const Target& b) {
     return a.secure == b.secure && a.port == b.port && equals_ci(a.connect_host, b.connect_host);
 }
 
+std::wstring serialized_origin(const Target& target) {
+    auto host = target.connect_host;
+    if (host.find(L':') != host.npos) host = L"[" + host + L"]";
+    auto result = (target.secure ? L"https://" : L"http://") + host;
+    if (target.port != (target.secure ? 443u : 80u)) result += L":" + std::to_wstring(target.port);
+    return result;
+}
+
 const wchar_t* describe(DWORD error) {
     switch (error) {
         case ERROR_WINHTTP_TIMEOUT:
@@ -425,6 +433,31 @@ std::wstring clean_type(std::wstring value) {
     return value;
 }
 
+// These response fields cannot be a list. Query a second occurrence as well:
+// accepting only the first would turn duplicate, conflicting grants into one.
+std::optional<std::wstring> cors_header(HINTERNET handle, const wchar_t* name) {
+    wchar_t value[8193];
+    DWORD bytes = sizeof(value), index = 0;
+    if (!WinHttpQueryHeaders(handle,WINHTTP_QUERY_CUSTOM,name,value,&bytes,&index)) return {};
+    if (bytes % sizeof(wchar_t) || bytes >= sizeof(value)) return {};
+    std::wstring_view field(value,bytes / sizeof(wchar_t));
+    while (!field.empty() && (field.front() == L' ' || field.front() == L'\t')) field.remove_prefix(1);
+    while (!field.empty() && (field.back() == L' ' || field.back() == L'\t')) field.remove_suffix(1);
+    const std::wstring result(field);
+    bytes = sizeof(value);
+    if (WinHttpQueryHeaders(handle,WINHTTP_QUERY_CUSTOM,name,value,&bytes,&index) ||
+        GetLastError() != ERROR_WINHTTP_HEADER_NOT_FOUND) return {};
+    return result;
+}
+
+bool cors_allowed(HINTERNET handle, std::wstring_view origin, bool credentials) {
+    const auto allowed = cors_header(handle,L"Access-Control-Allow-Origin");
+    if (!allowed) return false;
+    if (!credentials && *allowed == L"*") return true;
+    if (*allowed != origin) return false;
+    return !credentials || cors_header(handle,L"Access-Control-Allow-Credentials") == L"true";
+}
+
 // Validate again at the host boundary. Only a small set of content and cache
 // preferences may cross it, even when a script invokes the bridge directly.
 std::wstring author_headers(std::string_view lines) {
@@ -507,7 +540,7 @@ bool same_web_origin(std::wstring_view a, std::wstring_view b) {
 
 Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
               const Permit& permit, std::optional<std::string_view> post, std::atomic_size_t* remaining, bool head_only,
-              CookieContext cookies, const FetchOptions* fetch, FetchMetadata* metadata) {
+              CookieContext cookies, const FetchOptions* fetch, FetchMetadata* metadata, const CorsOptions* cors) {
     if (metadata) *metadata = {};
     Target current;
     switch (parse_target(url, current)) {
@@ -519,6 +552,14 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
             break;
     }
 
+    Target initiator;
+    if (cors && (post || fetch || cookies.navigation ||
+        parse_target(cookies.initiator,initiator) != Address::valid))
+        return decline(current.url,message_address);
+    if (cors && initiator.secure && !current.secure) return decline(current.url,message_downgrade);
+    bool cors_response = cors && !same_origin(initiator,current);
+    bool tainted_origin = false;
+    const auto origin = cors ? serialized_origin(initiator) : std::wstring{};
     if (post && post->size() > static_cast<std::size_t>(std::numeric_limits<DWORD>::max())) {
         return decline(current.url, message_form);
     }
@@ -559,15 +600,18 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
             return decline(current.url, message_network);
 
         std::wstring headers;
-        if (fetch && !crossed) headers = author_headers(fetch->headers);
+        if (cors) headers = L"Accept: */*\r\n";
+        else if (fetch && !crossed) headers = author_headers(fetch->headers);
         else headers.append(L"Accept: ").append(accept).append(L"\r\n");
+        if (cors_response) headers += L"Origin: " + (tainted_origin ? L"null" : origin) + L"\r\n";
         DWORD encoding = WINHTTP_DECOMPRESSION_FLAG_ALL;
         if (::WinHttpSetOption(handle.get(), WINHTTP_OPTION_DECOMPRESSION, &encoding, sizeof(encoding))) {
             headers.append(L"Accept-Encoding: gzip, deflate\r\n");
         }
         if (send_body) headers.append(L"Content-Type: application/x-www-form-urlencoded\r\n");
         // A cross-origin hop taints the rest of the chain, including a POST rewritten to GET.
-        const bool credentials = cookies.data && !(fetch && fetch->omit_credentials) && (!crossed || (cookies.navigation && !post));
+        const bool credentials = cookies.data && (cors ? cors->include_credentials || !cors_response :
+            !(fetch && fetch->omit_credentials) && (!crossed || (cookies.navigation && !post)));
         if (credentials) {
             const auto value = cookies.data->cookies(current.url, true, crossed);
             if (!value.empty()) headers += L"Cookie: " + value + L"\r\n";
@@ -598,7 +642,6 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
                                    WINHTTP_NO_HEADER_INDEX)) {
             return decline(current.url, describe(::GetLastError()));
         }
-
         if (credentials) {
             std::vector<std::wstring> lines;
             for (DWORD i = 0; i < 64; ++i) {
@@ -617,6 +660,12 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
             if (!lines.empty()) cookies.data->set_cookies(current.url, lines, true, cancel, deadline);
             if (cancel.stop_requested()) return decline(current.url, message_stopped);
             if (Clock::now() >= deadline) return decline(current.url, message_timeout);
+        }
+        // Check every CORS response before exposing its body or following its
+        // Location. A redirect back to the page does not clear CORS taint.
+        if (cors_response && !cors_allowed(handle.get(),tainted_origin ? L"null" : origin,cors->include_credentials)) {
+            load_profile::mark("cors_rejected");
+            return decline(current.url,L"The module server did not allow access from this page.");
         }
 
         if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
@@ -648,6 +697,10 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
                     send_body = false;
                 } else if (send_body && !same_origin(current, next)) {
                     send_body = false;
+                }
+                if (cors) {
+                    tainted_origin |= !same_origin(current,next) && !same_origin(initiator,current);
+                    cors_response |= !same_origin(initiator,next);
                 }
                 crossed = crossed || !same_origin(current, next);
                 ++redirects;

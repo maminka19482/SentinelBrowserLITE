@@ -467,6 +467,11 @@ class HTMLScriptElement extends HTMLElement {
   set defer(value) { this.toggleAttribute('defer',!!value); }
   get noModule() { return this.hasAttribute('nomodule'); }
   set noModule(value) { this.toggleAttribute('nomodule',!!value); }
+  get crossOrigin() {
+    const value = this.getAttribute('crossorigin');
+    return value === null ? null : value.toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous';
+  }
+  set crossOrigin(value) { value === null ? this.removeAttribute('crossorigin') : this.setAttribute('crossorigin',value); }
   get text() {
     const children = this._children;
     if (typeof children === 'number') return B.styleSource(children);
