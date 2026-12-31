@@ -264,6 +264,16 @@ void property_transitions() {
         Object.defineProperty(fixed, 'length', {writable: false});
         fixed.label = 42;
         if (Reflect.set(fixed, 1, 5) || fixed.length !== 1 || fixed[0] !== 4) return false;
+        const proto = {base: 10};
+        const literal = {__proto__: proto, a: 1, b: 2, c: 3, d: 4, e: 5,
+                         f: {a: 8, b: 9, c: 10}, sum() { return super.base + this.f.c }};
+        const peer = {__proto__: proto, ...literal};
+        for (let i = 0; i < 32; i++) literal['key' + i] = i;
+        delete literal.a;
+        if (literal.sum() !== 20 || peer.sum() !== 20 || peer.a !== 1 || literal.key31 !== 31)
+            return false;
+        const mixed = {a: 0, ['a']: 1, ...literal, get value() { return this.a + this.key31 }};
+        if (mixed.value !== 32 || Object.keys(peer).length !== 7) return false;
         const obj = {x: 1}, get = () => obj.y, set = v => obj.y = v;
         Object.defineProperty(obj, 'x', {get});
         Object.defineProperty(obj, 'x', {set});
