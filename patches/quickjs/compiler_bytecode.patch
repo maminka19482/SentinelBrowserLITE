@@ -1,0 +1,109 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -23024,6 +23024,7 @@
+     bool in_function_body : 1;
+     bool backtrace_barrier : 1;
+     bool need_home_object : 1;
++    bool packed_bytecode : 1; /* completed parser body, never executable */
+     bool use_short_opcodes : 1; /* true if short opcodes are used in byte_code */
+     bool has_await : 1; /* true if await is used (used in module eval) */
+ 
+@@ -23808,6 +23809,10 @@
+ 
+ static __exception int next_token(JSParseState *s)
+ {
++    if (s->cur_func && dbuf_error(&s->cur_func->byte_code)) {
++        JS_ThrowOutOfMemory(s->ctx);
++        return -1;
++    }
+     /* Poll before releasing the previous token. Speculative scans may
+        ignore a failed read, so keep cancellation local to this parse. */
+     if (unlikely(s->interrupted || js_poll_interrupts(s->ctx))) {
+@@ -24825,7 +24830,7 @@
+ static void emit_atom(JSParseState *s, JSAtom name)
+ {
+     DynBuf *bc = &s->cur_func->byte_code;
+-    if (dbuf_claim(bc, 4))
++    if (dbuf_error(bc) || dbuf_claim(bc, 4))
+         return; /* not enough memory : don't duplicate the atom */
+     put_u32(bc->buf + bc->size, JS_DupAtom(s->ctx, name));
+     bc->size += 4;
+@@ -26313,6 +26318,14 @@
+ static JSAtom get_private_setter_name(JSContext *ctx, JSAtom name)
+ {
+     return js_atom_concat_str(ctx, name, "<set>");
++}
++
++static void pack_function_def(JSContext *ctx, JSFunctionDef *fd);
++
++static void pack_parsed_function(JSParseState *s, JSFunctionDef *fd)
++{
++    if (s->buf_end - s->buf_start >= 65536 && !s->ctx->rt->dump_flags)
++        pack_function_def(s->ctx, fd);
+ }
+ 
+ typedef struct {
+@@ -26678,6 +26691,7 @@
+                 }
+                 emit_u8(s, OP_DEFINE_METHOD_GETTER + is_set);
+             }
++            pack_parsed_function(s, method_fd);
+         } else if (prop_type == PROP_TYPE_IDENT && s->token.val != '(') {
+             ClassFieldsDef *cf = &class_fields[is_static];
+             JSAtom field_var_name = JS_ATOM_NULL;
+@@ -26831,6 +26845,8 @@
+                 }
+                 emit_u8(s, OP_DEFINE_METHOD_METHOD);
+             }
++            if (method_fd != ctor_fd)
++                pack_parsed_function(s, method_fd);
+         }
+         if (is_static)
+             emit_op(s, OP_swap);
+@@ -26952,6 +26968,12 @@
+             goto fail;
+     }
+ 
++    /* The constructor source and field initializer bodies are complete. */
++    pack_parsed_function(s, ctor_fd);
++    for (int i = 0; i < 2; ++i) {
++        if (class_fields[i].fields_init_fd)
++            pack_parsed_function(s, class_fields[i].fields_init_fd);
++    }
+     JS_FreeAtom(ctx, class_name);
+     JS_FreeAtom(ctx, class_var_name);
+     fd->is_strict_mode = is_strict_mode;
+@@ -33990,6 +34012,7 @@
+ 
+ #ifndef QJS_DISABLE_PARSER
+ 
++#include "compiler_bytecode.inc"
+ #include "compiler_definitions.inc"
+ 
+ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
+@@ -34012,9 +34035,13 @@
+         js_free_function_def(ctx, fd1);
+     }
+ 
+-    free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size,
+-                        fd->use_short_opcodes);
+-    dbuf_free(&fd->byte_code);
++    if (fd->packed_bytecode)
++        free_compiler_bytecode_atoms(ctx->rt, fd);
++    else
++        free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size,
++                            fd->use_short_opcodes);
++    if (!allocation->packed_definition_size)
++        dbuf_free(&fd->byte_code);
+     js_free(ctx, fd->label_slots);
+ 
+     for(i = 0; i < fd->cpool_count; i++) {
+@@ -37949,6 +37976,8 @@
+     if (!full)
+         goto fail;
+     fd = full;
++    if (unpack_compiler_bytecode(ctx, fd, true))
++        goto fail;
+ 
+     /* The second pass runs after lexing. Charge a function boundary
+        like 64 tokens, before any resources change ownership. */

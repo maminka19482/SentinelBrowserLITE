@@ -41,6 +41,8 @@ static void decode_function_def(const JSFunctionDef *from, JSFunctionDef *to)
         memcpy(output + 4 * i, &word, 4);
     }
     to->packed_definition_size = 0;
+    if (to->byte_code.size)
+        to->byte_code.buf = (uint8_t *)from + from->packed_definition_size - to->byte_code.allocated_size;
     if (!to->scopes)
         to->scopes = to->def_scope_array;
 }
@@ -54,10 +56,19 @@ static void pack_function_def(JSContext *ctx, JSFunctionDef *fd)
     const uint8_t *input = (const uint8_t *)fd + FUNCTION_DEF_PREFIX;
     JSFunctionDef *packed;
     JSVarScope *scopes = fd->scopes;
-    size_t size;
+    size_t size, capacity, body_size;
+    uint8_t *body;
 
     static_assert((sizeof(JSFunctionDef) - FUNCTION_DEF_PREFIX) % 4 == 0,
                   "function fields must contain whole words");
+    if (dbuf_error(&fd->byte_code))
+        return;
+    pack_compiler_bytecode(ctx, fd);
+    body = fd->byte_code.buf;
+    capacity = fd->byte_code.allocated_size;
+    body_size = fd->packed_bytecode ? capacity : fd->byte_code.size;
+    fd->byte_code.buf = NULL;
+    fd->byte_code.allocated_size = body_size;
     if (scopes == fd->def_scope_array)
         fd->scopes = NULL;
     for (size_t i = 0; i < FUNCTION_DEF_WORDS; ++i) {
@@ -80,16 +91,23 @@ static void pack_function_def(JSContext *ctx, JSFunctionDef *fd)
         encoded[i / 4] |= tag << (2 * (i % 4));
     }
     fd->scopes = scopes;
+    fd->byte_code.buf = body;
+    fd->byte_code.allocated_size = capacity;
     size = FUNCTION_DEF_PREFIX + (output - encoded);
     if (size + 64 >= sizeof(*fd))
         return;
-    packed = calloc_blocks(ctx->rt, 1, size, true);
+    if (body_size > UINT_MAX - size)
+        return;
+    packed = calloc_blocks(ctx->rt, 1, size + body_size, true);
     if (!packed)
         return;
     memcpy(packed, fd, FUNCTION_DEF_PREFIX);
     memcpy((uint8_t *)packed + FUNCTION_DEF_PREFIX, encoded, output - encoded);
-    packed->packed_definition_size = size;
+    if (body_size)
+        memcpy((uint8_t *)packed + size, body, body_size);
+    packed->packed_definition_size = size + body_size;
     relink_function_def(fd, packed);
+    js_free(ctx, body);
     js_free(ctx, fd);
 }
 
@@ -104,6 +122,20 @@ static JSFunctionDef *unpack_function_def(JSContext *ctx, JSFunctionDef *fd)
         return NULL;
     }
     decode_function_def(fd, full);
+    if (full->packed_bytecode) {
+        if (unpack_compiler_bytecode(ctx, full, false)) {
+            js_free(ctx, full);
+            return NULL;
+        }
+    } else if (full->byte_code.size) {
+        uint8_t *body = js_malloc(ctx, full->byte_code.size);
+        if (!body) {
+            js_free(ctx, full);
+            return NULL;
+        }
+        memcpy(body, full->byte_code.buf, full->byte_code.size);
+        full->byte_code.buf = body;
+    }
     relink_function_def(fd, full);
     js_free(ctx, fd);
     return full;
