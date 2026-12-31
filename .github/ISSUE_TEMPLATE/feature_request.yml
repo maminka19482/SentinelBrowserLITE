@@ -1,0 +1,23 @@
+name: Feature request
+description: Propose browser behavior or a development improvement.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Include a page or workflow affected by the missing behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Proposed behavior
+      description: Describe what someone should be able to do. A small example or relevant specification helps.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Implementation notes
+      description: Optional ideas, alternatives or parts of the browser affected.

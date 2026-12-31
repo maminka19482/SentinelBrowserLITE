@@ -88,11 +88,9 @@ foreach(tool ANIM_UTILS CWEBP DWEBP GIF2WEBP IMG2WEBP VWEBP WEBPINFO LIBWEBPMUX 
 endforeach()
 add_subdirectory("${webp_dir}" webp-build EXCLUDE_FROM_ALL)
 
-set(filter_url https://raw.githubusercontent.com/hagezi/dns-blocklists/3b5f11b75e8fc1be0acc5e8beb328332897f03a5)
-file(DOWNLOAD "${filter_url}/wildcard/light-onlydomains.txt" "${CMAKE_BINARY_DIR}/hagezi-light.txt"
-    EXPECTED_HASH SHA256=b4acf6fe3a5a818e983945387a00e0611bdb466946996a219ee911be483f1c49 TLS_VERIFY ON TIMEOUT 90)
-file(DOWNLOAD "${filter_url}/LICENSE" "${CMAKE_BINARY_DIR}/hagezi-LICENSE.txt"
-    EXPECTED_HASH SHA256=3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986 TLS_VERIFY ON TIMEOUT 90)
+# Keep the filter snapshot buildable after upstream removes an old revision.
+configure_file(data/hagezi-light.txt "${CMAKE_BINARY_DIR}/hagezi-light.txt" COPYONLY)
+configure_file(licenses/hagezi.txt "${CMAKE_BINARY_DIR}/hagezi-LICENSE.txt" COPYONLY)
 
 add_library(native INTERFACE)
 if(SBL_TRACE_LOAD)
@@ -217,10 +215,11 @@ target_link_libraries(SentinelBrowserLITE PRIVATE reader article navigation filt
 target_link_options(SentinelBrowserLITE PRIVATE /OPT:REF /OPT:ICF /STACK:8388608
     "/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'")
 install(TARGETS SentinelBrowserLITE RUNTIME DESTINATION .)
-install(FILES README.md DESTINATION .)
-install(FILES docs/verification.md DESTINATION docs)
+install(FILES README.md LICENSE THIRD_PARTY_NOTICES.md SECURITY.md CONTRIBUTING.md CODE_OF_CONDUCT.md DESTINATION .)
+install(FILES docs/usage.md docs/compatibility.md docs/verification.md DESTINATION docs)
+install(FILES data/README.md DESTINATION docs RENAME filter-list.md)
 install(FILES "${CMAKE_BINARY_DIR}/hagezi-light.txt" DESTINATION .)
-install(FILES "${CMAKE_BINARY_DIR}/hagezi-LICENSE.txt" DESTINATION licenses)
+install(FILES "${CMAKE_BINARY_DIR}/hagezi-LICENSE.txt" DESTINATION licenses RENAME hagezi.txt)
 install(FILES "${webp_dir}/COPYING" DESTINATION licenses RENAME libwebp.txt)
 install(FILES "${webp_dir}/PATENTS" DESTINATION licenses RENAME libwebp-PATENTS.txt)
 install(FILES "${lite}/LICENSE" DESTINATION licenses RENAME litehtml.txt)

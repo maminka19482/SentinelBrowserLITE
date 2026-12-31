@@ -1,0 +1,40 @@
+name: Bug report
+description: Report a rendering, behavior, build or performance problem.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: For new vulnerabilities, use private reporting in SECURITY.md. Remove personal data from examples and logs.
+  - type: input
+    id: version
+    attributes:
+      label: Preview tag or commit
+      description: Include local changes or build options that may matter.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Edition and build from winver.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Reproduction
+      description: Steps, a public page URL, or a small HTML/CSS/JS example. Say whether a fresh profile changes the result.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: Screenshots help with layout problems. For performance, include the memory counter, sample interval and whether content finished loading.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs or other details
+      description: Relevant errors, test output or measurements. Do not attach your real browser profile.
