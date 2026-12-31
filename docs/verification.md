@@ -2,13 +2,13 @@
 
 ## YouTube on 31 December 2026
 
-Windows x64 Release at `8c93f4a` passed all 98 native tests serially and all 13 desktop scripts, including `web-api`. The live YouTube requirement remains unmet. Each fresh process stopped at loading placeholders. No search submission, result navigation, playback or player controls were verified. A local MP4 test cannot establish YouTube playback.
+Windows x64 Release at `0764693` passed all 98 native tests serially and all 13 desktop scripts, including `web-api`. The live YouTube requirement remains unmet. Each fresh process stopped at loading placeholders. No search submission, result navigation, playback or player controls were verified. A local MP4 test cannot establish YouTube playback.
 
 | Live page | Peak process working set in bytes | Visible result |
 | --- | ---: | --- |
-| Search for NASA space station | 48,943,104 | Empty results area |
-| Me at the zoo | 49,946,624 | Placeholder rows |
-| Home | 50,622,464 | Placeholder grid |
+| Search for NASA space station | 48,644,096 | Empty results area |
+| Me at the zoo | 50,552,832 | Placeholder rows |
+| Home | 50,745,344 | Placeholder grid |
 
 Run these from the repository root. Each run writes screenshots and samples. Inspect the captures even when the memory check passes. The threshold is strictly below 50,000,000 bytes across the whole interaction.
 
@@ -29,11 +29,11 @@ For a locally saved script, run `build-smooth/script_bench.exe --compile-file FI
 
 | Saved watch script | Input bytes | Peak heap delta in bytes | Retained heap delta in bytes | Fits 12 MiB alone |
 | --- | ---: | ---: | ---: | --- |
-| app.js | 1,258,673 | 8,592,346 | 4,313,700 | Yes |
-| player.js | 3,435,949 | 21,751,174 | 10,444,249 | No |
-| late.js | 9,805,979 | 47,806,382 | 25,443,441 | No |
+| app.js | 1,258,673 | 8,592,314 | 4,305,652 | Yes |
+| player.js | 3,435,949 | 21,747,262 | 10,428,233 | No |
+| late.js | 9,805,979 | 47,794,678 | 25,427,505 | No |
 
-The benchmark counts backing allocations, including unused arena space. Compared with `7b8e42d`, the largest script saved 4,696,493 bytes at peak and 2,328,557 bytes after compilation. Its diagnostic compile took 592 ms compared with 553 ms in the earlier run. These single timings include allocator instrumentation. The shipping operation deadline is 120 ms.
+The benchmark counts backing allocations, including unused arena space. The largest script took 595 ms to compile under the diagnostic heap limit. This single timing includes allocator instrumentation. The shipping operation deadline is 120 ms.
 
 A local instrumented replay ran the saved watch scripts with a 184 MiB heap ceiling, 12-second deadline, 2 MiB stack, relayout and 45 ticks. The table gives medians of three runs per revision.
 
@@ -47,10 +47,16 @@ A local instrumented replay ran the saved watch scripts with a 184 MiB heap ceil
 | `225b4ab` | 200.48 | 118,373,588 |
 | `0ee77e5` | 197.59 | 115,983,004 |
 | `8c93f4a` | 196.88 | 115,362,076 |
+| `5e377d9` | 190.52 | 109,545,048 |
+| `dcae829` | 187.71 | 107,334,484 |
+| `bfbe035` | 180.59 | 101,162,912 |
+| `0764693` | 177.03 | 98,533,740 |
+
+From `5e377d9` through `0764693`, the median final allocation fell by 11,011,308 bytes. Reusing the first inline property slot for the external property pointer saved 2,210,564 bytes. Replacing GC list pointers with 32-bit region and offset indices saved 6,171,572 bytes including the runtime lookup table. Using the same encoding for captured bindings saved 2,629,172 bytes. The table retains its peak capacity until runtime teardown. The collector test exercises recovery after allocation failure and reclamation of cyclic graphs. The closure test forwards 513 bindings and updates them across collections.
 
 Deriving captured variable addresses from the frame saved 2,390,584 bytes of final allocations. Keeping array length inside the existing object saved another 620,928 bytes. These changes left all three compilation peaks unchanged. The live watch peak varied from 52,424,704 bytes at `0ee77e5` to 49,946,624 at `8c93f4a`. Both runs showed placeholders, so neither establishes a working playback budget.
 
-The last five revisions retained 5,196,633 bytes of instructions and produced a layout height of 3,893. Incremental compression lowered the compile peak without a measurable improvement in the full replay peak. The final replay still held 512,840 objects after garbage collection. These observations depend on a local capture and diagnostic executable outside the repository. The shipping limits were unchanged.
+The three runs at `0764693` retained 5,196,633 bytes of instructions and produced a layout height of 3,893. Incremental compression lowered the compile peak without a measurable improvement in the full replay peak. The final replays still held 512,840 to 512,844 objects after garbage collection. These observations depend on a local capture and diagnostic executable outside the repository. The shipping limits were unchanged.
 
 ## Earlier release checks
 
