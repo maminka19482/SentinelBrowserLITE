@@ -1,0 +1,532 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -2019,7 +2019,7 @@
+     }
+ }
+ 
+-void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
++static void *calloc_blocks(JSRuntime *rt, size_t count, size_t size, bool standalone)
+ {
+     void *ptr;
+     JSMallocState *s;
+@@ -2036,13 +2036,18 @@
+     if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
+         return NULL;
+ 
+-    ptr = js_arena_calloc(rt, count, size);
++    ptr = standalone ? arena_calloc_large(rt, count * size) : js_arena_calloc(rt, count, size);
+     if (!ptr)
+         return NULL;
+ 
+     s->malloc_count++;
+     s->malloc_size += js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
+     return ptr;
++}
++
++void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
++{
++    return calloc_blocks(rt, count, size, false);
+ }
+ 
+ void *js_malloc_rt(JSRuntime *rt, size_t size)
+@@ -22508,6 +22513,23 @@
+     JS_PARSE_EXPORT_DEFAULT,
+ } JSParseExportEnum;
+ 
++/* Only one function is resolving variables and labels at a time. The
++   enclosing eval owns the scratch descriptor, even during recursive eval. */
++typedef struct JSCodePass {
++    JumpSlot *jump_slots;
++    int jump_size;
++    int jump_count;
++
++    SourceLocSlot *source_loc_slots;
++    int source_loc_size;
++    int source_loc_count;
++    int line_number_last;
++    int line_number_last_pc;
++    int col_number_last;
++
++    DynBuf pc2line;
++} JSCodePass;
++
+ typedef struct JSFunctionDef {
+     JSContext *ctx;
+     struct JSFunctionDef *parent;
+@@ -22605,22 +22627,12 @@
+     int closure_var_size;
+     JSClosureVar *closure_var;
+ 
+-    JumpSlot *jump_slots;
+-    int jump_size;
+-    int jump_count;
+-
+-    SourceLocSlot *source_loc_slots;
+-    int source_loc_size;
+-    int source_loc_count;
+-    int line_number_last;
+-    int line_number_last_pc;
+-    int col_number_last;
++    JSCodePass *pass;
+ 
+     /* pc2line table */
+     JSAtom filename;
+     int line_num;
+     int col_num;
+-    DynBuf pc2line;
+ 
+     const char *source_start; /* borrowed during parsing only */
+     JSFunctionSource *source_owner;
+@@ -33367,9 +33379,13 @@
+ {
+     JSFunctionDef *fd;
+ 
+-    fd = js_mallocz(ctx, sizeof(*fd));
+-    if (!fd)
++    /* The entire parse tree dies during code generation. Keep its nodes
++       out of arenas that retain long-lived bytecode of the same size. */
++    fd = calloc_blocks(ctx->rt, 1, sizeof(*fd), true);
++    if (!fd) {
++        JS_ThrowOutOfMemory(ctx);
+         return NULL;
++    }
+ 
+     fd->ctx = ctx;
+     init_list_head(&fd->child_list);
+@@ -33417,10 +33433,6 @@
+     fd->line_num = line_num;
+     fd->col_num = col_num;
+ 
+-    js_dbuf_init(ctx, &fd->pc2line);
+-    //fd->pc2line_last_line_num = line_num;
+-    //fd->pc2line_last_pc = 0;
+-
+     return fd;
+ }
+ 
+@@ -33478,9 +33490,7 @@
+     free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size,
+                         fd->use_short_opcodes);
+     dbuf_free(&fd->byte_code);
+-    js_free(ctx, fd->jump_slots);
+     js_free(ctx, fd->label_slots);
+-    js_free(ctx, fd->source_loc_slots);
+ 
+     for(i = 0; i < fd->cpool_count; i++) {
+         JS_FreeValue(ctx, fd->cpool[i]);
+@@ -33515,7 +33525,11 @@
+         js_free(ctx, fd->scopes);
+ 
+     JS_FreeAtom(ctx, fd->filename);
+-    dbuf_free(&fd->pc2line);
++    if (fd->pass) {
++        js_free(ctx, fd->pass->jump_slots);
++        js_free(ctx, fd->pass->source_loc_slots);
++        dbuf_free(&fd->pass->pc2line);
++    }
+ 
+     release_function_source(ctx->rt, fd->source_owner, fd->source);
+ 
+@@ -34271,7 +34285,7 @@
+     dbuf_put_u32(bc, *plabel_done);
+     dbuf_putc(bc, is_with);
+     update_label(s, *plabel_done, 1);
+-    s->jump_size++;
++    s->pass->jump_size++;
+ }
+ 
+ static inline void capture_var(JSFunctionDef *s, JSVarDef *vd)
+@@ -35358,7 +35372,7 @@
+         dbuf_putc(bc, OP_if_false);
+         dbuf_put_u32(bc, label_next);
+         update_label(s, label_next, 1);
+-        s->jump_size++;
++        s->pass->jump_size++;
+     }
+ 
+     /* add the global variables (only happens if s->is_global_var is
+@@ -35610,7 +35624,7 @@
+         case OP_source_loc_packed:
+         case OP_source_loc:
+             get_source_loc(bc_buf + pos, &line_num, &col_num);
+-            s->source_loc_size++;
++            s->pass->source_loc_size++;
+             goto no_change;
+ 
+         case OP_eval: /* convert scope index to adjusted variable index */
+@@ -35670,7 +35684,7 @@
+             }
+             break;
+         case OP_gosub:
+-            s->jump_size++;
++            s->pass->jump_size++;
+             {
+                 /* remove calls to empty finalizers  */
+                 int label;
+@@ -35695,7 +35709,7 @@
+                 if (cc.line_num != line_num || cc.col_num != col_num) {
+                     line_num = cc.line_num;
+                     col_num = cc.col_num;
+-                    s->source_loc_size++;
++                    s->pass->source_loc_size++;
+                     put_source_loc(&bc_out, line_num, col_num);
+                 }
+                 break;
+@@ -35707,12 +35721,12 @@
+                 dbuf_putc(&bc_out, cc.op ^ OP_if_false ^ OP_if_true);
+                 dbuf_put_u32(&bc_out, cc.label);
+                 pos_next = cc.pos;
+-                s->jump_size++;
++                s->pass->jump_size++;
+                 break;
+             }
+             goto no_change;
+         case OP_goto:
+-            s->jump_size++;
++            s->pass->jump_size++;
+             /* fall thru */
+         case OP_tail_call:
+         case OP_tail_call_method:
+@@ -35734,7 +35748,7 @@
+                 if (line_num != line || col_num != col) {
+                     line_num = line;
+                     col_num = col;
+-                    s->source_loc_size++;
++                    s->pass->source_loc_size++;
+                     put_source_loc(&bc_out, line_num, col_num);
+                 }
+                 break;
+@@ -35826,7 +35840,7 @@
+                                 dbuf_putc(&bc_out, OP_catch);
+                                 dbuf_put_u32(&bc_out, label_catch);
+                                 update_label(s, label_catch, 1);
+-                                s->jump_size++;
++                                s->pass->jump_size++;
+ 
+                                 dbuf_putc(&bc_out, OP_using_dispose_async);
+                                 dbuf_put_u16(&bc_out, scope_idx);
+@@ -35838,7 +35852,7 @@
+                                 dbuf_putc(&bc_out, OP_goto);
+                                 dbuf_put_u32(&bc_out, label_end);
+                                 update_label(s, label_end, 1);
+-                                s->jump_size++;
++                                s->pass->jump_size++;
+ 
+                                 dbuf_putc(&bc_out, OP_label);
+                                 dbuf_put_u32(&bc_out, label_catch);
+@@ -35874,7 +35888,7 @@
+         case OP_if_false:
+         case OP_if_true:
+         case OP_catch:
+-            s->jump_size++;
++            s->pass->jump_size++;
+             goto no_change;
+ 
+         case OP_dup:
+@@ -35892,7 +35906,7 @@
+                     lab1 = cc.label;
+                 }
+                 if (code_match(&cc, pos2, op1, -1)) {
+-                    s->jump_size++;
++                    s->pass->jump_size++;
+                     update_label(s, lab0, -1);
+                     update_label(s, cc.label, +1);
+                     dbuf_putc(&bc_out, op1);
+@@ -35903,7 +35917,7 @@
+                     if (line1 != line_num || col1 != col_num) {
+                         line_num = line1;
+                         col_num = col1;
+-                        s->source_loc_size++;
++                        s->pass->source_loc_size++;
+                         put_source_loc(&bc_out, line_num, col_num);
+                     }
+                     break;
+@@ -35952,37 +35966,37 @@
+ static void add_pc2line_info(JSFunctionDef *s, uint32_t pc,
+                              int line_num, int col_num)
+ {
+-    if (s->source_loc_slots == NULL)
++    if (s->pass->source_loc_slots == NULL)
+         return;
+-    if (s->source_loc_count >= s->source_loc_size)
++    if (s->pass->source_loc_count >= s->pass->source_loc_size)
+         return;
+-    if (pc < s->line_number_last_pc)
++    if (pc < s->pass->line_number_last_pc)
+         return;
+-    if (line_num == s->line_number_last)
+-        if (col_num == s->col_number_last)
++    if (line_num == s->pass->line_number_last)
++        if (col_num == s->pass->col_number_last)
+             return;
+-    s->source_loc_slots[s->source_loc_count].pc = pc;
+-    s->source_loc_slots[s->source_loc_count].line_num = line_num;
+-    s->source_loc_slots[s->source_loc_count].col_num = col_num;
+-    s->source_loc_count++;
+-    s->line_number_last_pc = pc;
+-    s->line_number_last = line_num;
+-    s->col_number_last = col_num;
++    s->pass->source_loc_slots[s->pass->source_loc_count].pc = pc;
++    s->pass->source_loc_slots[s->pass->source_loc_count].line_num = line_num;
++    s->pass->source_loc_slots[s->pass->source_loc_count].col_num = col_num;
++    s->pass->source_loc_count++;
++    s->pass->line_number_last_pc = pc;
++    s->pass->line_number_last = line_num;
++    s->pass->col_number_last = col_num;
+ }
+ 
+ static __exception int compute_pc2line_info(JSFunctionDef *s)
+ {
+-    if (s->source_loc_slots) {
++    if (s->pass->source_loc_slots) {
+         int last_line_num = s->line_num;
+         int last_col_num = s->col_num;
+         uint32_t last_pc = 0;
+         int i;
+ 
+-        js_dbuf_init(s->ctx, &s->pc2line);
+-        for (i = 0; i < s->source_loc_count; i++) {
+-            uint32_t pc = s->source_loc_slots[i].pc;
+-            int line_num = s->source_loc_slots[i].line_num;
+-            int col_num = s->source_loc_slots[i].col_num;
++        js_dbuf_init(s->ctx, &s->pass->pc2line);
++        for (i = 0; i < s->pass->source_loc_count; i++) {
++            uint32_t pc = s->pass->source_loc_slots[i].pc;
++            int line_num = s->pass->source_loc_slots[i].line_num;
++            int col_num = s->pass->source_loc_slots[i].col_num;
+             int diff_pc, diff_line, diff_col;
+ 
+             if (unlikely(js_poll_interrupts(s->ctx)))
+@@ -36002,15 +36016,15 @@
+             if (diff_line >= PC2LINE_BASE &&
+                 diff_line < PC2LINE_BASE + PC2LINE_RANGE &&
+                 diff_pc <= PC2LINE_DIFF_PC_MAX) {
+-                dbuf_putc(&s->pc2line, (diff_line - PC2LINE_BASE) +
++                dbuf_putc(&s->pass->pc2line, (diff_line - PC2LINE_BASE) +
+                           diff_pc * PC2LINE_RANGE + PC2LINE_OP_FIRST);
+             } else {
+                 /* longer encoding */
+-                dbuf_putc(&s->pc2line, 0);
+-                dbuf_put_leb128(&s->pc2line, diff_pc);
+-                dbuf_put_sleb128(&s->pc2line, diff_line);
+-            }
+-            dbuf_put_sleb128(&s->pc2line, diff_col);
++                dbuf_putc(&s->pass->pc2line, 0);
++                dbuf_put_leb128(&s->pass->pc2line, diff_pc);
++                dbuf_put_sleb128(&s->pass->pc2line, diff_line);
++            }
++            dbuf_put_sleb128(&s->pass->pc2line, diff_col);
+ 
+             last_pc = pc;
+             last_line_num = line_num;
+@@ -36165,8 +36179,8 @@
+ static int compact_label(const JSFunctionDef *s, const LabelSlot *label)
+ {
+     int n = label->jumps_before;
+-    assert(label->addr >= 0 && n <= s->jump_count);
+-    return label->addr - (n ? s->jump_slots[n - 1].removed : 0);
++    assert(label->addr >= 0 && n <= s->pass->jump_count);
++    return label->addr - (n ? s->pass->jump_slots[n - 1].removed : 0);
+ }
+ 
+ /* Jumps and source locations are emitted in PC order. Keep the original
+@@ -36176,8 +36190,8 @@
+ static void compact_jumps(JSFunctionDef *s, DynBuf *bc)
+ {
+     int i, src = 0, removed = 0, loc = 0;
+-    for (i = 0; i < s->jump_count; i++) {
+-        JumpSlot *jp = &s->jump_slots[i];
++    for (i = 0; i < s->pass->jump_count; i++) {
++        JumpSlot *jp = &s->pass->jump_slots[i];
+         const LabelSlot *ls = &s->label_slots[jp->label];
+         int op = jp->op, size = jp->size, pos = jp->pos, diff;
+         jp->pos -= removed;
+@@ -36195,8 +36209,8 @@
+             if (removed)
+                 memmove(bc->buf + src - removed, bc->buf + src, pos + jp->size - src);
+             src = pos + size;
+-            while (loc < s->source_loc_count && s->source_loc_slots[loc].pc <= (uint32_t)pos)
+-                s->source_loc_slots[loc++].pc -= removed;
++            while (loc < s->pass->source_loc_count && s->pass->source_loc_slots[loc].pc <= (uint32_t)pos)
++                s->pass->source_loc_slots[loc++].pc -= removed;
+             removed += size - jp->size;
+         }
+         jp->removed = removed;
+@@ -36204,11 +36218,11 @@
+     if (removed) {
+         memmove(bc->buf + src - removed, bc->buf + src, bc->size - src);
+         bc->size -= removed;
+-        while (loc < s->source_loc_count)
+-            s->source_loc_slots[loc++].pc -= removed;
+-    }
+-    for (i = 0; i < s->jump_count; i++) {
+-        const JumpSlot *jp = &s->jump_slots[i];
++        while (loc < s->pass->source_loc_count)
++            s->pass->source_loc_slots[loc++].pc -= removed;
++    }
++    for (i = 0; i < s->pass->jump_count; i++) {
++        const JumpSlot *jp = &s->pass->jump_slots[i];
+         int diff = compact_label(s, &s->label_slots[jp->label]) - jp->pos;
+         switch (jp->size) {
+         case 1:
+@@ -36246,19 +36260,19 @@
+     cc.bc_len = bc_len = s->byte_code.size;
+     js_dbuf_init(ctx, &bc_out);
+ 
+-    if (s->jump_size) {
+-        s->jump_slots = js_mallocz(s->ctx, sizeof(*s->jump_slots) * s->jump_size);
+-        if (s->jump_slots == NULL)
++    if (s->pass->jump_size) {
++        s->pass->jump_slots = js_mallocz(s->ctx, sizeof(*s->pass->jump_slots) * s->pass->jump_size);
++        if (s->pass->jump_slots == NULL)
+             return -1;
+     }
+ 
+-    if (s->source_loc_size) {
+-        s->source_loc_slots = js_malloc(s->ctx, sizeof(*s->source_loc_slots) * s->source_loc_size);
+-        if (s->source_loc_slots == NULL)
++    if (s->pass->source_loc_size) {
++        s->pass->source_loc_slots = js_malloc(s->ctx, sizeof(*s->pass->source_loc_slots) * s->pass->source_loc_size);
++        if (s->pass->source_loc_slots == NULL)
+             return -1;
+-        s->line_number_last = s->line_num;
+-        s->col_number_last = s->col_num;
+-        s->line_number_last_pc = 0;
++        s->pass->line_number_last = s->line_num;
++        s->pass->col_number_last = s->col_num;
++        s->pass->line_number_last_pc = 0;
+     }
+ 
+     /* initialize the 'home_object' variable if needed */
+@@ -36345,7 +36359,7 @@
+                 ls = &label_slots[label];
+                 assert(ls->addr == -1);
+                 ls->addr = bc_out.size;
+-                ls->jumps_before = s->jump_count;
++                ls->jumps_before = s->pass->jump_count;
+             }
+             break;
+ 
+@@ -36449,7 +36463,7 @@
+             }
+             assert(label >= 0 && label < s->label_count);
+             ls = &label_slots[label];
+-            jp = &s->jump_slots[s->jump_count++];
++            jp = &s->pass->jump_slots[s->pass->jump_count++];
+             jp->op = op;
+             jp->size = 4;
+             jp->pos = bc_out.size + 1;
+@@ -36507,7 +36521,7 @@
+                 label = find_jump_target(s, label, &op1);
+                 assert(label >= 0 && label < s->label_count);
+                 add_pc2line_info(s, bc_out.size, line_num, col_num);
+-                jp = &s->jump_slots[s->jump_count++];
++                jp = &s->pass->jump_slots[s->pass->jump_count++];
+                 jp->op = op;
+                 jp->size = 4;
+                 jp->pos = bc_out.size + 5;
+@@ -37004,11 +37018,11 @@
+         }
+     }
+ 
+-    if (s->jump_count && !dbuf_error(&bc_out))
++    if (s->pass->jump_count && !dbuf_error(&bc_out))
+         compact_jumps(s, &bc_out);
+ 
+-    js_free(ctx, s->jump_slots);
+-    s->jump_slots = NULL;
++    js_free(ctx, s->pass->jump_slots);
++    s->pass->jump_slots = NULL;
+     js_free(ctx, s->label_slots);
+     s->label_slots = NULL;
+     /* The last rewrite owns every atom now. Release its input before
+@@ -37018,9 +37032,9 @@
+     s->use_short_opcodes = true;
+     if (!dbuf_error(&s->byte_code) && compute_pc2line_info(s))
+         return -1;
+-    js_free(ctx, s->source_loc_slots);
+-    s->source_loc_slots = NULL;
+-    if (dbuf_error(&s->byte_code) || dbuf_error(&s->pc2line)) {
++    js_free(ctx, s->pass->source_loc_slots);
++    s->pass->source_loc_slots = NULL;
++    if (dbuf_error(&s->byte_code) || dbuf_error(&s->pass->pc2line)) {
+         JS_ThrowOutOfMemory(ctx);
+         return -1;
+     }
+@@ -37396,7 +37410,7 @@
+ /* create a function object from a function definition. The function
+    definition is freed. All the child functions are also created. It
+    must be done this way to resolve all the variables. */
+-static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd, bool scan)
++static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd, bool scan, JSCodePass *pass)
+ {
+     JSValue func_obj;
+     JSFunctionBytecode *b;
+@@ -37471,7 +37485,7 @@
+ 
+         fd1 = list_entry(el, JSFunctionDef, link);
+         cpool_idx = fd1->parent_cpool_idx;
+-        func_obj = js_create_function(ctx, fd1, scan);
++        func_obj = js_create_function(ctx, fd1, scan, pass);
+         if (JS_IsException(func_obj))
+             goto fail;
+         /* save it in the constant pool */
+@@ -37491,6 +37505,10 @@
+     }
+ #endif
+ 
++    /* Children have finished. No parent has attached this descriptor yet. */
++    memset(pass, 0, sizeof(*pass));
++    js_dbuf_init(ctx, &pass->pc2line);
++    fd->pass = pass;
+     if (resolve_variables(ctx, fd))
+         goto fail;
+     if (fd->declarations) {
+@@ -37535,9 +37553,9 @@
+ 
+     /* Pack small line tables after the instructions. Keep a large table
+        separate to avoid a second large allocation at peak compile time. */
+-    inline_pc2line = fd->pc2line.size > 0 && fd->pc2line.size <= 4096;
++    inline_pc2line = fd->pass->pc2line.size > 0 && fd->pass->pc2line.size <= 4096;
+     if (inline_pc2line)
+-        function_size += fd->pc2line.size;
++        function_size += fd->pass->pc2line.size;
+     b = js_mallocz(ctx, function_size);
+     if (!b)
+         goto fail;
+@@ -37577,18 +37595,18 @@
+     b->line_num = fd->line_num;
+     b->col_num = fd->col_num;
+ 
+-    b->pc2line_len = fd->pc2line.size;
++    b->pc2line_len = fd->pass->pc2line.size;
+     if (inline_pc2line) {
+         b->inline_pc2line = true;
+         b->pc2line_buf = b->byte_code_buf + b->byte_code_len;
+-        memcpy(b->pc2line_buf, fd->pc2line.buf, fd->pc2line.size);
+-        dbuf_free(&fd->pc2line);
+-    } else if (fd->pc2line.size) {
+-        b->pc2line_buf = js_realloc_rt(ctx->rt, fd->pc2line.buf, fd->pc2line.size);
++        memcpy(b->pc2line_buf, fd->pass->pc2line.buf, fd->pass->pc2line.size);
++        dbuf_free(&fd->pass->pc2line);
++    } else if (fd->pass->pc2line.size) {
++        b->pc2line_buf = js_realloc_rt(ctx->rt, fd->pass->pc2line.buf, fd->pass->pc2line.size);
+         if (!b->pc2line_buf)
+-            b->pc2line_buf = fd->pc2line.buf;
++            b->pc2line_buf = fd->pass->pc2line.buf;
+     } else {
+-        dbuf_free(&fd->pc2line);
++        dbuf_free(&fd->pass->pc2line);
+     }
+     b->source_offset = fd->source_offset;
+     b->source = fd->source;
+@@ -38724,7 +38742,8 @@
+         m->has_tla = fd->has_await;
+ 
+     /* create the function object and all the enclosed functions */
+-    fun_obj = js_create_function(ctx, fd, scan);
++    JSCodePass pass;
++    fun_obj = js_create_function(ctx, fd, scan, &pass);
+     if (JS_IsException(fun_obj))
+         goto fail1;
+     /* Could add a flag to avoid resolution if necessary */
