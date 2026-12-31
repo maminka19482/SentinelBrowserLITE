@@ -1,0 +1,218 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -870,12 +870,15 @@
+                           definition */
+ } JSVarDef;
+ 
+-/* The hoisting pool index and private-field parser state expire once
+-   bytecode is emitted. Keep full scope indices for direct eval and I/O. */
++/* Small functions encode scope links in the spare byte of each local.
++   Keep full coordinates for other functions and deserialized bytecode. */
++typedef struct JSLocalScope {
++    int level, next;
++} JSLocalScope;
++
+ typedef struct JSLocal {
+     JSAtom var_name;
+-    int scope_level;
+-    int scope_next;
++    uint8_t scope;
+     uint8_t is_const : 1;
+     uint8_t is_lexical : 1;
+     uint8_t is_captured : 1;
+@@ -883,12 +886,26 @@
+     uint16_t var_ref_idx;
+ } JSLocal;
+ 
+-static void store_locals(JSLocal *dest, const JSVarDef *src, int count)
++static bool compact_scopes(const JSVarDef *vars, int count)
++{
++    for (int i = 0; i < count; i++) {
++        if ((unsigned)vars[i].scope_level > 15 ||
++            vars[i].scope_next < ARG_SCOPE_END || vars[i].scope_next > 13)
++            return false;
++    }
++    return true;
++}
++
++static void store_locals(JSLocal *dest, JSLocalScope *wide, const JSVarDef *src, int count)
+ {
+     for (int i = 0; i < count; i++) {
+         dest[i].var_name = src[i].var_name;
+-        dest[i].scope_level = src[i].scope_level;
+-        dest[i].scope_next = src[i].scope_next;
++        if (wide) {
++            wide[i].level = src[i].scope_level;
++            wide[i].next = src[i].scope_next;
++        } else {
++            dest[i].scope = (src[i].scope_level << 4) | (src[i].scope_next + 2);
++        }
+         dest[i].is_const = src[i].is_const;
+         dest[i].is_lexical = src[i].is_lexical;
+         dest[i].is_captured = src[i].is_captured;
+@@ -945,6 +962,7 @@
+     uint8_t inline_pc2line : 1; /* compiler only, never serialized */
+     uint8_t has_code : 1; /* reader may fail before installing instructions */
+     uint8_t shared_source : 1;
++    bool wide_scopes; /* storage only, never serialized */
+     int byte_code_len;
+     JSAtom func_name;
+     uint16_t arg_count;
+@@ -981,12 +999,26 @@
+     return b->has_vardefs ? (JSLocal *)(bc_pool(b) + b->cpool_count) : NULL;
+ }
+ 
++static inline JSLocalScope *bc_scopes(JSFunctionBytecode *b)
++{
++    return (JSLocalScope *)(bc_locals(b) + b->arg_count + b->var_count);
++}
++
++static inline JSLocalScope local_scope(JSFunctionBytecode *b, const JSLocal *vd)
++{
++    if (b->wide_scopes)
++        return bc_scopes(b)[vd - bc_locals(b)];
++    return (JSLocalScope){vd->scope >> 4, (vd->scope & 15) - 2};
++}
++
+ static inline JSClosureVar *bc_closures(JSFunctionBytecode *b)
+ {
+-    JSLocal *vars = (JSLocal *)(bc_pool(b) + b->cpool_count);
+-    if (b->has_vardefs)
+-        vars += b->arg_count + b->var_count;
+-    return (JSClosureVar *)vars;
++    if (!b->has_vardefs)
++        return (JSClosureVar *)(bc_pool(b) + b->cpool_count);
++    JSLocalScope *scopes = bc_scopes(b);
++    if (b->wide_scopes)
++        scopes += b->arg_count + b->var_count;
++    return (JSClosureVar *)scopes;
+ }
+ 
+ /* Instructions immediately follow the closure table in both layouts. */
+@@ -7988,7 +8020,8 @@
+     memory_used_count = 0;
+     js_func_size = sizeof(*b);
+     if (b->has_vardefs) {
+-        js_func_size += (b->arg_count + b->var_count) * sizeof(JSLocal);
++        js_func_size += (b->arg_count + b->var_count) *
++            (sizeof(JSLocal) + (b->wide_scopes ? sizeof(JSLocalScope) : 0));
+     }
+     if (b->cpool_count) {
+         js_func_size += b->cpool_count * sizeof(JSValue);
+@@ -34434,8 +34467,8 @@
+                    vd->is_const ? "const" :
+                    vd->is_lexical ? "let" : "var",
+                    JS_AtomGetStr(ctx, atom_buf, sizeof(atom_buf), vd->var_name));
+-            if (vd->scope_level)
+-                printf(" [level:%d next:%d]", vd->scope_level, vd->scope_next);
++            if (local_scope(b, vd).level)
++                printf(" [level:%d next:%d]", local_scope(b, vd).level, local_scope(b, vd).next);
+             printf("\n");
+         }
+     }
+@@ -35604,11 +35637,11 @@
+     /* Add lexical variables in scope at the point of evaluation */
+     for (i = scope_idx; i >= 0;) {
+         vd = &bc_locals(b)[b->arg_count + i];
+-        if (vd->scope_level > 0) {
++        if (local_scope(b, vd).level > 0) {
+             JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
+             set_closure_from_var(ctx, cv, vd, i);
+         }
+-        i = vd->scope_next;
++        i = local_scope(b, vd).next;
+     }
+     is_arg_scope = (i == ARG_SCOPE_END);
+     if (!is_arg_scope) {
+@@ -35626,7 +35659,7 @@
+         /* Add local non lexical variables */
+         for(i = 0; i < b->var_count; i++) {
+             vd = &bc_locals(b)[b->arg_count + i];
+-            if (vd->scope_level == 0 && vd->var_name != JS_ATOM__ret_) {
++            if (local_scope(b, vd).level == 0 && vd->var_name != JS_ATOM__ret_) {
+                 JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
+                 set_closure_from_var(ctx, cv, vd, i);
+             }
+@@ -35635,7 +35668,7 @@
+         /* only add pseudo variables */
+         for(i = 0; i < b->var_count; i++) {
+             vd = &bc_locals(b)[b->arg_count + i];
+-            if (vd->scope_level == 0 && is_var_in_arg_scope(vd->var_name, vd->var_kind)) {
++            if (local_scope(b, vd).level == 0 && is_var_in_arg_scope(vd->var_name, vd->var_kind)) {
+                 JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
+                 set_closure_from_var(ctx, cv, vd, i);
+             }
+@@ -38015,7 +38048,10 @@
+ 
+     cpool_offset = BC_POOL_OFFSET;
+     function_size = cpool_offset + fd->cpool_count * sizeof(*fd->cpool);
+-    function_size += (fd->arg_count + fd->var_count) * sizeof(JSLocal);
++    bool wide_scopes = !compact_scopes(fd->args, fd->arg_count) ||
++                       !compact_scopes(fd->vars, fd->var_count);
++    function_size += (fd->arg_count + fd->var_count) *
++        (sizeof(JSLocal) + (wide_scopes ? sizeof(JSLocalScope) : 0));
+     function_size += fd->closure_var_count * sizeof(*fd->closure_var);
+     byte_code_offset = function_size;
+     function_size += fd->byte_code.size;
+@@ -38040,10 +38076,13 @@
+     b->func_name = fd->func_name;
+     if (fd->arg_count + fd->var_count > 0) {
+         b->has_vardefs = true;
+-        store_locals(bc_locals(b), fd->args, fd->arg_count);
+-        store_locals(bc_locals(b) + fd->arg_count, fd->vars, fd->var_count);
+         b->var_count = fd->var_count;
+         b->arg_count = fd->arg_count;
++        b->wide_scopes = wide_scopes;
++        JSLocalScope *wide = wide_scopes ? bc_scopes(b) : NULL;
++        store_locals(bc_locals(b), wide, fd->args, fd->arg_count);
++        store_locals(bc_locals(b) + fd->arg_count, wide ? wide + fd->arg_count : NULL,
++                     fd->vars, fd->var_count);
+         b->defined_arg_count = fd->defined_arg_count;
+         b->var_ref_count = fd->var_ref_count;
+         js_free(ctx, fd->args);
+@@ -39825,8 +39864,8 @@
+         for(i = 0; i < b->arg_count + b->var_count; i++) {
+             JSLocal *vd = &bc_locals(b)[i];
+             bc_put_atom(s, vd->var_name);
+-            bc_put_leb128(s, vd->scope_level);
+-            bc_put_leb128(s, vd->scope_next + 1);
++            bc_put_leb128(s, local_scope(b, vd).level);
++            bc_put_leb128(s, local_scope(b, vd).next + 1);
+             flags = idx = 0;
+             bc_set_flags(&flags, &idx, vd->var_kind, 4);
+             bc_set_flags(&flags, &idx, vd->is_const, 1);
+@@ -40776,7 +40815,8 @@
+     }
+     bc.has_vardefs = local_count != 0;
+     function_size = cpool_offset + bc.cpool_count * sizeof(JSValue);
+-    function_size += local_count * sizeof(JSLocal);
++    bc.wide_scopes = local_count != 0;
++    function_size += local_count * (sizeof(JSLocal) + sizeof(JSLocalScope));
+     function_size += bc.closure_var_count * sizeof(JSClosureVar);
+     byte_code_offset = function_size;
+     function_size += bc.byte_code_len;
+@@ -40814,11 +40854,12 @@
+             JSLocal *vd = &bc_locals(b)[i];
+             if (bc_get_atom(s, &vd->var_name))
+                 goto fail;
+-            if (bc_get_leb128_int(s, &vd->scope_level))
++            JSLocalScope *scope = &bc_scopes(b)[i];
++            if (bc_get_leb128_int(s, &scope->level))
+                 goto fail;
+-            if (bc_get_leb128_int(s, &vd->scope_next))
++            if (bc_get_leb128_int(s, &scope->next))
+                 goto fail;
+-            vd->scope_next--;
++            scope->next--;
+             if (bc_get_u8(s, &v8))
+                 goto fail;
+             idx = 0;
+@@ -40837,7 +40878,7 @@
+                               vd->is_const ? 'C' : '.',
+                               vd->is_lexical ? 'L' : '.',
+                               vd->is_captured ? 'X' : '.',
+-                              vd->scope_level);
++                              scope->level);
+                 print_atom(s->ctx, vd->var_name);
+                 printf("\n");
+             }

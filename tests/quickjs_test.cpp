@@ -537,6 +537,17 @@ void closure_storage() {
             return eval('x + z') + read() + read();
         }
         if (scoped(2) !== 35) return false;
+        // Exercise both packed and full scope links, including parameter
+        // scope termination and a local index above the four-bit range.
+        function compact(a, b = eval('a + 1')) {
+            let x = 4;
+            { let x = 6; return eval('a + b + x'); }
+        }
+        function wide(a, b = eval('a + 1')) {
+            let x0 = 1, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 = 7;
+            { let x = 6; return eval('a + b + x + x0 + x15'); }
+        }
+        if (compact(2) !== 11 || wide(2) !== 19) return false;
         // Grow properties without disturbing the home pointer or captures.
         const bare = () => 42;
         const derived = {__proto__: {x: 42}, getX() { return super.x; }};
