@@ -6,6 +6,53 @@
 #include <string>
 
 namespace {
+void collector_regions() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // Mix small cycles with large shapes and bytecode. Keep half the graph
+    // rooted while the collector releases and reuses the other regions.
+    std::string source = "(function(){const nodes=[];function read(x){";
+    for (int i = 0; i < 300; ++i) source += "x++;";
+    source += R"JS(return x;}
+        for (let i = 0; i < 1024; i++) {
+            const obj = {i, run: () => read(obj.i)};
+            obj.self = obj;
+            for (let j = 0; j < 64; j++) obj['k' + j] = j;
+            Object.defineProperty(obj, 'i', {writable: false});
+            if (i % 2) nodes.push(obj);
+        }
+        return () => nodes.every((n, i) => n.self === n && n.k63 === 63 && n.run() === 301 + 2*i);
+    })())JS";
+    JSMemoryUsage before{};
+    JS_ComputeMemoryUsage(rt, &before);
+    JS_SetMemoryLimit(rt, before.malloc_size + 256 * 1024);
+    auto failed = JS_Eval(ctx, source.data(), source.size(), "regions.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsException(failed));
+    JS_SetMemoryLimit(rt, 0);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_RunGC(rt);
+    for (int i = 0; i < 3; ++i) {
+        auto read = JS_Eval(ctx, source.data(), source.size(), "regions.js", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsFunction(ctx, read));
+        JS_RunGC(rt);
+        auto result = JS_Call(ctx, read, JS_UNDEFINED, 0, nullptr);
+        CHECK(JS_IsBool(result) && JS_ToBool(ctx, result));
+        JS_FreeValue(ctx, result);
+        JS_FreeValue(ctx, read);
+        JS_RunGC(rt);
+        JSMemoryUsage after{};
+        JS_ComputeMemoryUsage(rt, &after);
+        // The first execution materializes lazy built-ins in the realm.
+        if (i == 0) before.obj_count = after.obj_count;
+        CHECK(after.obj_count == before.obj_count);
+        CHECK(after.js_func_count == before.js_func_count);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void compiler_recovery() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -814,6 +861,7 @@ void packed_positions() {
 }
 
 int main() {
+    collector_regions();
     compiler_recovery();
     local_indices();
     weak_targets();

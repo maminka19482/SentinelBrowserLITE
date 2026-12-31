@@ -1,0 +1,734 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -285,10 +285,10 @@
+    the object body. The 8-byte size keeps user_data JS_ARENA_ALIGN-aligned. */
+ typedef struct JSMallocBlockHeader {
+     union {
+-        uint16_t block_idx;   /* JS_ARENA_FREE_NIL => large or zero-size block */
++        uint16_t block_idx;   /* low 16 bits of region for standalone blocks */
+         uint16_t free_next;   /* next free block index while on a free list */
+     } u;
+-    uint8_t  block_size_idx;
++    uint8_t  block_size_idx; /* high bit set: standalone, remaining bits index region */
+     /* GC/refcount header merged into the allocator header:
+        the object body keeps only JSGCObjectHeader.link (no ref_count/flags). */
+     uint8_t  detached : 1; /* JSVarRef owns its value */
+@@ -305,11 +305,26 @@
+     uint8_t  block_size_idx;
+     uint16_t n_used_blocks;
+     uint16_t n_blocks;
++    uint32_t region;
+     uint16_t first_free_block;    /* JS_ARENA_FREE_NIL if none */
+     _Alignas(JS_ARENA_ALIGN) uint8_t blocks[];
+ } JSArena;
+ 
++/* A link identifies a 4 KiB arena and an aligned offset, or a standalone
++   allocation at offset zero. Region zero is reserved for list heads. */
++typedef union {
++    uint8_t *base;
++    uint32_t next_free;
++} JSRegion;
++
++enum { GC_LIVE, GC_ZERO, GC_TEMP, GC_HEAD_COUNT };
++struct JSGCObjectHeader {
++    uint32_t prev, next;
++};
++
+ typedef struct JSArenaState {
++    JSRegion *regions;
++    uint32_t capacity, first_free;
+     struct list_head arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
+     struct list_head free_arena_list[JS_ARENA_BLOCK_SIZE_COUNT];
+     _Alignas(JS_ARENA_ALIGN) uint8_t zero_size_block[sizeof(JSMallocBlockHeader)];
+@@ -364,12 +379,7 @@
+     JSClass *class_array;
+ 
+     struct list_head context_list; /* list of JSContext.link */
+-    /* list of JSGCObjectHeader.link. List of allocated GC objects (used
+-       by the garbage collector) */
+-    struct list_head gc_obj_list;
+-    /* list of JSGCObjectHeader.link. Used during JS_FreeValueRT() */
+-    struct list_head gc_zero_ref_count_list;
+-    struct list_head tmp_obj_list; /* used during GC */
++    JSGCObjectHeader gc_heads[GC_HEAD_COUNT];
+     JSGCPhaseEnum gc_phase : 8;
+     size_t malloc_gc_threshold;
+ #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+@@ -472,13 +482,6 @@
+ /* header for GC objects. GC objects are C data structures with a
+    reference count that can reference other GC objects. JS Objects are
+    a particular type of GC object. */
+-struct JSGCObjectHeader {
+-    /* ref_count/gc_obj_type/mark live in the allocator block header (js_rc(p),
+-       the 8 bytes before every allocation); only the GC list link remains in
+-       the object body. */
+-    struct list_head link;
+-};
+-
+ /* Accessors for the reference count and GC mark/type. These fields live in the
+    arena block header (the 8 bytes before every allocation, reached via
+    js_rc()), not in the object body. The macros yield lvalues, and the argument
+@@ -1721,7 +1724,6 @@
+ static JSAtom js_symbol_to_atom(JSContext *ctx, JSValueConst val);
+ static void add_gc_object(JSRuntime *rt, JSGCObjectHeader *h,
+                           JSGCObjectTypeEnum type);
+-static void remove_gc_object(JSGCObjectHeader *h);
+ static void js_async_function_free0(JSRuntime *rt, JSAsyncFunctionData *s);
+ static JSValue js_instantiate_prototype(JSContext *ctx, JSObject *p, JSAtom atom, void *opaque);
+ static JSValue js_module_ns_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
+@@ -1909,7 +1911,7 @@
+ {
+     JSArenaState *s = &rt->arena_state;
+     int i;
+-    arena_zero_block(rt)->u.block_idx = JS_ARENA_FREE_NIL;
++    arena_zero_block(rt)->block_size_idx = 0x80;
+     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
+         init_list_head(&s->arena_list[i]);
+         init_list_head(&s->free_arena_list[i]);
+@@ -1920,6 +1922,93 @@
+                                     unsigned int block_size)
+ {
+     return ar->blocks + (size_t)idx * block_size;
++}
++
++_Static_assert(JS_ARENA_SIZE <= 4096 && JS_ARENA_ALIGN == 8 && JS_ARENA_BLOCK_SIZE_COUNT <= 128,
++               "collector link encoding requires 9 offset bits and 7 size class bits");
++
++/* Register backing storage before handing it out. Adding or moving a GC
++   node must never allocate, including during exception cleanup. */
++static uint32_t register_region(JSRuntime *rt, void *base, size_t pending)
++{
++    JSArenaState *s = &rt->arena_state;
++    uint32_t i = s->first_free;
++    if (!i) {
++        uint32_t cap = s->capacity ? s->capacity * 2 : 64;
++        size_t delta = (cap - s->capacity) * sizeof(JSRegion);
++        JSMallocState *ms = &rt->malloc_state;
++        JSRegion *table;
++        if (cap > (1u << 23) || (ms->malloc_limit &&
++            (ms->malloc_size >= ms->malloc_limit || delta >= ms->malloc_limit - ms->malloc_size ||
++             pending >= ms->malloc_limit - ms->malloc_size - delta)))
++            return 0;
++        table = s->regions ? rt->mf.js_realloc(ms->opaque, s->regions, cap * sizeof(JSRegion)) :
++                             rt->mf.js_malloc(ms->opaque, cap * sizeof(JSRegion));
++        if (!table)
++            return 0;
++        ms->malloc_size += delta;
++        s->regions = table;
++        i = s->capacity ? s->capacity : 1;
++        for (uint32_t j = i; j < cap; j++)
++            table[j].next_free = j + 1 < cap ? j + 1 : 0;
++        s->capacity = cap;
++    }
++    s->first_free = s->regions[i].next_free;
++    s->regions[i].base = base;
++    return i;
++}
++
++static void release_region(JSRuntime *rt, uint32_t i)
++{
++    JSArenaState *s = &rt->arena_state;
++    assert(i && i < s->capacity);
++    s->regions[i].next_free = s->first_free;
++    s->first_free = i;
++}
++
++static inline uint32_t standalone_region(const JSMallocBlockHeader *b)
++{
++    return ((uint32_t)(b->block_size_idx & 0x7f) << 16) | b->u.block_idx;
++}
++
++static inline uint32_t gc_id(JSGCObjectHeader *h)
++{
++    JSMallocBlockHeader *b = js_rc(h);
++    if (unlikely(b->block_size_idx & 0x80))
++        return standalone_region(b) << 9;
++    size_t offset = sizeof(JSArena) + (size_t)b->u.block_idx * arena_block_sizes[b->block_size_idx];
++    JSArena *ar = (JSArena *)((uint8_t *)b - offset);
++    offset += sizeof(*b);
++    assert(offset < 4096 && offset % 8 == 0);
++    return (ar->region << 9) | (uint32_t)(offset / 8);
++}
++
++static inline JSGCObjectHeader *gc_node(JSRuntime *rt, uint32_t id)
++{
++    if (unlikely(id < GC_HEAD_COUNT))
++        return &rt->gc_heads[id];
++    return (JSGCObjectHeader *)(rt->arena_state.regions[id >> 9].base + (id & 511) * 8);
++}
++
++static inline void gc_init(JSRuntime *rt, uint32_t head)
++{
++    rt->gc_heads[head].prev = rt->gc_heads[head].next = head;
++}
++
++static inline void gc_insert_before(JSRuntime *rt, JSGCObjectHeader *h, uint32_t next)
++{
++    JSGCObjectHeader *after = gc_node(rt, next);
++    uint32_t id = gc_id(h);
++    h->prev = after->prev;
++    h->next = next;
++    gc_node(rt, h->prev)->next = id;
++    after->prev = id;
++}
++
++static inline void gc_unlink(JSRuntime *rt, JSGCObjectHeader *h)
++{
++    gc_node(rt, h->prev)->next = h->next;
++    gc_node(rt, h->next)->prev = h->prev;
+ }
+ 
+ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
+@@ -1934,6 +2023,11 @@
+                           sizeof(JSArena) + (size_t)n_blocks * block_size);
+     if (!ar)
+         return NULL;
++    ar->region = register_region(rt, ar, block_size);
++    if (!ar->region) {
++        rt->mf.js_free(rt->malloc_state.opaque, ar);
++        return NULL;
++    }
+     ar->block_size_idx = block_size_idx;
+     ar->n_blocks = n_blocks;
+     ar->n_used_blocks = 0;
+@@ -1951,27 +2045,23 @@
+     return ar;
+ }
+ 
+-static no_inline void *arena_malloc_large(JSRuntime *rt, size_t size)
++static no_inline void *arena_large(JSRuntime *rt, size_t size, bool clear)
+ {
+     JSMallocBlockHeader *b;
+-    b = rt->mf.js_malloc(rt->malloc_state.opaque,
+-                         sizeof(JSMallocBlockHeader) + size);
++    uint32_t region;
++    if (size > SIZE_MAX - sizeof(*b))
++        return NULL;
++    b = clear ? rt->mf.js_calloc(rt->malloc_state.opaque, 1, sizeof(*b) + size) :
++                rt->mf.js_malloc(rt->malloc_state.opaque, sizeof(*b) + size);
+     if (!b)
+         return NULL;
+-    b->u.block_idx = JS_ARENA_FREE_NIL;
+-    b->block_size_idx = 0xff; /* fail safe */
+-    return b->user_data;
+-}
+-
+-static no_inline void *arena_calloc_large(JSRuntime *rt, size_t size)
+-{
+-    JSMallocBlockHeader *b;
+-    b = rt->mf.js_calloc(rt->malloc_state.opaque, 1,
+-                         sizeof(JSMallocBlockHeader) + size);
+-    if (!b)
++    region = register_region(rt, b->user_data, size);
++    if (!region) {
++        rt->mf.js_free(rt->malloc_state.opaque, b);
+         return NULL;
+-    b->u.block_idx = JS_ARENA_FREE_NIL;
+-    b->block_size_idx = 0xff; /* fail safe */
++    }
++    b->u.block_idx = (uint16_t)region;
++    b->block_size_idx = 0x80 | (region >> 16);
+     return b->user_data;
+ }
+ 
+@@ -2010,7 +2100,7 @@
+             list_del(&ar->free_link);
+         return b->user_data;
+     } else {
+-        return arena_malloc_large(rt, size);
++        return arena_large(rt, size, false);
+     }
+ }
+ 
+@@ -2021,11 +2111,12 @@
+     if (!ptr)
+         return;
+     b = container_of(ptr, JSMallocBlockHeader, user_data);
+-    if (unlikely(b->u.block_idx == JS_ARENA_FREE_NIL)) {
++    if (unlikely(b->block_size_idx & 0x80)) {
+         /* large or zero-size block */
+         if (b == arena_zero_block(rt)) {
+             /* nothing to do */
+         } else {
++            release_region(rt, standalone_region(b));
+             rt->mf.js_free(rt->malloc_state.opaque, b);
+         }
+     } else {
+@@ -2042,6 +2133,7 @@
+                      &rt->arena_state.free_arena_list[block_size_idx]);
+         ar->n_used_blocks--;
+         if (unlikely(ar->n_used_blocks == 0)) {
++            release_region(rt, ar->region);
+             list_del(&ar->link);
+             list_del(&ar->free_link);
+             rt->mf.js_free(rt->malloc_state.opaque, ar);
+@@ -2056,7 +2148,7 @@
+     if (!ptr)
+         return 0;
+     b = container_of(ptr, JSMallocBlockHeader, user_data);
+-    if (b->u.block_idx == JS_ARENA_FREE_NIL) {
++    if (b->block_size_idx & 0x80) {
+         if (b == arena_zero_block(rt)) {
+             return 0;
+         } else {
+@@ -2076,7 +2168,7 @@
+ 
+     /* js_realloc_rt already handles ptr == NULL and size == 0 */
+     b = container_of(ptr, JSMallocBlockHeader, user_data);
+-    if (b->u.block_idx == JS_ARENA_FREE_NIL) {
++    if (b->block_size_idx & 0x80) {
+         if (b == arena_zero_block(rt)) {
+             return js_arena_malloc(rt, size);
+         } else {
+@@ -2085,8 +2177,7 @@
+                                    sizeof(JSMallocBlockHeader) + size);
+             if (!nb)
+                 return NULL;
+-            nb->u.block_idx = JS_ARENA_FREE_NIL;
+-            nb->block_size_idx = 0xff;
++            rt->arena_state.regions[standalone_region(nb)].base = nb->user_data;
+             return nb->user_data;
+         }
+     } else {
+@@ -2134,7 +2225,7 @@
+     }
+     /* Large blocks come straight from the backing allocator, so let js_calloc
+        do the zeroing. */
+-    return arena_calloc_large(rt, n);
++    return arena_large(rt, n, true);
+ }
+ 
+ /* free any arenas still mapped at runtime teardown (normally none: empty
+@@ -2171,7 +2262,7 @@
+     if (unlikely(s->malloc_size + (count * size) > s->malloc_limit - 1))
+         return NULL;
+ 
+-    ptr = standalone ? arena_calloc_large(rt, count * size) : js_arena_calloc(rt, count, size);
++    ptr = standalone ? arena_large(rt, count * size, true) : js_arena_calloc(rt, count, size);
+     if (!ptr)
+         return NULL;
+ 
+@@ -2517,8 +2608,8 @@
+     rt->malloc_gc_threshold = 256 * 1024;
+ 
+     init_list_head(&rt->context_list);
+-    init_list_head(&rt->gc_obj_list);
+-    init_list_head(&rt->gc_zero_ref_count_list);
++    gc_init(rt, GC_LIVE);
++    gc_init(rt, GC_ZERO);
+     rt->gc_phase = JS_GC_PHASE_NONE;
+ 
+ #ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+@@ -2847,15 +2938,15 @@
+ 
+         /* remove the internal refcounts to display only the object
+            referenced externally */
+-        list_for_each(el, &rt->gc_obj_list) {
+-            p = list_entry(el, JSGCObjectHeader, link);
++        for (uint32_t id = rt->gc_heads[GC_LIVE].next; id != GC_LIVE; id = gc_node(rt, id)->next) {
++            p = gc_node(rt, id);
+             JS_GC_MARK(p) = 0;
+         }
+         gc_decref(rt);
+ 
+         header_done = false;
+-        list_for_each(el, &rt->gc_obj_list) {
+-            p = list_entry(el, JSGCObjectHeader, link);
++        for (uint32_t id = rt->gc_heads[GC_LIVE].next; id != GC_LIVE; id = gc_node(rt, id)->next) {
++            p = gc_node(rt, id);
+             if (JS_REF_COUNT(p) != 0) {
+                 if (!header_done) {
+                     printf("Object leaks:\n");
+@@ -2868,8 +2959,8 @@
+         }
+ 
+         count = 0;
+-        list_for_each(el, &rt->gc_obj_list) {
+-            p = list_entry(el, JSGCObjectHeader, link);
++        for (uint32_t id = rt->gc_heads[GC_LIVE].next; id != GC_LIVE; id = gc_node(rt, id)->next) {
++            p = gc_node(rt, id);
+             if (JS_REF_COUNT(p) == 0) {
+                 count++;
+             }
+@@ -2879,7 +2970,7 @@
+     }
+ #endif
+ 
+-    assert(list_empty(&rt->gc_obj_list));
++    assert(rt->gc_heads[GC_LIVE].next == GC_LIVE);
+ 
+     /* free the classes */
+     for(i = 0; i < rt->class_count; i++) {
+@@ -3018,6 +3109,8 @@
+     leak &= check_dump_flag(rt, JS_ABORT_ON_LEAKS);
+ 
+     js_arena_free_all(rt);
++    if (rt->arena_state.regions)
++        rt->mf.js_free(rt->malloc_state.opaque, rt->arena_state.regions);
+ 
+     {
+         JSMallocState *ms = &rt->malloc_state;
+@@ -3042,7 +3135,7 @@
+     ctx->class_proto = js_malloc_rt(rt, sizeof(ctx->class_proto[0]) *
+                                     rt->class_count);
+     if (!ctx->class_proto) {
+-        remove_gc_object(&ctx->header);
++        gc_unlink(rt, &ctx->header);
+         js_free_rt(rt, ctx);
+         return NULL;
+     }
+@@ -3238,12 +3331,11 @@
+ #endif
+ #ifdef ENABLE_DUMPS // JS_DUMP_OBJECTS
+     if (check_dump_flag(rt, JS_DUMP_OBJECTS)) {
+-        struct list_head *el;
+         JSGCObjectHeader *p;
+         printf("JSObjects: {\n");
+         JS_DumpObjectHeader(ctx->rt);
+-        list_for_each(el, &rt->gc_obj_list) {
+-            p = list_entry(el, JSGCObjectHeader, link);
++        for (uint32_t id = rt->gc_heads[GC_LIVE].next; id != GC_LIVE; id = gc_node(rt, id)->next) {
++            p = gc_node(rt, id);
+             JS_DumpGCObject(rt, p);
+         }
+         printf("}\n");
+@@ -3295,7 +3387,7 @@
+     js_free_shape_null(ctx->rt, ctx->regexp_result_shape);
+ 
+     list_del(&ctx->link);
+-    remove_gc_object(&ctx->header);
++    gc_unlink(rt, &ctx->header);
+     js_free_rt(ctx->rt, ctx);
+ }
+ 
+@@ -6013,7 +6105,7 @@
+         JS_FreeAtomRT(rt, pr->atom);
+         pr++;
+     }
+-    remove_gc_object(&sh->header);
++    gc_unlink(rt, &sh->header);
+     js_free_rt(rt, get_alloc_from_shape(sh));
+ }
+ 
+@@ -6083,11 +6175,11 @@
+         if (!sh_alloc)
+             return -1;
+         sh = get_shape_from_alloc(sh_alloc, new_hash_size);
+-        list_del(&old_sh->header.link);
++        gc_unlink(ctx->rt, &old_sh->header);
+         /* copy the shape header, then the properties. Their location relative
+            to the struct differs by layout, so copy via get_shape_prop(). */
+         memcpy(sh, old_sh, sizeof(JSShape));
+-        list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
++        gc_insert_before(ctx->rt, &sh->header, GC_LIVE);
+         /* the GC/refcount fields live in the block header, not the struct, so
+            the memcpy above did not carry them: transfer them explicitly */
+         JS_REF_COUNT(sh) = JS_REF_COUNT(old_sh);
+@@ -6109,16 +6201,16 @@
+         js_free(ctx, get_alloc_from_shape(old_sh));
+     } else {
+         /* only resize the properties */
+-        list_del(&sh->header.link);
++        gc_unlink(ctx->rt, &sh->header);
+         sh_alloc = js_realloc(ctx, get_alloc_from_shape(sh),
+                               get_shape_size(new_hash_size, new_size));
+         if (unlikely(!sh_alloc)) {
+             /* insert again in the GC list */
+-            list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
++            gc_insert_before(ctx->rt, &sh->header, GC_LIVE);
+             return -1;
+         }
+         sh = get_shape_from_alloc(sh_alloc, new_hash_size);
+-        list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
++        gc_insert_before(ctx->rt, &sh->header, GC_LIVE);
+     }
+     *psh = sh;
+     sh->prop_size = new_size;
+@@ -6153,9 +6245,9 @@
+     if (!sh_alloc)
+         return -1;
+     sh = get_shape_from_alloc(sh_alloc, new_hash_size);
+-    list_del(&old_sh->header.link);
++    gc_unlink(ctx->rt, &old_sh->header);
+     memcpy(sh, old_sh, sizeof(JSShape));
+-    list_add_tail(&sh->header.link, &ctx->rt->gc_obj_list);
++    gc_insert_before(ctx->rt, &sh->header, GC_LIVE);
+     /* the GC/refcount fields live in the block header, not the struct, so the
+        memcpy above did not carry them: transfer them explicitly */
+     JS_REF_COUNT(sh) = JS_REF_COUNT(old_sh);
+@@ -6314,7 +6406,6 @@
+ {
+     int i;
+     JSShape *sh;
+-    struct list_head *el;
+     JSObject *p;
+     JSGCObjectHeader *gp;
+ 
+@@ -6327,8 +6418,8 @@
+         }
+     }
+     /* dump non-hashed shapes */
+-    list_for_each(el, &rt->gc_obj_list) {
+-        gp = list_entry(el, JSGCObjectHeader, link);
++    for (uint32_t id = rt->gc_heads[GC_LIVE].next; id != GC_LIVE; id = gc_node(rt, id)->next) {
++        gp = gc_node(rt, id);
+         if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+             p = (JSObject *)gp;
+             if (!p->shape->is_hashed) {
+@@ -7142,7 +7233,7 @@
+         if (--JS_REF_COUNT(var_ref) == 0) {
+             if (js_rc(var_ref)->detached) {
+                 JS_FreeValueRT(rt, var_ref->value);
+-                remove_gc_object(&var_ref->header);
++                gc_unlink(rt, &var_ref->header);
+             } else {
+                 JSStackFrame *sf = var_ref->stack_frame;
+                 assert(sf->var_refs[open_binding(var_ref)->var_ref_idx] == var_ref);
+@@ -7151,7 +7242,7 @@
+                    a counted ref to its coroutine (sf->cur_gc_obj) */
+                 if (js_rc(var_ref)->coro_storage) {
+                     js_release_coro(rt, sf->cur_gc_obj);
+-                    remove_gc_object(&var_ref->header);
++                    gc_unlink(rt, &var_ref->header);
+                 }
+             }
+             js_free_rt(rt, var_ref);
+@@ -7351,9 +7442,9 @@
+         object_payload(p)->opaque = NULL;
+     p->class_id = 0;
+ 
+-    remove_gc_object(&p->header);
++    gc_unlink(rt, &p->header);
+     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(p) != 0) {
+-        list_add_tail(&p->header.link, &rt->gc_zero_ref_count_list);
++        gc_insert_before(rt, &p->header, GC_ZERO);
+     } else {
+         js_free_rt(rt, p);
+     }
+@@ -7375,15 +7466,13 @@
+ 
+ static void free_zero_refcount(JSRuntime *rt)
+ {
+-    struct list_head *el;
+     JSGCObjectHeader *p;
+ 
+     rt->gc_phase = JS_GC_PHASE_DECREF;
+     for(;;) {
+-        el = rt->gc_zero_ref_count_list.next;
+-        if (el == &rt->gc_zero_ref_count_list)
++        if (rt->gc_heads[GC_ZERO].next == GC_ZERO)
+             break;
+-        p = list_entry(el, JSGCObjectHeader, link);
++        p = gc_node(rt, rt->gc_heads[GC_ZERO].next);
+         assert(JS_REF_COUNT(p) == 0);
+         free_gc_object(rt, p);
+     }
+@@ -7428,8 +7517,8 @@
+         {
+             JSGCObjectHeader *p = JS_VALUE_GET_PTR(v);
+             if (rt->gc_phase != JS_GC_PHASE_REMOVE_CYCLES) {
+-                list_del(&p->link);
+-                list_add(&p->link, &rt->gc_zero_ref_count_list);
++                gc_unlink(rt, p);
++                gc_insert_before(rt, p, rt->gc_heads[GC_ZERO].next);
+                 if (rt->gc_phase == JS_GC_PHASE_NONE) {
+                     free_zero_refcount(rt);
+                 }
+@@ -7479,12 +7568,7 @@
+ {
+     JS_GC_MARK(h) = 0;
+     JS_GC_TYPE(h) = type;
+-    list_add_tail(&h->link, &rt->gc_obj_list);
+-}
+-
+-static void remove_gc_object(JSGCObjectHeader *h)
+-{
+-    list_del(&h->link);
++    gc_insert_before(rt, h, GC_LIVE);
+ }
+ 
+ void JS_MarkValue(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
+@@ -7630,29 +7714,29 @@
+     assert(JS_REF_COUNT(p) > 0);
+     JS_REF_COUNT(p)--;
+     if (JS_REF_COUNT(p) == 0 && JS_GC_MARK(p) == 1) {
+-        list_del(&p->link);
+-        list_add_tail(&p->link, &rt->tmp_obj_list);
++        gc_unlink(rt, p);
++        gc_insert_before(rt, p, GC_TEMP);
+     }
+ }
+ 
+ static void gc_decref(JSRuntime *rt)
+ {
+-    struct list_head *el, *el1;
+     JSGCObjectHeader *p;
+ 
+-    init_list_head(&rt->tmp_obj_list);
++    gc_init(rt, GC_TEMP);
+ 
+     /* decrement the refcount of all the children of all the GC
+        objects and move the GC objects with zero refcount to
+        tmp_obj_list */
+-    list_for_each_safe(el, el1, &rt->gc_obj_list) {
+-        p = list_entry(el, JSGCObjectHeader, link);
++    for (uint32_t id = rt->gc_heads[GC_LIVE].next, next; id != GC_LIVE; id = next) {
++        next = gc_node(rt, id)->next;
++        p = gc_node(rt, id);
+         assert(JS_GC_MARK(p) == 0);
+         mark_children(rt, p, gc_decref_child);
+         JS_GC_MARK(p) = 1;
+         if (JS_REF_COUNT(p) == 0) {
+-            list_del(&p->link);
+-            list_add_tail(&p->link, &rt->tmp_obj_list);
++            gc_unlink(rt, p);
++            gc_insert_before(rt, p, GC_TEMP);
+         }
+     }
+ }
+@@ -7663,8 +7747,8 @@
+     if (JS_REF_COUNT(p) == 1) {
+         /* ref_count was 0: remove from tmp_obj_list and add at the
+            end of gc_obj_list */
+-        list_del(&p->link);
+-        list_add_tail(&p->link, &rt->gc_obj_list);
++        gc_unlink(rt, p);
++        gc_insert_before(rt, p, GC_LIVE);
+         JS_GC_MARK(p) = 0; /* reset the mark for the next GC call */
+     }
+ }
+@@ -7676,27 +7760,25 @@
+ 
+ static void gc_scan(JSRuntime *rt)
+ {
+-    struct list_head *el;
+     JSGCObjectHeader *p;
+ 
+     /* keep the objects with a refcount > 0 and their children. */
+-    list_for_each(el, &rt->gc_obj_list) {
+-        p = list_entry(el, JSGCObjectHeader, link);
++    for (uint32_t id = rt->gc_heads[GC_LIVE].next; id != GC_LIVE; id = gc_node(rt, id)->next) {
++        p = gc_node(rt, id);
+         assert(JS_REF_COUNT(p) > 0);
+         JS_GC_MARK(p) = 0; /* reset the mark for the next GC call */
+         mark_children(rt, p, gc_scan_incref_child);
+     }
+ 
+     /* restore the refcount of the objects to be deleted. */
+-    list_for_each(el, &rt->tmp_obj_list) {
+-        p = list_entry(el, JSGCObjectHeader, link);
++    for (uint32_t id = rt->gc_heads[GC_TEMP].next; id != GC_TEMP; id = gc_node(rt, id)->next) {
++        p = gc_node(rt, id);
+         mark_children(rt, p, gc_scan_incref_child2);
+     }
+ }
+ 
+ static void gc_free_cycles(JSRuntime *rt)
+ {
+-    struct list_head *el, *el1;
+     JSGCObjectHeader *p;
+ #ifdef ENABLE_DUMPS // JS_DUMP_GC_FREE
+     bool header_done = false;
+@@ -7705,10 +7787,9 @@
+     rt->gc_phase = JS_GC_PHASE_REMOVE_CYCLES;
+ 
+     for(;;) {
+-        el = rt->tmp_obj_list.next;
+-        if (el == &rt->tmp_obj_list)
++        if (rt->gc_heads[GC_TEMP].next == GC_TEMP)
+             break;
+-        p = list_entry(el, JSGCObjectHeader, link);
++        p = gc_node(rt, rt->gc_heads[GC_TEMP].next);
+         /* Only need to free the GC object associated with JS
+            values. The rest will be automatically removed because they
+            must be referenced by them. */
+@@ -7728,21 +7809,22 @@
+             free_gc_object(rt, p);
+             break;
+         default:
+-            list_del(&p->link);
+-            list_add_tail(&p->link, &rt->gc_zero_ref_count_list);
++            gc_unlink(rt, p);
++            gc_insert_before(rt, p, GC_ZERO);
+             break;
+         }
+     }
+     rt->gc_phase = JS_GC_PHASE_NONE;
+ 
+-    list_for_each_safe(el, el1, &rt->gc_zero_ref_count_list) {
+-        p = list_entry(el, JSGCObjectHeader, link);
++    for (uint32_t id = rt->gc_heads[GC_ZERO].next, next; id != GC_ZERO; id = next) {
++        next = gc_node(rt, id)->next;
++        p = gc_node(rt, id);
+         assert(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT ||
+                JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+         js_free_rt(rt, p);
+     }
+ 
+-    init_list_head(&rt->gc_zero_ref_count_list);
++    gc_init(rt, GC_ZERO);
+ }
+ 
+ void JS_RunGC(JSRuntime *rt)
+@@ -7852,7 +7934,7 @@
+     JSMemoryUsage_helper mem = { 0 }, *hp = &mem;
+ 
+     memset(s, 0, sizeof(*s));
+-    s->malloc_count = rt->malloc_state.malloc_count;
++    s->malloc_count = rt->malloc_state.malloc_count + (rt->arena_state.capacity != 0);
+     s->malloc_size = rt->malloc_state.malloc_size;
+     s->malloc_limit = rt->malloc_state.malloc_limit;
+ 
+@@ -7911,8 +7993,8 @@
+         }
+     }
+ 
+-    list_for_each(el, &rt->gc_obj_list) {
+-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
++    for (uint32_t id = rt->gc_heads[GC_LIVE].next; id != GC_LIVE; id = gc_node(rt, id)->next) {
++        JSGCObjectHeader *gp = gc_node(rt, id);
+         JSObject *p;
+         JSShape *sh;
+         JSShapeProperty *prs;
+@@ -8117,6 +8199,8 @@
+         }
+     }
+     s->obj_size += s->obj_count * sizeof(JSObject);
++    s->memory_used_count += rt->arena_state.capacity != 0;
++    s->memory_used_size += rt->arena_state.capacity * sizeof(JSRegion);
+     s->memory_used_size += rt->weak_capacity * sizeof(JSWeakSlot);
+     s->memory_used_count += rt->weak_capacity != 0;
+ 
+@@ -8195,9 +8279,8 @@
+         {
+             int obj_classes[JS_CLASS_INIT_COUNT + 1] = { 0 };
+             int class_id;
+-            struct list_head *el;
+-            list_for_each(el, &rt->gc_obj_list) {
+-                JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
++            for (uint32_t id = rt->gc_heads[GC_LIVE].next; id != GC_LIVE; id = gc_node(rt, id)->next) {
++                JSGCObjectHeader *gp = gc_node(rt, id);
+                 JSObject *p;
+                 if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+                     p = (JSObject *)gp;
+@@ -21843,7 +21926,7 @@
+     js_async_function_terminate(rt, s);
+     JS_FreeValueRT(rt, s->resolving_funcs[0]);
+     JS_FreeValueRT(rt, s->resolving_funcs[1]);
+-    remove_gc_object(&s->header);
++    gc_unlink(rt, &s->header);
+     js_free_rt(rt, s);
+ }
+ 
+@@ -37886,9 +37969,9 @@
+     release_function_source(rt, b->shared_source ? b->source_owner : NULL,
+                             b->shared_source ? NULL : b->source);
+ 
+-    remove_gc_object(&b->header);
++    gc_unlink(rt, &b->header);
+     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
+-        list_add_tail(&b->header.link, &rt->gc_zero_ref_count_list);
++        gc_insert_before(rt, &b->header, GC_ZERO);
+     } else {
+         js_free_rt(rt, b);
+     }
