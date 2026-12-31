@@ -2,13 +2,13 @@
 
 ## YouTube on 31 December 2026
 
-Windows x64 Release at `f70538b` passed all 98 native tests serially and all 13 desktop scripts, including `web-api`. The live YouTube requirement remains unmet. Each fresh process stopped at loading placeholders. No search submission, result navigation, playback or player controls were verified. A local MP4 test cannot establish YouTube playback.
+Windows x64 Release at `225b4ab` passed all 98 native tests serially and all 13 desktop scripts, including `web-api`. The live YouTube requirement remains unmet. Each fresh process stopped at loading placeholders. No search submission, result navigation, playback or player controls were verified. A local MP4 test cannot establish YouTube playback.
 
 | Live page | Peak process working set in bytes | Visible result |
 | --- | ---: | --- |
-| Search for NASA space station | 48,570,368 | Empty results area |
-| Me at the zoo | 52,236,288 | Placeholder rows |
-| Home | 51,793,920 | Placeholder grid |
+| Search for NASA space station | 49,692,672 | Empty results area |
+| Me at the zoo | 49,184,768 | Placeholder rows |
+| Home | 50,819,072 | Placeholder grid |
 
 Run these from the repository root. Each run writes screenshots and samples. Inspect the captures even when the memory check passes. The threshold is strictly below 50,000,000 bytes across the whole interaction.
 
@@ -19,7 +19,7 @@ foreach ($path in 'watch?v=jNQXAC9IVRw','results?search_query=NASA+space+station
 }
 ```
 
-In separate runs with `SBL_TRACE_LOAD=ON` and `-RequireTrace`, watch exceeded the 1 MiB response limit for two scripts, search and home for one each. Each page also exceeded the limit for one stylesheet and the 512 KiB limit for one frame. The largest sampled JS heap across these runs was 4,164,154 bytes. Those samples exclude the rejected scripts and cannot estimate the heap needed to execute them.
+In separate runs with `SBL_TRACE_LOAD=ON` and `-RequireTrace`, watch exceeded the 1 MiB response limit for two scripts, search and home for one each. Each page also exceeded the limit for one stylesheet and the 512 KiB limit for one frame. The largest sampled JS heap across these runs was 4,104,575 bytes. Those samples exclude the rejected scripts and cannot estimate the heap needed to execute them.
 
 Run `python tests/load-report.py RUN` on a trace directory to see refusals by resource type. The report matches each refusal to the enclosing fetch on its worker thread. Unmatched refusals appear as `unknown`. Run `python tests/test_load_report.py` to check overlapping transfers and worker reuse.
 
@@ -29,11 +29,24 @@ For a locally saved script, run `build-smooth/script_bench.exe --compile-file FI
 
 | Saved watch script | Input bytes | Peak heap delta in bytes | Retained heap delta in bytes | Fits 12 MiB alone |
 | --- | ---: | ---: | ---: | --- |
-| app.js | 1,258,673 | 9,687,490 | 4,843,520 | Yes |
-| player.js | 3,435,949 | 24,575,538 | 11,643,860 | No |
-| late.js | 9,805,979 | 55,319,127 | 27,642,694 | No |
+| app.js | 1,258,673 | 8,592,346 | 4,313,700 | Yes |
+| player.js | 3,435,949 | 21,751,174 | 10,444,249 | No |
+| late.js | 9,805,979 | 47,806,382 | 25,443,441 | No |
 
-A separate local instrumented replay loaded the saved watch scripts with a 184 MiB heap ceiling, 12-second deadline, 2 MiB stack, relayout and 45 ticks. Across three runs per revision the median peak working set fell from 222.17 MB before the QuickJS optimizations to 205.98 MB at `10702c1` and 202.52 MB at `f70538b`. Median final QuickJS allocations fell from 138,309,319 to 122,285,606 and then 119,479,390 bytes. The replay retained 5,196,633 bytes of instructions and produced a layout height of 3,893 in both cases. These observations depend on a local capture and diagnostic executable outside the repository. The shipping limits were unchanged.
+The benchmark counts backing allocations, including unused arena space. Compared with `7b8e42d`, the largest script saved 4,696,493 bytes at peak and 2,328,557 bytes after compilation. Its diagnostic compile took 580 ms compared with 553 ms in the earlier run. These single timings include allocator instrumentation. The shipping operation deadline is 120 ms.
+
+A local instrumented replay ran the saved watch scripts with a 184 MiB heap ceiling, 12-second deadline, 2 MiB stack, relayout and 45 ticks. The table gives medians of three runs per revision.
+
+| Revision | Peak process working set in MB | Final QuickJS allocations in bytes |
+| --- | ---: | ---: |
+| Before QuickJS optimizations | 222.17 | 138,309,319 |
+| `f70538b` | 202.52 | 119,479,390 |
+| `7b8e42d` | 202.13 | 119,479,390 |
+| `393e445` | 201.79 | 119,479,390 |
+| `6aa246f` | 200.28 | 118,373,588 |
+| `225b4ab` | 200.48 | 118,373,588 |
+
+The last three revisions retained 5,196,633 bytes of instructions and produced a layout height of 3,893. Incremental compression lowered the compile peak without a measurable improvement in the full replay peak. The final replay still held 512,840 objects after garbage collection. These observations depend on a local capture and diagnostic executable outside the repository. The shipping limits were unchanged.
 
 ## Earlier release checks
 
