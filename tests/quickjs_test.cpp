@@ -244,6 +244,43 @@ void property_transitions() {
     JS_FreeRuntime(rt);
 }
 
+void collect_suspended_bindings() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    const std::string source = R"JS((function () {
+        function* sequence(a, seed = 1, read = () => seed) {
+            let b = 10;
+            yield () => ++a + ++b;
+            return read() === 1 ? a + b : -1;
+        }
+        const iterator = sequence(1);
+        const step = iterator.next().value;
+        let resumed = false;
+        return () => {
+            const sum = step();
+            if (resumed) return sum;
+            resumed = true;
+            return iterator.next().value === sum ? sum : -1;
+        };
+    })())JS";
+    auto fn = JS_Eval(ctx, source.data(), source.size(), "bindings.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsFunction(ctx, fn));
+    for (int expected : {13, 15, 17}) {
+        JS_RunGC(rt);
+        auto result = JS_Call(ctx, fn, JS_UNDEFINED, 0, nullptr);
+        int32_t actual = 0;
+        CHECK(JS_IsNumber(result) && JS_ToInt32(ctx, &actual, result) == 0);
+        CHECK(actual == expected);
+        JS_FreeValue(ctx, result);
+    }
+    JS_FreeValue(ctx, fn);
+    JS_RunGC(rt);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void closure_storage() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -758,6 +795,7 @@ int main() {
     value_roundtrips();
     property_transitions();
     closure_storage();
+    collect_suspended_bindings();
     growing_source();
     shared_source(false);
     shared_source(true);

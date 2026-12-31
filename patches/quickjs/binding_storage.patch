@@ -1,0 +1,285 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -291,7 +291,9 @@ typedef struct JSMallocBlockHeader {
+     uint8_t  block_size_idx;
+     /* GC/refcount header merged into the allocator header:
+        the object body keeps only JSGCObjectHeader.link (no ref_count/flags). */
+-    uint8_t  gc_obj_type : 7; /* JSGCObjectTypeEnum for GC objects */
++    uint8_t  detached : 1; /* JSVarRef owns its value */
++    uint8_t  coro_storage : 1; /* JSVarRef has a coroutine tail */
++    uint8_t  gc_obj_type : 5; /* JSGCObjectTypeEnum for GC objects */
+     uint8_t  mark : 1;        /* used by the cycle collector */
+     int      ref_count;
+     _Alignas(JS_ARENA_ALIGN) uint8_t user_data[];
+@@ -477,44 +479,6 @@ struct JSGCObjectHeader {
+     struct list_head link;
+ };
+ 
+-typedef struct JSVarRef {
+-    JSGCObjectHeader header; /* {link}; must come first so &p->header == p */
+-    uint8_t is_detached;
+-    uint8_t is_lexical; /* only used with global variables */
+-    uint8_t is_const; /* only used with global variables */
+-    /* Set at creation for an open var_ref that captures a local of a
+-       coroutine (async function / generator / async generator): such a
+-       var_ref holds a counted reference to that coroutine's GC object and
+-       is itself a GC object, so the cycle collector can see the closure ->
+-       var_ref -> coroutine edge and keep the suspended coroutine (hence the
+-       captured variable it points into) alive. The coroutine is recovered
+-       as stack_frame->cur_gc_obj (valid while open). This is a *snapshot* of
+-       cur_gc_obj != NULL taken at creation, NOT rederived at read time:
+-       cur_gc_obj transitions NULL -> owner (it is set only after a
+-       generator's initial resume), so var_refs created during the prologue
+-       (e.g. mapped `arguments`) must stay non-coro even though cur_gc_obj is
+-       later set. Cleared when the var_ref is detached; the ref is released on
+-       detach/free. */
+-    uint8_t is_coro : 1;
+-    uint8_t is_arg : 1;
+-    uint16_t var_idx; /* index in arg_buf or var_buf while open */
+-    uint16_t var_ref_idx; /* slot in JSStackFrame.var_refs[] while open */
+-    union {
+-        JSValue value; /* used when is_detached = true */
+-        JSStackFrame *stack_frame; /* used when is_detached = false */
+-    };
+-} JSVarRef;
+-
+-/* The frame owns both buffers until close_var_ref copies the value.
+-   A detached reference needs no pointer back into its own storage. */
+-static inline JSValue *var_ref_slot(JSVarRef *ref)
+-{
+-    if (ref->is_detached)
+-        return &ref->value;
+-    JSStackFrame *sf = ref->stack_frame;
+-    return &(ref->is_arg ? sf->arg_buf : sf->var_buf)[ref->var_idx];
+-}
+-
+ /* Accessors for the reference count and GC mark/type. These fields live in the
+    arena block header (the 8 bytes before every allocation, reached via
+    js_rc()), not in the object body. The macros yield lvalues, and the argument
+@@ -527,6 +491,42 @@ static inline JSMallocBlockHeader *js_rc(const void *p) {
+ #define JS_GC_TYPE(p)   (js_rc(p)->gc_obj_type)
+ #define JS_GC_MARK(p)   (js_rc(p)->mark)
+ 
++/* Ordinary open bindings are rooted by the C stack and do not belong
++   to the GC list. Reuse the idle list link for their frame coordinates.
++   Coroutine bindings need both at once, so only they have a tail. */
++typedef struct {
++    uint16_t var_idx;
++    uint16_t var_ref_idx;
++    bool is_arg;
++} JSOpenBinding;
++
++typedef struct JSVarRef {
++    union {
++        JSGCObjectHeader header;
++        JSOpenBinding local;
++    };
++    union {
++        JSValue value;
++        JSStackFrame *stack_frame;
++    };
++    JSOpenBinding coro[];
++} JSVarRef;
++
++static inline JSOpenBinding *open_binding(JSVarRef *ref)
++{
++    assert(!js_rc(ref)->detached);
++    return js_rc(ref)->coro_storage ? ref->coro : &ref->local;
++}
++
++static inline JSValue *var_ref_slot(JSVarRef *ref)
++{
++    if (js_rc(ref)->detached)
++        return &ref->value;
++    JSOpenBinding *binding = open_binding(ref);
++    JSStackFrame *sf = ref->stack_frame;
++    return &(binding->is_arg ? sf->arg_buf : sf->var_buf)[binding->var_idx];
++}
++
+ /* bigint */
+ typedef int32_t js_slimb_t;
+ typedef uint32_t js_limb_t;
+@@ -2086,6 +2086,8 @@ static void *js_arena_realloc(JSRuntime *rt, void *ptr, size_t size)
+         {
+             /* carry the merged GC/refcount fields to the relocated block */
+             JSMallocBlockHeader *nb = container_of(new_ptr, JSMallocBlockHeader, user_data);
++            nb->detached = b->detached;
++            nb->coro_storage = b->coro_storage;
+             nb->gc_obj_type = b->gc_obj_type;
+             nb->mark = b->mark;
+             nb->ref_count = b->ref_count;
+@@ -7120,16 +7122,16 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
+     if (var_ref) {
+         assert(JS_REF_COUNT(var_ref) > 0);
+         if (--JS_REF_COUNT(var_ref) == 0) {
+-            if (var_ref->is_detached) {
++            if (js_rc(var_ref)->detached) {
+                 JS_FreeValueRT(rt, var_ref->value);
+                 remove_gc_object(&var_ref->header);
+             } else {
+                 JSStackFrame *sf = var_ref->stack_frame;
+-                assert(sf->var_refs[var_ref->var_ref_idx] == var_ref);
+-                sf->var_refs[var_ref->var_ref_idx] = NULL;
++                assert(sf->var_refs[open_binding(var_ref)->var_ref_idx] == var_ref);
++                sf->var_refs[open_binding(var_ref)->var_ref_idx] = NULL;
+                 /* an open coroutine var_ref is itself a GC object and holds
+                    a counted ref to its coroutine (sf->cur_gc_obj) */
+-                if (var_ref->is_coro) {
++                if (js_rc(var_ref)->coro_storage) {
+                     js_release_coro(rt, sf->cur_gc_obj);
+                     remove_gc_object(&var_ref->header);
+                 }
+@@ -7234,7 +7236,7 @@ static void js_bytecode_function_mark(JSRuntime *rt, JSValueConst val,
+                 /* Detached var_refs are GC objects; open var_refs are GC
+                    objects only when they capture a coroutine local (see
+                    get_var_ref). Only those may be marked. */
+-                if (var_ref && (var_ref->is_detached || var_ref->is_coro)) {
++                if (var_ref && (js_rc(var_ref)->detached || js_rc(var_ref)->coro_storage)) {
+                     mark_func(rt, &var_ref->header);
+                 }
+             }
+@@ -7519,8 +7521,8 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
+                             if (pr->u.getset->setter)
+                                 mark_func(rt, &pr->u.getset->setter->header);
+                         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
+-                            if (pr->u.var_ref->is_detached ||
+-                                pr->u.var_ref->is_coro) {
++                            if (js_rc(pr->u.var_ref)->detached ||
++                                js_rc(pr->u.var_ref)->coro_storage) {
+                                 /* Note: the tag does not matter
+                                    provided it is a GC object */
+                                 mark_func(rt, &pr->u.var_ref->header);
+@@ -7562,7 +7564,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
+     case JS_GC_OBJ_TYPE_VAR_REF:
+         {
+             JSVarRef *var_ref = (JSVarRef *)gp;
+-            if (var_ref->is_detached) {
++            if (js_rc(var_ref)->detached) {
+                 /* the var_ref owns its value */
+                 JS_MarkValue(rt, *var_ref_slot(var_ref), mark_func);
+             } else {
+@@ -7570,7 +7572,7 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
+                    and is marked by the coroutine itself; only keep that
+                    coroutine reachable. (Open var_refs are GC objects only
+                    when they capture a coroutine local.) */
+-                assert(var_ref->is_coro);
++                assert(js_rc(var_ref)->coro_storage);
+                 mark_func(rt, var_ref->stack_frame->cur_gc_obj);
+             }
+         }
+@@ -7982,9 +7984,10 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
+                         if (var_refs[i]) {
+                             double ref_count = JS_REF_COUNT(var_refs[i]);
+                             hp->memory_used_count += 1 / ref_count;
+-                            hp->js_func_size += sizeof(*var_refs[i]) / ref_count;
++                            hp->js_func_size += (sizeof(*var_refs[i]) +
++                                (js_rc(var_refs[i])->coro_storage ? sizeof(JSOpenBinding) : 0)) / ref_count;
+                             /* handle non object closed values */
+-                            if (var_refs[i]->is_detached) {
++                            if (js_rc(var_refs[i])->detached) {
+                                 /* potential multiple count */
+                                 compute_value_size(var_refs[i]->value, hp);
+                             }
+@@ -17018,7 +17021,7 @@ static void js_mapped_arguments_mark(JSRuntime *rt, JSValueConst val,
+                    ones that are GC objects (detached, or open capturing a
+                    coroutine local) must be marked, like the other holders */
+                 JSVarRef *vr = var_refs[i];
+-                if (vr && (vr->is_detached || vr->is_coro))
++                if (vr && (js_rc(vr)->detached || js_rc(vr)->coro_storage))
+                     mark_func(rt, &vr->header);
+             }
+         }
+@@ -17816,8 +17819,8 @@ static JSVarRef *js_create_var_ref(JSContext *ctx, bool is_gc_object)
+     if (!var_ref)
+         return NULL;
+     JS_REF_COUNT(var_ref) = 1;
+-    var_ref->is_detached = true;
+-    var_ref->is_coro = false;
++    js_rc(var_ref)->detached = true;
++    js_rc(var_ref)->coro_storage = false;
+     var_ref->value = JS_UNDEFINED;
+     if (is_gc_object)
+         add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+@@ -17856,29 +17859,23 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
+         }
+ 
+         /* create a new one */
+-        var_ref = js_malloc(ctx, sizeof(JSVarRef));
++        /* Snapshot ownership here. A generator can acquire cur_gc_obj
++           later, after prologue bindings have already been allocated. */
++        bool coro = sf->cur_gc_obj != NULL;
++        var_ref = js_malloc(ctx, sizeof(JSVarRef) + (coro ? sizeof(JSOpenBinding) : 0));
+         if (!var_ref)
+             return NULL;
+         JS_REF_COUNT(var_ref) = 1;
+-        var_ref->is_detached = false;
+-        var_ref->is_lexical = false;
+-        var_ref->is_const = false;
+-        var_ref->var_ref_idx = var_ref_idx;
++        js_rc(var_ref)->detached = false;
++        js_rc(var_ref)->coro_storage = coro;
++        JSOpenBinding *binding = open_binding(var_ref);
++        binding->var_ref_idx = var_ref_idx;
++        assert((unsigned)var_idx <= UINT16_MAX);
++        binding->var_idx = var_idx;
++        binding->is_arg = is_arg;
+         var_ref->stack_frame = sf;
+         sf->var_refs[var_ref_idx] = var_ref;
+-        assert((unsigned)var_idx <= UINT16_MAX);
+-        var_ref->var_idx = var_idx;
+-        var_ref->is_arg = is_arg;
+-        /* If this local belongs to a coroutine (async function, generator or
+-           async generator), keep the coroutine reachable for as long as a
+-           closure references the variable: make the open var_ref a GC object
+-           holding a counted reference to the coroutine (sf->cur_gc_obj).
+-           Otherwise (ordinary C-stack frame, cur_gc_obj == NULL) the running
+-           function is a GC root and no extra bookkeeping is needed. Snapshot
+-           the decision in is_coro now (cur_gc_obj may become non-NULL later);
+-           the coroutine itself is recovered via stack_frame->cur_gc_obj. */
+-        var_ref->is_coro = (sf->cur_gc_obj != NULL);
+-        if (sf->cur_gc_obj) {
++        if (coro) {
+             JS_REF_COUNT(sf->cur_gc_obj)++;
+             add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+         }
+@@ -17890,8 +17887,8 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
+         if (!var_ref)
+             return NULL;
+         JS_REF_COUNT(var_ref) = 1;
+-        var_ref->is_detached = true;
+-        var_ref->is_coro = false;
++        js_rc(var_ref)->detached = true;
++        js_rc(var_ref)->coro_storage = false;
+         var_ref->value = js_dup(*pvalue);
+         add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+         return var_ref;
+@@ -18180,15 +18177,14 @@ static void close_var_ref(JSRuntime *rt, JSVarRef *var_ref)
+        closing one var_ref can drop the coroutine's refcount to zero and
+        re-enter close_var_refs on the same frame. Once detached, the union
+        holds 'value' rather than stack_frame, so we must not touch it. */
+-    if (var_ref->is_detached)
++    if (js_rc(var_ref)->detached)
+         return;
+     /* Read the coroutine (if any) before js_dup() overwrites the union
+        member that aliases stack_frame with 'value'. */
+-    coro = var_ref->is_coro ? var_ref->stack_frame->cur_gc_obj : NULL;
++    coro = js_rc(var_ref)->coro_storage ? var_ref->stack_frame->cur_gc_obj : NULL;
+     var_ref->value = js_dup(*var_ref_slot(var_ref));
+     /* the reference is no longer to a local variable */
+-    var_ref->is_detached = true;
+-    var_ref->is_coro = false;
++    js_rc(var_ref)->detached = true;
+     /* an open coroutine var_ref is already a GC object and holds a
+        reference to its coroutine; drop it now that it is detached. */
+     if (coro)
+@@ -31916,8 +31912,8 @@ static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical)
+         var_ref->value = JS_UNINITIALIZED;
+     else
+         var_ref->value = JS_UNDEFINED;
+-    var_ref->is_detached = true;
+-    var_ref->is_coro = false;
++    js_rc(var_ref)->detached = true;
++    js_rc(var_ref)->coro_storage = false;
+     add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+     return var_ref;
+ }

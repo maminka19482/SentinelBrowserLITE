@@ -33,7 +33,8 @@ set(qjs_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/shared_source.patch
                 "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/array_length.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/property_growth.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/map_storage.patch"
-                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/class_payload.patch")
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/class_payload.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/binding_storage.patch")
 target_include_directories(qjs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${qjs_patches})
 set(qjs_stage "${CMAKE_BINARY_DIR}/quickjs-src")
