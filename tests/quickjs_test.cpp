@@ -322,6 +322,37 @@ void closure_storage() {
     JS_FreeRuntime(rt);
 }
 
+void growing_source() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // Enough entropy to force several growth steps. The heap can hold the
+    // packed result plus scratch, but cannot reserve 75% of the input.
+    std::string inner = "function child(){/*";
+    uint32_t state = 1;
+    for (int i = 0; i < 1024 * 1024; ++i) {
+        state = state * 1664525u + 1013904223u;
+        inner += char('a' + (state >> 29));
+    }
+    inner += "*/return 42}";
+    const auto source = "(function outer(){return " + inner + "})()";
+    JSMemoryUsage before{}, after{};
+    JS_ComputeMemoryUsage(rt, &before);
+    JS_SetMemoryLimit(rt, before.malloc_size + 720 * 1024);
+    auto child = JS_Eval(ctx, source.data(), source.size(), "grow.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsFunction(ctx, child));
+    JS_ComputeMemoryUsage(rt, &after);
+    CHECK(after.malloc_size - before.malloc_size > 350 * 1024);
+    JS_SetMemoryLimit(rt, 0);
+    auto* text = JS_ToCString(ctx, child);
+    CHECK(text && inner == text);
+    JS_FreeCString(ctx, text);
+    JS_FreeValue(ctx, child);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void shared_source(bool packed) {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -675,6 +706,7 @@ int main() {
     value_roundtrips();
     property_transitions();
     closure_storage();
+    growing_source();
     shared_source(false);
     shared_source(true);
     const std::string bundle = "function pack(){/*" + std::string(120000, 'a') +

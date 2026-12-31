@@ -21,7 +21,8 @@ static int pack_source(JSContext *ctx, const char *text, int len, JSFunctionSour
     JSRuntime *rt = ctx->rt;
     z_stream z = {0};
     int count = (len - 1) / SOURCE_CHUNK + 1;
-    int capacity = len - len / 4;
+    int limit = len - len / 4;
+    int capacity = min_int(limit, max_int(4 * SOURCE_CHUNK, len / 3));
     uint32_t used = (count + 1) * sizeof(uint32_t);
     JSFunctionSource *owner, *trimmed;
     int status = 0;
@@ -40,6 +41,16 @@ static int pack_source(JSContext *ctx, const char *text, int len, JSFunctionSour
         }
         if (deflateReset(&z) != Z_OK)
             goto done;
+        /* The parser still owns every child definition. Reserve output
+           incrementally while retaining the same compression cutoff. */
+        if (capacity < limit && capacity - used < deflateBound(&z, SOURCE_CHUNK)) {
+            int next = min_int(limit, capacity + max_int(4 * SOURCE_CHUNK, len / 32));
+            JSFunctionSource *grown = js_realloc_rt(rt, owner, sizeof(*owner) + next);
+            if (!grown)
+                goto done;
+            owner = grown;
+            capacity = next;
+        }
         owner->offsets[i] = used;
         z.next_in = (Bytef *)(text + i * SOURCE_CHUNK);
         z.avail_in = min_int(len - i * SOURCE_CHUNK, SOURCE_CHUNK);
