@@ -1,0 +1,32 @@
+diff --git a/include/litehtml/style.h b/include/litehtml/style.h
+--- a/include/litehtml/style.h
++++ b/include/litehtml/style.h
+@@ -91,11 +91,12 @@ namespace litehtml
+     struct shape_value;
+     struct scheme_pair;
+     using scheme_pair_ptr = std::shared_ptr<const scheme_pair>;
+-    // The common property is a number, length, string or vector. Keep those
+-    // inline and share the rarer, larger immutable grid and image values.
+-    // Unresolved token vectors remain private and mutable during substitution.
++    // Common values stay inline. Share large immutable values and token vectors,
++    // whose nested component values can be much larger than their outer vector.
++    // Substitution copies tokens explicitly before modifying them.
+     template<class T>
+-    using stored_value = std::conditional_t<(sizeof(T) > sizeof(std::string)), std::shared_ptr<const T>, T>;
++    using stored_value = std::conditional_t<(std::is_same_v<T, css_token_vector> || sizeof(T) > sizeof(std::string)),
++                                           std::shared_ptr<const T>, T>;
+ 
+     template<class... Types>
+     struct property_storage : variant<stored_value<Types>...>
+diff --git a/src/style.cpp b/src/style.cpp
+--- a/src/style.cpp
++++ b/src/style.cpp
+@@ -5428,7 +5428,7 @@ namespace litehtml
+             }
+ 
+             property_value pending = prop->second;
+-            auto&          value   = pending.get<css_token_vector>();
++            css_token_vector value = pending.get<css_token_vector>();
+ 
+             if(!subst_vars_(pending.m_var_shorthand.value_or(name), value, el))
+             {

@@ -21,7 +21,7 @@ def covered(intervals):
     return total
 
 
-def load_breakdown(rows, start, stop):
+def load_breakdown(rows, start, stop, complete=True):
     """Partition wall time. Concurrent work cannot be assigned to one cause."""
     if stop <= start:
         return
@@ -48,7 +48,8 @@ def load_breakdown(rows, start, stop):
         previous = at
     if previous < stop:
         times['other'] += stop - previous
-    print('Initial load by wall time, counting each interval once')
+    label = 'Initial load' if complete else 'Observed load window'
+    print(f'{label} by wall time, counting each interval once')
     for group, duration in times.most_common():
         print(f'  {group:<20} {duration/1000:8.2f} ms  {duration/(stop-start):6.1%}')
 
@@ -132,16 +133,27 @@ def memory_peaks(rows, samples, start, stop):
         print(f'  Overall peak {detail}')
 
 
-def report(directory):
-    rows = read(directory / 'trace.csv')
-    samples = read(directory / 'samples.csv') if (directory / 'samples.csv').is_file() else []
+def process_memory_peaks(rows, samples):
+    """Windows high-water marks belong to the process, not a navigation."""
+    for field, label in [('peakWorkingSet', 'resident'), ('peakCommit', 'committed')]:
+        peak = max(r[field] for r in rows + samples)
+        observed = next((r for r in rows if r[field] == peak), None)
+        if observed:
+            detail = f"first recorded at {observed['event']} (trace +{observed['us']/1000:.1f} ms)"
+        else:
+            stage = next(r['stage'] for r in samples if r[field] == peak)
+            detail = f'only observed by the external sampler at {stage}'
+        print(f'Process-wide peak {label} memory {peak:,} bytes; {detail}')
+    print('  Windows high-water marks span all navigations in this process.')
+
+
+def report_navigation(rows, samples, start, stop, end, complete=True, single=True):
+    """Summarize one navigation window, with no milestones from a later one."""
     events = defaultdict(list)
     for row in rows:
         events[row['event']].append(row)
-    if len(events['navigate']) != 1 or len(events['load_complete']) != 1:
-        raise ValueError(f'{directory} needs exactly one completed navigation')
-    start, stop = (events[key][0]['us'] for key in ('navigate', 'load_complete'))
-    print(f'\n{directory}\nNavigation to initial load completion {(stop-start)/1000:.1f} ms')
+    if complete:
+        print(f'Navigation to initial load completion {(stop-start)/1000:.1f} ms')
     print('Milestone                    elapsed      step       resident    private     resident change')
     previous = events['navigate'][0]
     for key in ['navigate','resources_ready','scripts_begin','scripts_done','load_complete']:
@@ -152,15 +164,23 @@ def report(directory):
               f" {current['workingSet']/1e6:8.2f} MB {current['privateBytes']/1e6:7.2f} MB"
               f" {(current['workingSet']-previous['workingSet'])/1e6:+8.2f} MB")
         previous = current
-    memory_peaks(rows, samples, start, stop)
+    if single and complete:
+        memory_peaks(rows, samples, start, stop)
+    else:
+        initial = [r for r in rows if start <= r['us'] <= stop]
+        label = 'initial load' if complete else 'observed load window'
+        print(f"Largest recorded resident memory {max(r['workingSet'] for r in initial):,} bytes"
+              f" and private memory {max(r['privateBytes'] for r in initial):,} bytes during {label}")
     if events['js_heap']:
         print(f"Largest sampled JS heap {max(r['bytes'] for r in events['js_heap']):,} bytes")
-    load_breakdown(rows, start, stop)
-    print('During initial load')
+    load_breakdown(rows, start, stop, complete)
+    print('During initial load' if complete else 'During observed load window')
     requests(rows, start, stop)
-    print('Inclusive times can overlap. Native stages below cover the last render before load completion.')
+    ending = 'load completion' if complete else 'the load window ended'
+    print(f'Inclusive times can overlap. Native stages below cover the last render before {ending}.')
     for key in ['parse_page','discover_imports','decode_image','script_slice','render','layout','paint']:
-        durations = [r['durationUs'] for r in events[key] if start <= r['us'] <= stop]
+        durations = [min(r['durationUs'], r['us'] - start) for r in events[key]
+                     if start <= r['us'] <= stop]
         if durations:
             print(f'{key:<25} {sum(durations)/1000:8.2f} ms in {len(durations)} calls')
     stages = ['parse_start','gumbo_ready','dom_ready','parser_released','cascade_ready','styles_ready','boxes_ready','render']
@@ -176,35 +196,39 @@ def report(directory):
                   f" {(current['workingSet']-previous['workingSet'])/1e6:+8.2f} MB resident"
                   f" {(current['privateBytes']-previous['privateBytes'])/1e6:+8.2f} MB private")
             previous = current
-    print('After initial load')
-    requests(rows, stop, rows[-1]['us'])
-    for key in ['script_response', 'decode_image', 'render']:
-        durations = [r['durationUs'] for r in events[key] if r['us'] > stop]
-        if durations:
-            print(f'{key:<25} {sum(durations)/1000:8.2f} ms in {len(durations)} calls')
+    if complete:
+        print('After initial load')
+        requests(rows, stop, end)
+        for key in ['script_response', 'decode_image', 'render']:
+            durations = [r['durationUs'] for r in events[key] if r['us'] > stop]
+            if durations:
+                print(f'{key:<25} {sum(durations)/1000:8.2f} ms in {len(durations)} calls')
+    scope = 'the run' if single else 'this navigation window'
     decoded = sum(r['bytes'] for r in events['decode_image'])
     if decoded:
-        print(f'Decoded image pixels across the run {decoded:,} bytes')
+        print(f'Decoded image pixels across {scope} {decoded:,} bytes')
     if events['pending_limit']:
         refused = sum(r['bytes'] for r in events['pending_limit'])
         print(f'Fetch calls refused at pending limit, including retries {refused:,}')
     if events['http_body']:
         received = sum(r['bytes'] for r in events['http_body'])
-        print(f'HTTP body bytes read across the run, including partial reads {received:,}')
+        print(f'HTTP body bytes read across {scope}, including partial reads {received:,}')
     for key in ['request_invalid', 'request_blocked', 'request_failed', 'http_error', 'script_interrupted']:
         if events[key]:
-            print(f'{key:<25} {len(events[key]):4} across the run')
+            print(f'{key:<25} {len(events[key]):4} across {scope}')
     for key, label in [('response_limit', 'Per-response limit'), ('transfer_exhausted', 'Page download limit')]:
         if events[key]:
             discarded = sum(r['bytes'] for r in events[key])
             print(f'{label:<25} {len(events[key]):4} refusals, {discarded:,} body bytes discarded')
     for (kind, cap), count in sorted(response_limits(rows).items()):
         print(f'  {kind:<23} {count:4} over the {cap:,}-byte response limit')
+    if not complete:
+        return
     # A native paint message can now update several disjoint rectangles. Use
     # completion of the whole message for latency, including its last blit.
     paints = [r for r in (events['window_paint'] or events['paint']) if r['us'] > stop]
     wheels = events['wheel']
-    first_input = min((r['us']-r['durationUs'] for r in wheels), default=rows[-1]['us'])
+    first_input = min((r['us']-r['durationUs'] for r in wheels), default=end)
     print(f"Paints after load before first wheel or trace end {sum(r['us'] < first_input for r in paints)}"
           f" in {max(0,first_input-stop)/1e6:.2f} s (includes captures)")
     distribution('Paint after load', [r['durationUs'] for r in paints])
@@ -227,6 +251,40 @@ def report(directory):
     travel = [str(r['scroll']) for r in samples if r['stage'] == 'wheel-15']
     if travel:
         print('Small wheel positions   ' + ', '.join(travel))
+
+
+def report(directory):
+    rows = read(directory / 'trace.csv')
+    samples = read(directory / 'samples.csv') if (directory / 'samples.csv').is_file() else []
+    starts = [index for index, row in enumerate(rows) if row['event'] == 'navigate']
+    if not starts:
+        raise ValueError(f'{directory} has no navigation')
+    single = len(starts) == 1
+    print(f'\n{directory}')
+    if not single:
+        print(f'{len(starts)} navigation windows; each ends at the next navigation or trace end.')
+        print('  Timed spans are clipped to each window; trace events do not identify request ownership.')
+        process_memory_peaks(rows, samples)
+    for number, index in enumerate(starts, 1):
+        following = starts[number] if number < len(starts) else len(rows)
+        window = rows[index:following]
+        start = window[0]['us']
+        end = rows[following]['us'] if following < len(rows) else max(r['us'] for r in window)
+        completions = [r for r in window if r['event'] == 'load_complete']
+        if len(completions) > 1:
+            raise ValueError(f'{directory} navigation {number} has multiple load completions')
+        complete = bool(completions)
+        stop = completions[0]['us'] if complete else end
+        if not single:
+            print(f'\nNavigation {number} (trace +{start/1000:.1f} ms)')
+        if not complete:
+            ending = 'next navigation' if following < len(rows) else 'trace end'
+            print(f'Navigation incomplete at {ending} after {(end-start)/1000:.1f} ms')
+        if single and not complete:
+            process_memory_peaks(rows, samples)
+        # Sampler timestamps use a different origin from trace timestamps. Keep
+        # their high-water marks process-wide instead of assigning them to a page.
+        report_navigation(window, samples if single else [], start, stop, end, complete, single)
 
 
 if __name__ == '__main__':

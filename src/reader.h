@@ -61,6 +61,8 @@ public:
     // Returns nullopt if the caller must publish a full snapshot, otherwise
     // whether a changed opacity needs painting.
     std::optional<bool> sample_opacity(const std::vector<std::pair<unsigned, float>>& samples, RECT* damage = nullptr);
+    struct PseudoSample { unsigned node; PseudoBox pseudo; float opacity; std::string transform; };
+    std::optional<bool> sample_pseudo(const std::vector<PseudoSample>& samples, RECT* damage = nullptr);
     // A contained wheel at the edge is consumed without moving any pixels.
     bool wheel(int x, int y, int amount, bool horizontal, unsigned& moved, RECT* damage = nullptr);
     bool focus_element(unsigned node);

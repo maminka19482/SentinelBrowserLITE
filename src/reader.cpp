@@ -4951,6 +4951,126 @@ std::optional<bool> Reader::sample_opacity(const std::vector<std::pair<unsigned,
     return !IsRectEmpty(&dirty);
 }
 
+std::optional<bool> Reader::sample_pseudo(const std::vector<PseudoSample>& samples, RECT* damage)
+{
+    PageNames::Scope scope(impl_->names);
+    if(!impl_->doc || samples.empty() || samples.size() > 128) return std::nullopt;
+    const auto shrinking_scale = [](std::string_view text) {
+        if(!text.starts_with("scale(") || !text.ends_with(')')) return false;
+        text.remove_prefix(6); text.remove_suffix(1);
+        const auto trim = [&] { while(!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1); };
+        const auto number = [&] {
+            trim();
+            double value = -1;
+            const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+            if(result.ec != std::errc{} || !(value >= 0 && value <= 1)) return false;
+            text.remove_prefix(result.ptr - text.data());
+            return true;
+        };
+        if(!number()) return false;
+        trim();
+        if(text.empty()) return true;
+        if(text.front() != ',') return false;
+        text.remove_prefix(1);
+        if(!number()) return false;
+        trim();
+        return text.empty();
+    };
+    std::unordered_map<unsigned, litehtml::html_tag::ptr> targets;
+    auto& cache = impl_->animation_targets;
+    bool missing = false;
+    for(const auto& sample : samples) {
+        auto it = cache.find(sample.node);
+        auto tag = it == cache.end() ? nullptr : it->second.lock();
+        if(!tag || tag->get_document() != impl_->doc) { tag.reset(); missing = true; }
+        targets.emplace(sample.node,std::move(tag));
+    }
+    if(missing) {
+        cache.clear();
+        Impl::visit_nodes(impl_->doc->root(), [&](const auto& el, unsigned id) {
+            if(auto it = targets.find(id); it != targets.end()) {
+                it->second = std::dynamic_pointer_cast<litehtml::html_tag>(el);
+                cache[id] = it->second;
+            }
+        });
+    }
+    struct Prepared { litehtml::html_tag::ptr tag; litehtml::style style; };
+    std::vector<Prepared> prepared;
+    prepared.reserve(samples.size());
+    for(const auto& sample : samples) {
+        const auto& host = targets.at(sample.node);
+        if(!host || (sample.pseudo != PseudoBox::Before && sample.pseudo != PseudoBox::After) ||
+           !(sample.opacity >= 0 && sample.opacity < 1) || !shrinking_scale(sample.transform)) return std::nullopt;
+        const auto kind = sample.pseudo == PseudoBox::Before ? litehtml::__tag_before_ : litehtml::__tag_after_;
+        litehtml::html_tag::ptr tag;
+        for(const auto& child : host->children()) if(child->tag() == kind) {
+            tag = std::dynamic_pointer_cast<litehtml::html_tag>(child); break;
+        }
+        if(!tag || !tag->css().get_transform() || tag->css().get_opacity() >= 1 ||
+           (tag->css().get_position() != litehtml::element_position_absolute &&
+            tag->css().get_position() != litehtml::element_position_fixed)) return std::nullopt;
+        // Fixed overlay bounds are cached during layout. Sampling their
+        // transforms in place would leave stale coverage for later scrolls.
+        bool viewport_fixed = false;
+        tag->run_on_renderers([&](const auto& item) {
+            for(auto ancestor = item; ancestor; ancestor = ancestor->parent()) {
+                if(ancestor->is_viewport_fixed()) { viewport_fixed = true; return false; }
+            }
+            return true;
+        });
+        if(viewport_fixed) return std::nullopt;
+        for(const auto& child : tag->children()) {
+            std::string text;
+            if(!child->is_text()) return std::nullopt;
+            child->get_text(text);
+            if(!text.empty()) return std::nullopt;
+        }
+        for(const auto key : {litehtml::_opacity_,litehtml::_transform_}) {
+            const auto* prop = tag->specified_property(key);
+            if(!prop || prop->m_important || prop->is<litehtml::inherit>()) return std::nullopt;
+        }
+        for(const auto key : {litehtml::TransformOption::translate,litehtml::TransformOption::rotate,
+                             litehtml::TransformOption::scale,litehtml::TransformOption::offset_path}) {
+            const auto* prop = tag->specified_property(litehtml::transform_id(key));
+            if(prop && (!prop->is<std::string>() || prop->get<std::string>() != "none")) return std::nullopt;
+        }
+        const auto* origin = tag->specified_property(litehtml::transform_id(litehtml::TransformOption::origin));
+        if(origin) {
+            if(!origin->is<litehtml::length_vector>()) return std::nullopt;
+            const auto& values = origin->get<litehtml::length_vector>();
+            if(values.size() < 2) return std::nullopt;
+            for(unsigned i = 0; i < 2; ++i)
+                if(values[i].units() != litehtml::css_units_percentage || !(values[i].val() >= 0 && values[i].val() <= 100))
+                    return std::nullopt;
+            if(values.size() > 2 && values[2].val() != 0) return std::nullopt;
+        }
+        Prepared next{tag,{}};
+        next.style.m_cascade_scope = litehtml::cascade_scope_inline;
+        next.style.add_property(litehtml::_transform_,sample.transform);
+        next.style.add_property(litehtml::_opacity_,std::to_string(sample.opacity));
+        if(!next.style.find_property(litehtml::_transform_)) return std::nullopt;
+        prepared.push_back(std::move(next));
+    }
+    const RECT viewport{0,0,impl_->width,impl_->height};
+    RECT dirty{};
+    const auto include = [&](const auto& item) {
+        litehtml::position box;
+        if(!impl_->doc->viewport_ink(*item,box)) { dirty = viewport; return false; }
+        if(box.width.value() <= 0 || box.height.value() <= 0) return true;
+        const auto ink = viewport_damage(box,impl_->width,impl_->height);
+        UnionRect(&dirty,&dirty,&ink);
+        return !EqualRect(&dirty,&viewport);
+    };
+    for(auto& next : prepared) {
+        next.tag->run_on_renderers(std::ref(include));
+        next.tag->add_style(next.style);
+        next.tag->writable_css().compute(next.tag.get(),impl_->doc);
+        next.tag->run_on_renderers(std::ref(include));
+    }
+    if(damage) *damage = dirty;
+    return !IsRectEmpty(&dirty);
+}
+
 bool Reader::transition_state(std::string types, bool capture)
 {
     PageNames::Scope scope(impl_->names);

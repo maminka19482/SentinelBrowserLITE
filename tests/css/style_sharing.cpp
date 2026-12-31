@@ -141,6 +141,29 @@ CSS_TEST(style_sharing) {
     int row = 0;
     for (int width : {17, 31, 62, 10, 20, 30}) check_width(page, row++, width);
 
+    // Siblings share specified token vectors, while inherited substitutions
+    // and nested fallbacks resolve separately for each parent and hover state.
+    page.load(R"HTML(<!doctype html><style>
+        body{margin:0;background:white}section{--base:23px;--nested:var(--absent,var(--base))}
+        section.second{--base:67px}div{height:20px;background:red;
+          width:var(--choice,var(--missing,var(--nested)))}
+        div.chosen{--choice:47px}div:hover{--choice:61px}
+        @media(max-width:400px){section{--base:31px}section.second{--base:73px}}
+    </style><section><div></div><div class="chosen"></div><div></div></section>
+        <section class="second"><div></div><div class="chosen"></div><div></div></section>)HTML");
+    for (int viewport : {450, 380, 450, 380}) {
+        page.resize(viewport, 160);
+        const int first = viewport > 400 ? 23 : 31, second = viewport > 400 ? 67 : 73;
+        for (int hovered : {-1, 0, 5, 1, -1}) {
+            if (hovered < 0) page.reader.mouse(WM_MOUSELEAVE, 0, 0);
+            else page.reader.mouse(WM_MOUSEMOVE, 10, hovered * 20 + 5);
+            page.paint();
+            const int widths[] = {first, 47, first, second, 47, second};
+            for (int sibling = 0; sibling < 6; ++sibling)
+                check_width(page, sibling, sibling == hovered ? 61 : widths[sibling]);
+        }
+    }
+
     // A functional sizing basis and the surrounding calculation coexist. Both
     // must resolve per parent without mutating the shared specified lengths.
     page.load(R"HTML(<!doctype html><style>

@@ -28,6 +28,89 @@ literals under Visual Studio 2022. They were split into smaller adjacent
 literals, with the concatenated program checked for equality. The `.inc` files
 also use LF on checkout so literal sizes do not depend on Git's CRLF setting.
 
+## Frontpage and idle investigation, December 31, 2026
+
+The acceptance requirement is the original YouTube and Reddit interfaces fully
+loaded below 50,000,000 bytes of peak whole-process working set, including loading
+and scrolling. Neither site meets it. Placeholders, missing modules and a finished
+load indicator do not establish success. No videos were started.
+
+The current Release source passes all 98 native CTests, the five Python load-report
+tests, and desktop `smoke`, `interaction`, `startup`, `lifecycle` and `cancellation`.
+The new CSS fixture checks inherited variable chains and nested fallbacks across
+six siblings, hover changes and repeated viewport changes. Animation regressions
+check visible pseudo-element frames, cancellation, damage, fixed ancestors and
+atomic rejection of a mixed eligible/ineligible batch.
+
+### Wikipedia idle rendering
+
+On `/wiki/Web_browser`, the infinite opacity/scale animation on
+`#ca-bookmark.mw-pulsating-dot::before` caused full DOM snapshots and page rebuilds.
+Eligible empty, positioned pseudo-elements now apply opacity and shrinking scale
+through the native paint path. Unsupported transforms, important declarations
+and viewport-fixed renderer ancestries retain the snapshot fallback.
+
+Two Release runs waited 30 seconds after loading at a 1550 by 800 window size.
+Over the last approximately 20 seconds, CPU time fell from 17,688 ms in 19,967 ms
+of wall time (88.6% of one core) to 875 ms in 19,971 ms (4.4%). The article remained
+visible. Peak working set was 93,827,072 bytes before and 91,672,576 afterward;
+this is a CPU fix, not a general 50 MB browser claim. The local records are under
+`build-github/investigation-idle` and `build-github/idle-after`.
+The final build repeated the 30-second wait and then scrolled the article. Its
+last idle 19,964 ms used 78 ms of CPU (0.4% of one core); peak working set across
+loading, waiting and scrolling was 93,798,400 bytes. The difference between idle
+runs also shows why one timing is not a general performance guarantee.
+
+### Original frontpages
+
+Fresh traces again refused YouTube's required script and stylesheet at the 1 MiB
+per-response limits. The saved homepage's corresponding files are 1,258,674 and
+3,859,993 bytes. Its base script requests the 9,805,999-byte `late,app` bundle.
+Compiling that bundle alone with the current compiler fails at the shipping
+12 MiB heap ceiling. A separate compile-only diagnostic at 96 MiB succeeds,
+with 47,314,254 bytes of additional peak backing allocations and 24,219,769 bytes
+retained before releasing the compiled result. These compiler counts exclude
+the input string and runtime baseline.
+
+A separate current-source, offline **homepage** replay admitted the saved
+scripts and CSS without changing production limits. It retained the 120 ms
+operation deadline, 512 KiB script stack and interactive startup scheduling.
+At a diagnostic 96 MiB heap ceiling it reached 99,889,152 bytes peak process
+working set, with 52,843,793 bytes of final JS allocations, 29 snapshots and six
+dynamic script requests. Unmapped scripts and fetches were failed offline; this
+was still incomplete, not a successful homepage run. Unlike the older table
+below, this measurement is not a watch-page replay. Logs and the generated
+diagnostic are local to `build-idle-trace/home-replay-*`.
+
+Reddit rendered its server-provided header, feed and community sidebar. Its four
+embedded `data:text/javascript` module URLs were unavailable, so hydration and
+the full interactive interface were not verified. The fresh diagnostic run
+peaked at 54,611,968 bytes. The load report now separates its two navigations
+(the first incomplete, followed by the homepage), while reporting Windows
+process high-water marks once across the entire run.
+
+CSS token vectors now share immutable storage; substitution explicitly copies
+the tokens it modifies. An allocation-instrumented replay of the exact same
+461,699-byte Reddit snapshot and 122,877-byte stylesheet retained 6,439,342 bytes
+after layout versus 6,671,878 before, saving 232,536 bytes. Peak requested C++
+allocation through layout fell from 6,968,601 to 6,625,350 bytes. The 1510 by 650
+viewport had identical RGB checksum `9b01f3f2d2a4841c` and document height 2096.
+These counts exclude JS, image downloads, the destination bitmap and Windows
+overhead. They do not establish a similar process-working-set reduction.
+
+After this change, a fresh Release YouTube load with scrolling still showed
+placeholders and failed the ceiling at 50,253,824 bytes. Reddit failed at
+56,184,832 bytes. Live feed content varies, so these and the earlier
+live samples are not a controlled before/after comparison. The next required
+work is reducing the original YouTube workload's compiler/runtime memory and
+implementing bounded data-URL modules plus standards-correct cross-origin module
+loading for Reddit. Raising response limits alone does not resolve either task.
+
+```powershell
+pwsh -NoProfile -File tests/load-profile.ps1 -Exe build-github/SentinelBrowserLITE.exe -Url https://www.youtube.com/ -Output build-github/frontpage-after/youtube -LimitMB 50 -SettleMs 6000 -Scroll
+pwsh -NoProfile -File tests/load-profile.ps1 -Exe build-github/SentinelBrowserLITE.exe -Url https://www.reddit.com/ -Output build-github/frontpage-after/reddit -LimitMB 50 -SettleMs 6000 -Scroll
+```
+
 ## YouTube on 31 December 2026
 
 Windows x64 Release at `c348938` passed all 98 native tests serially and all 13 desktop scripts, including `web-api`. The live YouTube requirement remains unmet. Watch and home showed loading placeholders, and search returned an empty results area. No search submission, result navigation, playback or player controls were verified. A local MP4 test cannot establish YouTube playback.

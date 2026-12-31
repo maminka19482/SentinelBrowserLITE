@@ -4,8 +4,8 @@ R"JS(
            kebabCase,priority,canonicalPseudo,pseudoTypes,layoutBox,asBox,viewport,SBL,isDirty,requestSnapshot,
            auth,transitions,AnimationEvent,TransitionEvent) {
   'use strict';
-  const active = new Set(), byElement = new WeakMap(), pendingPaint = new Set();
-  let timer = 0, documentTimeline, pseudoRules = '', samplingTime;
+  const active = new Set(), byElement = new WeakMap(), pendingPaint = new Set(), pendingPseudos = new Map();
+  let timer = 0, documentTimeline, pseudoRules = '', samplingTime, pendingPseudoCount = 0;
   function finite(value) {
     value = +value;
     if (!Number.isFinite(value)) throw new TypeError('Expected a finite number');
@@ -421,7 +421,8 @@ R"JS(
           return format(pair[0] + (pair[1] - pair[0]) * p) + pair[2];
         });
         if (valid) return text;
-      }
+)JS"
+R"JS(      }
       if (key === 'transform') {
         try {
           const x = new g.DOMMatrix(a === 'none' ? undefined : a), y = new g.DOMMatrix(b === 'none' ? undefined : b);
@@ -661,6 +662,16 @@ R"JS(
       if (this._state !== 'running' || t === null) return;
       if (!this._scroll() && this._atEnd(t)) { this.finish(); return; }
       if (!isDirty()) for (const el of this._targets) if (el.isConnected) {
+        const effect = this.effect, pseudo = effect?.pseudoElement;
+        if (effect instanceof KeyframeEffect && (pseudo === '::before' || pseudo === '::after') &&
+            effect._tracks.has('opacity') && effect._tracks.has('transform') &&
+            [...effect._tracks.keys()].every(key => key === 'opacity' || key === 'transform') &&
+            (pendingPseudos.get(el)?.has(pseudo) || pendingPseudoCount < 128)) {
+          let types = pendingPseudos.get(el);
+          if (!types) pendingPseudos.set(el, types = new Set());
+          if (!types.has(pseudo)) { types.add(pseudo); ++pendingPseudoCount; }
+          continue;
+        }
         if (!(this.effect instanceof KeyframeEffect) || this.effect.pseudoElement ||
             this.effect._tracks.size !== 1 || !this.effect._tracks.has('opacity') || pendingPaint.size >= 128) {
           requestSnapshot();
@@ -701,7 +712,8 @@ R"JS(
     finish() {
       const t = this._rate < 0 ? 0 : this._end();
       if (!this._rate || !Number.isFinite(t)) throw invalidState();
-      if (this._state === 'finished' && this._time() === t) return;
+)JS"
+R"JS(      if (this._state === 'finished' && this._time() === t) return;
       this._state = 'finished'; this._hold = t; this._pending = false;
       this._resolve?.(this); this._resolve = this._reject = null;
       this._change();
@@ -757,7 +769,7 @@ R"JS(
   // A change to layout, the DOM, or a different animated property still
   // needs a full snapshot. Batch paint-only samples once per frame.
   B.flushAnimationPaint = function() {
-    if (!pendingPaint.size) return;
+    if (!pendingPaint.size && !pendingPseudos.size) return;
     try {
       if (isDirty()) return;
       const samples = [];
@@ -769,8 +781,18 @@ R"JS(
         }
         samples.push(el._id, Math.min(1,Math.max(0,+value)));
       }
-      if (!isDirty() && !B.paintOpacity(...samples)) requestSnapshot();
-    } finally { pendingPaint.clear(); }
+      if (samples.length && !isDirty() && !B.paintOpacity(...samples)) requestSnapshot();
+      const pseudos = [];
+      for (const [el, types] of pendingPseudos) for (const pseudo of types) {
+        const values = animationValues(el,pseudo);
+        if (values?.opacity == null || !Number.isFinite(+values.opacity) || values.transform == null) {
+          requestSnapshot();
+          return;
+        }
+        pseudos.push(el._id, pseudo === '::before' ? 1 : 2, Math.min(1,Math.max(0,+values.opacity)), values.transform);
+      }
+      if (pseudos.length && !isDirty() && !B.paintPseudo(...pseudos)) requestSnapshot();
+    } finally { pendingPaint.clear(); pendingPseudos.clear(); pendingPseudoCount = 0; }
   };
   function animatedStyle(el) {
     if (!byElement.get(el)?.size) return;

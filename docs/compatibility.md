@@ -11,7 +11,7 @@ conformance claim. The browser is still an experiment.
 | Interface | Tabs, history, bookmarks, Reader, saving HTML, printing, keyboard controls and zoom are implemented. |
 | Rendering | Patched litehtml handles live HTML/CSS, images and static SVG. Support varies by property and layout; a successful parser check does not establish correct rendering. |
 | JavaScript | QuickJS-NG runs scripts with a custom DOM and Web API bridge. Engine language support does not imply browser API support. |
-| Modules | Same-origin modules and import maps are implemented with bounded discovery and downloads. This is not a complete browser module loader. |
+| Modules | Same-origin modules and import maps are implemented with bounded discovery and downloads. Embedded data-URL modules and ordinary cross-origin module graphs are unsupported. This is not a complete browser module loader. |
 | Forms | Basic URL-encoded GET and POST navigation works. Multipart uploads and text/plain submissions are not implemented. |
 | Fetch and XHR | GET and HEAD only, using same-origin transport rules. Standard CORS and general request bodies are missing. Author headers are restricted; Authorization is not exposed. |
 | Cookies | Paths, expiry, deletion, Secure, HttpOnly and prefix checks are implemented. Jars are separated by exact scheme, host and effective port. Parent-domain cookies are rejected and SameSite behavior is simplified. Cross-host sign-in flows can fail. |
@@ -62,8 +62,20 @@ to another budget.
 The December 31 checks loaded Hacker News, a Wikipedia article, an MDN CSS page
 and the QuickJS-NG GitHub page. GitHub retained placeholders in some dynamic
 sections. YouTube showed placeholders or empty areas; playback was not verified.
-The Wikipedia article also kept consuming CPU after it looked loaded.
+The Wikipedia article's repeating bookmark pseudo-element animation now updates
+paint directly when its opacity and shrinking scale can be applied safely.
+One 20-second idle comparison fell from 88.6% to 4.4% of one CPU core; this does
+not establish idle behavior on other pages.
 These are individual observations, not a supported-sites list.
+
+The requested original YouTube and Reddit homepages fully working below
+50,000,000 bytes of peak process working set remain unverified and unmet.
+YouTube's required script and stylesheet exceed the shipping per-response limits.
+A diagnostic offline homepage replay that admitted the saved scripts reached
+99,889,152 bytes before all resources were available. Reddit displayed its
+server-rendered feed, but four embedded data-URL modules were unavailable; the
+latest Release loading-and-scrolling run peaked at 56,184,832 bytes. A partial
+page below the ceiling is not a successful result. See the [measurements](verification.md).
 
 Memory reports should name the page, build configuration, sample interval and
 counter. Process working set, private working set and private committed memory
@@ -72,8 +84,9 @@ does not establish loading time, correctness or browser compatibility.
 
 ## Priorities
 
-- Reproduce and fix the continued CPU activity on the Wikipedia article
-  `/wiki/Web_browser`, including an idle trace after visible loading ends.
+- Reduce the compilation and retained memory of the original YouTube homepage
+  workload before admitting its larger resources. Continue Reddit module-loader
+  compatibility with bounded data URLs and properly enforced cross-origin rules.
 - Improve site compatibility with small failing page fixtures, especially forms,
   fetch, cookies, modules and layout. Record which resource or API caused a failure.
 - Design an actual renderer sandbox and process boundary before claiming

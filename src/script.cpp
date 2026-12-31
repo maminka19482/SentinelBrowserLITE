@@ -1935,6 +1935,43 @@ struct Script::Impl {
         } catch (...) { return JS_ThrowInternalError(ctx, "animation paint unavailable"); }
     }
 
+    static JSValue js_paint_pseudo(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+        auto* p = self(ctx);
+        if (!p || !p->out || !p->view || argc < 4 || argc > 512 || argc % 4) return JS_FALSE;
+        if (interrupt_cb(ctx, p)) return JS_ThrowInternalError(ctx, "animation time limit");
+        try {
+            std::vector<Reader::PseudoSample> samples;
+            samples.reserve(argc / 4);
+            for (int i = 0; i < argc; i += 4) {
+                uint32_t node, pseudo;
+                double opacity;
+                if (!JS_IsNumber(argv[i]) || !JS_IsNumber(argv[i + 1]) || !JS_IsNumber(argv[i + 2]) ||
+                    !JS_IsString(argv[i + 3])) return JS_FALSE;
+                if (JS_ToUint32(ctx, &node, argv[i]) < 0 || JS_ToUint32(ctx, &pseudo, argv[i + 1]) < 0 ||
+                    JS_ToFloat64(ctx, &opacity, argv[i + 2]) < 0) return JS_EXCEPTION;
+                const Utf8View transform(ctx, argv[i + 3]);
+                if (!transform.data) return JS_EXCEPTION;
+                if (!node || (pseudo != 1 && pseudo != 2) || !(opacity >= 0 && opacity < 1) ||
+                    transform.size > 2048) return JS_FALSE;
+                samples.push_back({node,static_cast<Reader::PseudoBox>(pseudo),static_cast<float>(opacity),
+                                   std::string(transform.view())});
+            }
+            RECT dirty{};
+            const auto repaint = p->view->sample_pseudo(samples, &dirty);
+            if (!repaint) return JS_FALSE;
+            if (*repaint) {
+                if (!p->out->repaint) p->out->damage = {{dirty.left,dirty.top,dirty.right,dirty.bottom}};
+                else if (auto& rect = p->out->damage) {
+                    RECT old{(*rect)[0],(*rect)[1],(*rect)[2],(*rect)[3]};
+                    UnionRect(&dirty,&old,&dirty);
+                    rect = {{dirty.left,dirty.top,dirty.right,dirty.bottom}};
+                }
+                p->out->repaint = true;
+            }
+            return JS_TRUE;
+        } catch (...) { return JS_ThrowInternalError(ctx, "animation paint unavailable"); }
+    }
+
     static JSValue js_scroll(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
         auto* p = self(ctx);
         if (!p || !p->out || !p->view || argc < 3) return JS_FALSE;
@@ -2211,6 +2248,7 @@ struct Script::Impl {
         JS_SetPropertyStr(ctx, b, "storage", JS_NewCFunction(ctx, &Impl::js_storage, "storage", 2));
         JS_SetPropertyStr(ctx, b, "rect", JS_NewCFunction(ctx, &Impl::js_rect, "rect", 1));
         JS_SetPropertyStr(ctx, b, "paintOpacity", JS_NewCFunction(ctx, &Impl::js_paint_opacity, "paintOpacity", 2));
+        JS_SetPropertyStr(ctx, b, "paintPseudo", JS_NewCFunction(ctx, &Impl::js_paint_pseudo, "paintPseudo", 4));
         JS_SetPropertyStr(ctx, b, "screen", JS_NewCFunction(ctx, &Impl::js_screen, "screen", 0));
         JS_SetPropertyStr(ctx, b, "scrollTo", JS_NewCFunction(ctx, &Impl::js_scroll, "scrollTo", 3));
         JS_SetPropertyStr(ctx, b, "interaction", JS_NewCFunction(ctx, &Impl::js_interaction, "interaction", 2));

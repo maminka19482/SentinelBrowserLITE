@@ -35,7 +35,7 @@ prepare_litehtml(lite ${rev} ${css_patches} conditions scrollmetrics registered_
     inline_styles selector_fidelity line_storage text_storage2 inline_storage descendant_layout flex_storage svg_descendants
     streamed_stylesheets snapshot_styles pending_images whitespace_runs style_cache scroll_overlays mixed_spaces
     candidate_index compact_declarations scroll_text raw_text borrow_stylesheets selector_branches raw_prefix sparse_styles
-    viewport_overflow stylesheet_sources)
+    viewport_overflow stylesheet_sources shared_tokens)
 add_subdirectory("${lite}" litehtml-build EXCLUDE_FROM_ALL)
 # Page-defined CSS and HTML names must be released with their layout document.
 set_source_files_properties("${lite}/src/string_id.cpp" TARGET_DIRECTORY litehtml PROPERTIES HEADER_FILE_ONLY ON)

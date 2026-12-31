@@ -158,6 +158,102 @@ static void test_paint_samples() {
     CHECK(!result.interrupted && !result.html.empty());
 }
 
+static void test_pseudo_paint_samples() {
+    const auto doc = sbl::parse_document(R"HTML(
+      <style>body{margin:0;background:white}.pulse{position:relative;width:80px;height:80px}
+        .pulse::before{content:'';position:absolute;left:40px;top:40px;width:36px;height:36px;
+          background:red;opacity:.2;transform:scale(.2)}</style>
+      <div id="pulse" class="pulse"></div><p>Unchanged article content</p><script>0</script>
+    )HTML");
+    CssPage page;
+    page.load_snapshot(doc.markup);
+    sbl::Script script(std::make_shared<sbl::SiteData>(), {}, &page.reader);
+    auto result = script.start("https://example.org/", "", doc.nodes, {R"JS(
+      const box = document.getElementById('pulse');
+      const pulse = box.animate({opacity:[.2,.7],transform:['scale(.2)','scale(.9)']},
+        {duration:2000,iterations:Infinity,pseudoElement:'::before'});
+      pulse.currentTime = 500;
+      document.addEventListener('edit', () => { box.style.width = '90px'; });
+      document.addEventListener('cancel', () => pulse.cancel());
+    )JS"}, {520,340,96});
+    while (script.starting()) result = script.tick();
+    CHECK(!result.interrupted && !result.html.empty() && result.next_ms >= 0);
+    page.load_snapshot(result.html);
+    page.paint();
+    const auto before = GetGValue(page.pixel(58,58));
+    const auto height = page.reader.height();
+    for (int n = 0; n < 8; ++n) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        result = script.tick();
+        CHECK(!result.interrupted && result.html.empty() && result.next_ms >= 0);
+        CHECK(result.repaint && result.damage.has_value());
+        const auto& r = *result.damage;
+        page.paint({r[0],r[1],r[2],r[3]});
+        CHECK(page.reader.height() == height);
+    }
+    CHECK(GetGValue(page.pixel(58,58)) < before);
+    result = script.event(0,"edit");
+    CHECK(!result.interrupted && !result.html.empty());
+    page.load_snapshot(result.html);
+    result = script.event(0,"cancel");
+    CHECK(!result.interrupted && !result.html.empty() && result.next_ms == -1);
+    page.load_snapshot(result.html);
+    page.paint();
+    CHECK(GetGValue(page.pixel(58,58)) >= 203 && GetGValue(page.pixel(58,58)) <= 205);
+    result = script.tick();
+    CHECK(!result.interrupted && result.html.empty() && result.next_ms == -1);
+}
+
+static void test_pseudo_paint_fixed_fallback() {
+    const std::string markup = R"HTML(
+      <style>body{margin:0;background:white}.pulse{position:relative;width:80px;height:80px}
+        .pulse::before{content:'';position:absolute;left:40px;top:40px;width:36px;height:36px;
+          background:red;opacity:.2;transform:scale(.2)}
+        aside{position:fixed;left:120px;top:0}
+        #direct::before{position:fixed;left:260px}</style>
+      <div data-sbl=1 class="pulse"></div>
+      <aside><section><div data-sbl=2 id="pulse" class="pulse"></div></section></aside>
+      <div data-sbl=3 id="direct" class="pulse"></div><footer style="height:1000px"></footer><script>0</script>
+    )HTML";
+    CssPage page;
+    page.load(markup);
+    page.paint();
+    const auto unchanged = page.pixel(58,58);
+    CHECK(GetGValue(unchanged) >= 203 && GetGValue(unchanged) <= 205);
+    // Reject the whole batch before mutating an earlier eligible pseudo when
+    // a later target has a viewport-fixed renderer several ancestors above it.
+    using Pseudo = sbl::Reader::PseudoBox;
+    CHECK(!page.reader.sample_pseudo({{1,Pseudo::Before,.7f,"scale(.9)"},
+                                      {2,Pseudo::Before,.7f,"scale(.9)"}}).has_value());
+    CHECK(!page.reader.sample_pseudo({{3,Pseudo::Before,.7f,"scale(.9)"}}).has_value());
+    page.paint();
+    CHECK(page.pixel(58,58) == unchanged);
+    CHECK(page.reader.sample_pseudo({{1,Pseudo::Before,.7f,"scale(.9)"}}) == true);
+    page.paint();
+    CHECK(GetGValue(page.pixel(58,58)) < GetGValue(unchanged));
+
+    const auto doc = sbl::parse_document(markup);
+    page.load_snapshot(doc.markup);
+    sbl::Script script(std::make_shared<sbl::SiteData>(), {}, &page.reader);
+    auto result = script.start("https://example.org/", "", doc.nodes, {R"JS(
+      const pulse = document.getElementById('pulse').animate(
+        {opacity:[.2,.7],transform:['scale(.2)','scale(.9)']},
+        {duration:2000,iterations:Infinity,pseudoElement:'::before'});
+      pulse.currentTime = 500;
+    )JS"}, {520,340,96});
+    while (script.starting()) result = script.tick();
+    CHECK(!result.interrupted && !result.html.empty() && result.next_ms >= 0);
+    page.load_snapshot(result.html);
+    page.paint();
+    const auto before = GetGValue(page.pixel(178,58));
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    result = script.tick();
+    CHECK(!result.interrupted && !result.html.empty() && result.next_ms >= 0);
+    page.load_snapshot(result.html);
+    page.paint();
+    CHECK(GetGValue(page.pixel(178,58)) < before);
+}
+
 static void test_scroll_timelines() {
     const auto doc = sbl::parse_document(R"HTML(
       <style>body{margin:0} #port{height:100px;width:120px;overflow:auto}
@@ -303,6 +399,8 @@ CSS_TEST(animations_extended) {
     test_animation_timing();
     test_animation_pixels();
     test_paint_samples();
+    test_pseudo_paint_samples();
+    test_pseudo_paint_fixed_fallback();
     test_scroll_timelines();
     test_view_transitions();
     test_transient_view_rules();
