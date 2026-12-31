@@ -1,18 +1,23 @@
 # Native browser verification
 
-This report distinguishes the pixels Sentinel keeps for one page from the memory Windows attributes to the process. A page can meet the drawing target while the process uses substantially more memory.
+The Windows x64 Release build passed 15 native tests and 12 desktop scripts on 23 December 2026. The live-site checks below cover a smaller set of interactions. A responsive window alone cannot establish a benchmark result.
+
+The tested `SentinelBrowserLITE.exe` is 4,555,264 bytes. Its SHA-256 is `A15B9C1A227CB026178D1C9CA2C747DF1AC378D5CAD37C630A4E9315ECCFF604`. Run `Get-FileHash .\SentinelBrowserLITE.exe` in the extracted folder to compare your copy. Rebuilding can change the hash.
 
 ## Repeat the checks
 
-Use the source tree on a Windows x64 desktop with the build tools in the [README](../README.md), PowerShell 7 and `Start-ThreadJob`. The desktop tests open their own windows, use temporary profiles and start local HTTP servers. The optional live measurement also contacts Example Domain. Close any copy running from `dist` before reinstalling.
+Use the source tree on an interactive Windows x64 desktop with the build tools in the [README](../README.md), PowerShell 7 and `Start-ThreadJob`. The desktop scripts open their own windows, create temporary profiles and start local HTTP servers. Run them one at a time and leave focus with the test window. The video checks need Windows media components. The print check opens and cancels the Windows print dialog. The last command also contacts Example Domain.
 
 ```powershell
+$env:SBL_BUILD_DIR = 'build-release'
 .\build.cmd
 if ($LASTEXITCODE) { throw 'Build or native suite failed' }
-cmake --install build-release --prefix dist
+$stage = Join-Path $env:SBL_BUILD_DIR "portable-$([guid]::NewGuid())"
+cmake --install $env:SBL_BUILD_DIR --prefix $stage
 if ($LASTEXITCODE) { throw 'Installation failed' }
-$exe = (Resolve-Path .\dist\SentinelBrowserLITE.exe).Path
-foreach ($test in 'smoke','interaction','blocking','controls','lifecycle','cancellation','export') {
+$exe = (Resolve-Path (Join-Path $stage 'SentinelBrowserLITE.exe')).Path
+foreach ($test in 'modules','startup','site-data','controls','smoke','interaction','blocking',
+                  'lifecycle','cancellation','export','video','video-print') {
     pwsh -NoProfile -File ".\tests\$test.ps1" -Exe $exe
     if ($LASTEXITCODE) { throw "$test failed" }
 }
@@ -20,52 +25,104 @@ pwsh -NoProfile -File .\tests\leaks.ps1 -Exe $exe -Cycles 100
 if ($LASTEXITCODE) { throw 'Tab stress failed' }
 pwsh -NoProfile -File .\tests\leaks.ps1 -Exe $exe -Cycles 30 -ImageHeavy
 if ($LASTEXITCODE) { throw 'Image stress failed' }
-pwsh -NoProfile -File .\tests\leaks.ps1 -Exe $exe -Cycles 300
+pwsh -NoProfile -File .\tests\leaks.ps1 -Exe $exe -Cycles 300 -TraceObjects
 if ($LASTEXITCODE) { throw 'Extended tab stress failed' }
 .\tests\measure.ps1 -Exe $exe -Runs 3 -Url https://example.com/ -ExpectedTitle '^Example Domain$' |
     Export-Csv -NoTypeInformation .\build-release\measurements.csv
 ```
 
-To see individual raster and allocation counts, run `ctest --test-dir build-release -V -R '^(reader_stress|live_stress)$'`. Run `ctest --test-dir build-release --output-on-failure` to repeat the complete native suite without rebuilding.
+To see individual raster and allocation counts, run `ctest --test-dir build-release -V -R '^(reader_stress|live_stress)$'`. Run `ctest --test-dir build-release --output-on-failure` to repeat the complete native suite without rebuilding. Omit `-Url` and `-ExpectedTitle` to measure only the three offline scenarios.
+
+## Page load and scrolling measurements
+
+For the diagnostic build, run these commands in an x64 Visual Studio developer shell. Run only one desktop measurement at a time. Each run prints its output directory. Substitute that path for `RUN` in the last command.
+
+```powershell
+cmake -S . -B build-load-profile -G Ninja -DCMAKE_BUILD_TYPE=Release -DSBL_TRACE_LOAD=ON
+cmake --build build-load-profile --target SentinelBrowserLITE --parallel 2
+pwsh -NoProfile -File tests/load-profile.ps1 -RequireTrace -Url https://css3test.com/ -Scroll -Disclosure -SettleMs 5000
+pwsh -NoProfile -File tests/load-profile.ps1 -RequireTrace -Url https://browserbench.org/JetStream3.0/ -SettleMs 15500
+python tests/load-report.py RUN
+```
+
+The profiler creates a temporary browser profile and records process counters, stage times and viewport captures. The trace contains fixed event names and numbers. Screenshots can contain page data. The default memory check fails at 100,000,000 bytes of peak process working set, including startup, interaction and the time spent waiting for asynchronous updates. Private commit and sampled QuickJS heap sizes describe overlapping parts of the process and cannot be added to the working set.
+
+Initial load ends when the browser has finished running startup scripts and rendering their first snapshot. Asynchronous fetches, image decoding, timers and further layouts can continue. The report merges overlapping network intervals and separates activity before and after initial load. Stage memory deltas include concurrent work and allocator reuse. The wheel latency estimate runs from entry into the wheel handler through completion of the next window paint. The display can present that paint later.
+
+### Development baseline on 26 December 2026
+
+These measurements precede the latest changes to selectors, text layout, color schemes, scroll anchoring and the parser. They are separate from the 23 December release below.
+
+| Page | Initial load | Peak working set | Observation |
+| --- | ---: | ---: | --- |
+| CSS3Test | 4,731 ms | 81,567,744 bytes | The live page displayed 79%. One disclosure expanded and collapsed. |
+| JetStream 3.0 | 1,734 ms | 55,918,592 bytes | The SVG logo and backgrounds appeared. Initialization failed after the initial render and the page refused to run an incomplete suite. |
+
+CSS3Test reported 5,135 passes out of 6,419 checks across 1,262 features in the saved replay. Its score averages the fractions passed within each feature. It does not measure visual similarity or the share of websites that render correctly. Use the native CSS tests to check layout, pixels, invalid declarations and script behavior independently. Use the live captures to check actual page content and interactions.
+
+In the current source, `CssPage::load` sends authored test HTML through the same document conversion used for HTTP responses. Many interaction tests need fixed internal IDs to inspect individual boxes. In those cases the fixture compares height, initial scroll position and every visible pixel with the converted page, where the browser strips those IDs. `load_snapshot` takes previously converted markup, JavaScript snapshots or prepared renderer data directly. Fixture resources are supplied in memory. The live checks above also exercise actual network loading.
+
+Network requests occupied the largest share of both loads. The table assigns each interval to one row. A request includes time waiting for the server. The overlap row covers intervals with two or more different recorded activities. Multiple simultaneous requests count as a single activity. Other time includes browser startup, scheduling and gaps between recorded operations. The trace measures elapsed time and does not track CPU usage.
+
+| Activity during initial load | CSS3Test | JetStream 3.0 |
+| --- | ---: | ---: |
+| Network requests alone | 2,719 ms (57.5%) | 1,511 ms (87.1%) |
+| Startup scripts alone | 1,195 ms (25.3%) | 0 ms |
+| Rendering alone | 196 ms (4.1%) | 43 ms (2.5%) |
+| Conversion, module discovery or painting alone | 15 ms (0.3%) | <1 ms |
+| Overlapping activities | 363 ms (7.7%) | 77 ms (4.5%) |
+| Other time | 243 ms (5.1%) | 102 ms (5.9%) |
+
+Including overlap, CSS3Test spent 3,077 ms with at least one request in progress. The 156 module requests occupied 2,624 ms of that time. The script phase spanned 1,658 ms, including 1,449 ms in startup slices. The final render phase took 191 ms. JetStream ran its entire 27 ms startup slice while image requests were in progress. Its initial load time excludes subsequent benchmark initialization.
+
+CSS3Test reached 76,980,224 bytes of resident memory by initial load completion. During the final render, the temporary HTML parser added about 9.2 MB and released it before the cascade. The cascade added 6.2 MB, computed styles 3.6 MB and layout boxes 7.3 MB. The largest sampled QuickJS heap was 10.12 MB. The overall resident peak came during a later disclosure update. Resident memory rose from 72.28 MB just before parsing to 81.57 MB when the new DOM was ready, then fell to 72.38 MB when the browser released the parser. JetStream reached 42.78 MB by initial load completion. The trace first recorded its overall peak during subsequent image decoding.
+
+Of 35 CSS3Test scroll operations, 33 reused painted pixels. Median wheel handling took 0.67 ms and median wheel-to-paint time was 22.38 ms, with a 95th percentile of 25.78 ms.
 
 ## Drawing storage
 
-`live_stress` paints two 1000 by 1000 images into a 3840 by 2160 test destination. It samples both images and the space between them. A second renderer prints from the same decoded images while the display surface remains allocated. The table uses decimal bytes.
+`live_stress` paints two 1000 by 1000 images into a 3840 by 2160 test destination. It samples both images and the space between them. A second renderer prints the first 900 by 1200 sheet using the same decoded images. A separate case keeps those images in memory while drawing nested translucent blocks. Both cases yielded the same totals. The table adds the retained image bytes and the separately recorded peak drawing allocations, in bytes per page.
 
 | Storage | Test allocation | Limit |
 | --- | ---: | ---: |
 | Decoded image pixels | 8,000,000 | 8,000,000 |
-| Display strip | 1,044,480 | 1,048,576 |
+| Display strip and opacity snapshots | 1,044,480 | 1,048,576 |
 | Total on screen | 9,044,480 | 9,048,576 |
-| Additional print strip | 522,000 | 524,288 |
+| Additional print strip and opacity snapshots | 522,000 | 524,288 |
 | Total while printing | 9,566,480 | 9,572,864 |
 
-The display strip holds 68 rows at this width. Sentinel reuses it as it draws and discards hidden surfaces. The test harness supplies its own 33,177,600-byte destination bitmap. The table excludes that bitmap, decoder scratch space, downloads, markup, layout, fonts, JavaScript and Windows compositing. The limit applies separately to each page. Additional tabs can retain their own images and script heaps.
+At this width the display strip holds 68 rows without opacity snapshots. Sentinel shortens the strip as needed for up to four nested opacity groups. Snapshots have a 384 KiB ceiling within each strip budget, which also counts retained bitmap capacity.
+
+Windows reports additional memory for the process. The table excludes the test harness's 33,177,600-byte destination bitmap, decoder scratch space, video playback, downloads, markup, layout, fonts, JavaScript and Windows compositing. Other tabs can retain their own images and script heaps.
 
 ## Windows x64 results, 23 December 2026
 
-All 12 native tests passed in both the release build and an independent build after the Reader test correction described below. The installed executable passed all seven desktop checks above, including 178 WebP checks. At 120 DPI, the 682 by 528 Reader window fit 12 controls without overlap at 200% zoom. The background tab suspended after 10,024 ms and resumed without reloading.
+CTest completed in 21.15 seconds. The desktop scripts passed all 178 WebP checks, exercised two origins across restarts and opened a player only after user activation. At 120 DPI, the 682 by 528 Reader window fit 12 controls without overlap at 200% zoom. A background tab suspended after 10,014 ms and resumed without reloading.
 
-The executable measured here is 4,314,624 bytes. Its SHA-256 is `54873F80F433ECEA1F1B016AC635AAC72F185246D0DE2A9B0368AB7DA647C061`. Use `Get-FileHash .\SentinelBrowserLITE.exe` in the extracted folder to compare your copy. A new build can have a different hash.
+The startup test read tab captions while one, four and eight tabs ran scripts at the same time. The longest reads took 123, 125 and 124 ms respectively. Before Sentinel began running only the oldest due script timer per dispatch, the same test measured 124, 449 and 929 ms. All tabs finished. A separate test typed `ac` and moved the caret left during startup. After load, a page timer read `ac` and typing `b` produced `abc`.
 
-### Desktop checks with a disposable profile
+### Video and cancellation
 
-I opened `tests/fixtures/story.html` through the file picker and saved the Reader article. The 607-byte file kept both headings and omitted the script and button. Cancelling the Windows print dialog returned to Reader without submitting a job. F11 expanded the article to 1920 by 1080 pixels, and Escape restored the original window. The Bookmarks and History menus showed the same local test page. Cancelling **Clear recent pages** left both files intact.
+Media Foundation reported 14 rendered frames at the first playback check. The four-second clip paused, sought to the start and then to 1,200 ms, finished and replayed. The test covered direct and nested sources, changes made by click handlers, removal, tab switching and invalid input. Closing a stalled video took 31 ms.
 
-The conversion dialog resized a 1500 by 918 screenshot to 1280 by 783. The WebP occupied 44,626 bytes and the original PNG remained unchanged at 43,154 bytes. Reducing pixel dimensions can save drawing memory even when the file on disk grows.
+The print test cancelled a plain page's dialog and closed the window. On a playing page it navigated while Print remained open and verified that the old player disappeared. Both cases used Cancel on the test window's own dialog. Neither submitted a print job.
+
+Closing the browser took 25 ms while waiting for headers, 20 ms during a stalled body, 24 ms during stalled image requests and 22 ms during a stalled module request. With four image requests pending, the replacement page appeared in 33 ms. The cancellation test allows 1,500 ms for each action.
 
 ### Process memory and timing
 
-Each cell is the median of three launches with separate profiles. The timer starts just after process launch and stops when the native window has the expected title. The HTTPS case also requires a matching history entry. The script waits another 750 ms before sampling memory. Each of the 12 samples showed one process, no children and no WebView2, CEF or Electron modules. All 12 windows closed cleanly.
+Each cell is the median of three launches with separate profiles. The timer starts just after process launch and stops when the native window has the expected title. The HTTPS case also requires a history entry for the URL with a settled title. The script waits another 750 ms before sampling memory. Each of the 12 samples showed one process, no children and no WebView2, CEF or Electron modules. All 12 processes exited within five seconds of a window close request. This measurement checks elapsed time and leaves exit codes to the stress tests.
 
 | Page | Private memory (MiB) | Working set (MiB) | Window ready (ms) | Close (ms) |
 | --- | ---: | ---: | ---: | ---: |
-| New tab | 2.44 | 15.48 | 67 | 16 |
-| Local article in Reader | 4.29 | 17.36 | 67 | 42 |
-| Local HTTP page with JavaScript | 8.60 | 23.52 | 257 | 19 |
-| Example Domain over HTTPS | 9.16 | 26.61 | 331 | 19 |
+| New tab | 2.54 | 13.98 | 74 | 19 |
+| Local article in Reader | 4.39 | 16.94 | 126 | 22 |
+| Local HTTP page with JavaScript | 8.87 | 24.11 | 252 | 23 |
+| Example Domain over HTTPS | 8.91 | 26.49 | 352 | 25 |
 
-Separate HTTPS checks used a fresh profile for each page. The figures below are single private-memory samples taken at the time of each screenshot. Page content, system load and timing can all change the results.
+### Earlier HTTPS samples
+
+The previous 4,314,624-byte build produced the following single private-memory readings in separate profiles. They describe the earlier build only. Page content, system load and timing can all change the results.
 
 | Page | Private memory (MiB) | Visible content and limitations |
 | --- | ---: | --- |
@@ -74,28 +131,44 @@ Separate HTTPS checks used a fresh profile for each page. The figures below are 
 | [Wikipedia: Web browser](https://en.wikipedia.org/wiki/Web_browser) | 96.55 | The article, contents, links and an image appeared. Sentinel stopped scripts at the page limit. Some controls appeared empty. |
 | [DuckDuckGo HTML](https://html.duckduckgo.com/html/?q=litehtml%20windows) | 25.38 | The search returned links, snippets and icons. Some result titles were clipped on the right. |
 
-### Repeated use and cancellation
+### Repeated use
 
 The desktop stress test warms up for five cycles, then compares three checkpoints with that baseline. The table shows the largest increase for each counter across those checkpoints. Private memory is rounded for display after the test checks the byte count. Each gallery adds two 1000 by 1000 images.
 
 | Run | Private memory (MiB) | Handles | GDI objects | USER objects | Children |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 100 ordinary cycles | +0.4 | +7 | +2 | +3 | 0 |
+| 100 ordinary cycles | +0.5 | +7 | 0 | +2 | 0 |
 | 30 gallery cycles | +0.2 | 0 | 0 | 0 | 0 |
-| 300 ordinary cycles | +0.6 | +4 | +2 | +3 | 0 |
+| 300 ordinary cycles with window tracing | +0.5 | +4 | 0 | +2 | 0 |
 | Allowed increase | +8 | +24 | +3 | +3 | 0 |
 
-The 300-cycle run used 9.3, 9.2 and 9.2 MiB of private memory at cycles 100, 200 and 300. The USER count rose from 33 after warmup to 36, 35 and 35 at those checkpoints. The first count reached the allowed increase. The limits apply to these three checkpoints. After the last live tab closed, the window with one blank tab used 6.9 MiB and 37 USER objects. It loaded the test page again. These samples cannot rule out every leak.
+The 300-cycle run served 309 page requests. Warmup and all three checkpoints had 21 enumerated windows with the same distribution of window classes. USER counts were 34, 35, 36 and 36. Immediately after the last live tab closed, the browser process with one blank tab used 8.7 MiB of private memory. The window then loaded another page and exited with code zero.
 
-In a separate check I sampled the same window with just one blank tab open. Each cycle loaded the local scripted page, entered and left Reader, opened a blank tab and closed the web tab. After five warmup cycles, the window used 6.8 MiB of private memory. After 10, 20 and 30 more cycles it used 6.5, 6.6 and 6.6 MiB. Handles stayed at 269. GDI objects rose from 29 to 31 and USER objects from 34 to 35 at the first checkpoint. Both counts then stayed level.
+Two earlier development runs exceeded the same limits. One reached +32 handles and +6 USER objects in 100 cycles. Another reached +4 USER objects in 300 cycles. The cause remains unresolved. The final runs stayed within the limits at equivalent tab states, which cannot rule out intermittent growth.
 
-The native Reader test returned to its baseline count of live C++ bytes and allocations after 128 distinct pages and again after 504 reuse cycles. In the release build, Windows still reported 4,340 KiB more private memory and one additional GDI object after teardown. After 120 scripted page teardowns, the live-page test measured 660 KiB more private memory and unchanged GDI, USER and handle counts.
+The 100-cycle run served 109 page requests. The gallery run served 38 requests each for the page and both images. The script includes warmup and checkpoint visits in these counts. It checks that the remaining blank tab can load another page after the last live tab closes and that the process then exits cleanly.
 
-One earlier `reader_stress` run failed its 2 MiB growth check by 40 KiB. The test had used a single low reading of 13,516 KiB at batch 4 as its reference. Batch 5 reached 15,604 KiB, below both batches 2 and 3. Live C++ allocation and Windows object counts stayed flat. The cause of the change in Windows private memory is unknown.
+The native Reader test returned to its baseline count of live C++ bytes and allocations after 128 distinct pages and again after 504 cycles split equally between new and reused Readers. The 9,341 ms measurement includes warmup, the 504 cycles, allocation checks, a separate no-image case and cleanup. After teardown, Windows reported 4,188 KiB more private memory and one additional GDI object relative to the warmed, unloaded process. After 120 scripted page teardowns, `live_stress` measured 11,548 KiB less private memory and unchanged GDI, USER and handle counts. The highest sampled private memory was 1,292 KiB above baseline.
 
-The test now compares each of batches 5 through 12 against the fixed median of batches 2 through 4. The 2 MiB limit still applies to every later sample. The separate 8 MiB checks and the zero-growth checks on live C++ bytes and blocks remain in place. Across six repeats, the largest increase among 48 later samples was 1,172 KiB. A separate check confirmed that the test accepts exactly 2 MiB of growth and rejects one byte more. Only the measurement method changed. The browser executable stayed the same.
+For sustained private memory, `reader_stress` compares batches 5 through 12 with the median of batches 2 through 4. The baseline was 14,912 KiB and the largest increase was 1,156 KiB, within the 2 MiB limit. The other sustained counters use batch 4. The test also compares every batch with batch 1 and rejects overall growth above 8 MiB or any increase in live C++ bytes or blocks. A previous version used batch 4 alone for sustained private memory and once failed by 40 KiB after an unusually low sample. The reason for that fluctuation remains unknown.
 
-During the installed cancellation check, closing took 44 ms while waiting for headers and 16 ms while reading a stalled body. With four stalled image requests, the replacement page appeared in 48 ms and closing took 16 ms.
+### Modules and script execution
+
+The desktop `modules` fixture made six requests including the document for the classic and module entry graph. Equivalent relative and dot-segment paths loaded one copy of the shared module, and an entry reached through a same-origin redirect kept its final URL for `import.meta.url`. Sentinel skipped both `nomodule` scripts without a request or a slot, including the external fallback. The native discovery tests ignore imports in comments and strings, resolve `./`, `../`, root-relative and same-origin HTTP(S) specifiers, strip fragments for reuse, and reject bare specifiers, cross-origin specifiers, syntax errors and sources over 1 MiB without running the code. Dynamic `import()` is omitted from discovery and is not downloaded for that call.
+
+Every module hop must stay on the document origin. In the policy fixture a cross-origin entry, a cross-origin redirect hop and a cross-origin static import each reported an error and no request reached the second server. The fixture reported five errors in all, including a module served as plain text and an oversized module, while a later independent entry still set its result.
+
+External modules require a JavaScript content type. Each source has a 1 MiB limit and all downloads share the page transfer allowance. The document counted toward that allowance, so Sentinel discarded the twelfth 1 MiB module in the transfer fixture in full. Sentinel rejects import lists with more than 256 distinct modules before downloading dependencies. Closing or replacing the load cancels discovery and download. Sentinel drops stale results and waits for the first import in a pair to finish or fail before starting the second.
+
+Static imports share the 128 page slots described under Resource limits. One slot covers at most two imports from one file, charged for new imports only and only when every pair fits. The first request of a pair runs at once and the second waits until the first completes or fails, so a failed first import neither loses nor reorders its pair. The wide fixture loaded 154 imports through an index, with 156 requests including the document. A page whose parsed resources left too few slots for five imports was capped with only the document request. Native tests also cover dependency cycles, which can run, and failed cycles and failed shared imports, where only modules that depend on the failed definition are rejected. Independent entries and shared imports remain available to later entries.
+
+Sentinel runs classic scripts first, followed by module entries in document order. It drains available promise jobs after each successful module entry, so a job can run before the next entry. All entries share the operation's 4,096-job budget. A pending top-level `await` does not block `DOMContentLoaded` or `load`. It can resume on a later timer or fetch response after `load`, and Sentinel reports a late rejection once through the page error handler. Tests cover an immediately resolved await, a timer continuation that then rejects, a fetch continuation and a promise that never settles, after which a fresh page can still start. In a separate test, two batches of 2,500 jobs shared the 4,096-job limit. The second batch finished on the next timer tick.
+
+Startup runs as a suspended stack so a script that keeps changing the document can continue past one 120 ms slice. The interrupt handler returns to the message loop only when DOM writes or snapshot output made progress since the last slice, up to 32 slices in all. Between slices the window can handle other messages, and the idle scheduler gives the oldest due startup one slice before returning to the loop. A script with no progress is interrupted at the deadline, its runtime is discarded and no partial title, markup or fetch from that operation is published. Stopping loading or replacing the navigation cancels the suspended stack in the same way, and a new page can start in its place.
+
+While startup is suspended, only `tick` resumes the runtime. Sentinel holds back fetch responses and resize, location and visibility calls. It queues up to 128 pending edits, keeping the latest whole value for consecutive keystrokes on one control and any following change notification. It replays edits in batches before publishing the final snapshot. More edits can arrive between slices. Unprocessed values share a 6 MiB limit. Exceeding either bound interrupts the page. Editing a control that startup removed has no effect. Tests cover timer reads after load, checkbox changes, a startup with no progress, snapshot overflow and restart after cancellation. The desktop fixture checks the starting title, Stop button, scrollable initial layout and resize and visibility handling after load.
+
+The 120 ms deadline is cooperative. A parser can keep running until the next interrupt check or the check after compilation. In a separate probe of module sources near 1 MiB, dense inputs that the compiler rejected took up to 66.88 ms, including runs that took up to 52.34 ms to return after cancellation. Valid padded sources took up to 49.67 ms without cancellation. The longest observed delay after cancelling a padded source was 31.22 ms. These measurements give no hard upper bound on latency.
 
 ## What the tests exercise
 
@@ -106,17 +179,27 @@ During the installed cancellation check, closing took 44 ms while waiting for he
 - Relative fetches use the document URL at the time of the call. A history change between calls produced requests under `/old/` and `/new/`. With an explicit base, both went to `/assets/`. The native script test also distinguishes the filename `data.json` from the unsupported `data:` scheme.
 - Navigation cases cover native anchors, script fragment changes, Back and Forward through history entries, URL replacement, reload and redirects. Direct and redirected links to `#caf%C3%A9+tea` reached the `café+tea` element. The address field and script retained the escaped fragment and the literal plus sign.
 - `blocking` checks that a second host receives no blocked probes, that the site exception allows scripts, frames and HTML and CSS images, and that the exception survives a restart. The test also navigates directly to the listed host.
-- `controls` checks for overlapping or off-window controls at narrow and normal sizes, tab overflow, Reader zoom, theme persistence, viewport events, redirected CSS, script-created images and image request counts. `lifecycle` checks hidden and resumed events, suspension, bookmarks and a visible Reader over a sleeping document.
-- `cancellation` holds connections open during headers, the response body and four simultaneous image requests. It requires closing or displaying a replacement page within 1,500 ms. `export` checks the WebP file format, dimensions, transparency, Unicode paths, invalid input and overwrite refusal.
+- `controls` checks for overlapping or off-window controls at narrow and normal sizes, tab overflow, Reader zoom, theme persistence, viewport events and script-created images. The CSS fixture checks nested imports, redirects, cycles, a failed import, a relative SVG and a single download for a stylesheet used for both screen and print. `lifecycle` checks hidden and resumed events, suspension, bookmarks and a visible Reader over a sleeping document.
+- `site_data`, `cookie_http` and the desktop `site-data` script exercise cookie paths, expiry, Secure and HttpOnly restrictions, redirects, storage quotas, tab isolation, restarts and failed writes. The desktop test cancels a deletion, confirms one and checks after restart that the other origin kept its data.
+- The native script startup cases cover a productive long startup resumed by ticks, deferred input and change delivery, edits to removed controls, a never-progressing loop interrupted after the slice bound, snapshot overflow beyond the markup limit and restart after cancellation. `large_dom` builds 15,000 items with identity, clone, move and escaping checks. The desktop `modules` long-page fixture checks the starting title, Stop button, scrollable initial layout, resize and visibility after load, background-tab completion, Stop cancellation and replacement navigation. `startup` starts one, four and eight productive pages at once and requires every start to overlap without a long caption read.
+- The native CSS inspection cases cover `CSS.supports()` declarations and selectors against the renderer parser, inline style validation and object identity, connected `<style>` sheet rules and rule interfaces, and `getComputedStyle()` custom-property inheritance, cycles, fallbacks, token-boundary joins and expansion limits. The sheet tests assert that inspection starts no fetches and that a detached sheet reads as null.
+- `page` and `image` check SVG paths, strokes, alpha, gradients, viewBox scaling and rejected input. CSS checks include Grid columns and gaps, custom properties, `calc()`, media queries, fixed headers across drawing strips, gradients, shadows, rounded backgrounds and overlapping opacity groups.
+- `cancellation` holds connections open during headers, the response body, four simultaneous image requests and a module download. `export` checks the WebP file format, dimensions, transparency, Unicode paths, invalid input and overwrite refusal.
 
 ## Resource limits and compatibility
 
 | Area | Behavior |
 | --- | --- |
 | HTML | Live input is limited to 3 MiB. The initial conversion bounds traversal at 30,000 nodes and depth 160. Main markup and appended frame text share 6 MiB. Reader input and output each have a 2 MiB limit. |
-| Requests | Four workers share a 12 MiB response-body allowance per navigation. Each stylesheet or frame has a 512 KiB limit, each script or fetch 1 MiB, and each image 4 MiB. The initial 128 resource slots include inline scripts and duplicate references. Images discovered by layout use the slots left over. Scripted fetch has a separate pending-request limit. |
-| Images | PNG, JPEG, BMP, the first frame of GIF or ICO, and static WebP can display. A decoded image fits a longest edge of at most 1024 pixels and the remaining image budget. Large or late images may lose detail or be omitted. |
-| Scripts | A script-capable page gets a 12 MiB JavaScript heap limit, 512 KiB stack limit, a 120 ms interrupt deadline per host operation, up to 128 timers and 16 pending fetches. Static pages without runnable scripts or event attributes skip the script runtime. |
-| Page layout | Script viewport sizes follow the renderer's client dimensions. Monitor DPI is reported separately. CSS pixel sizing and zoom are approximate. External stylesheets are supported; imports depend on styles already available to the page. |
+| Requests | Four workers share a 12 MiB response-body allowance per navigation. Each stylesheet or frame has a 512 KiB limit, each external script, module or fetch 1 MiB, and each image 4 MiB. Parsed resources are capped at 128 and take slots first, including inline scripts, duplicate references and inline SVG images. Static module imports use the remaining slots at one slot for at most two new imports from one file, charged only when all pairs fit. At most 256 distinct modules run per page. Nested stylesheets and images discovered by layout take one slot each while slots and allowance remain. |
+| Images | PNG, JPEG, BMP, the first frame of GIF or ICO, static WebP and a subset of SVG can display. A decoded image fits a longest edge of at most 1024 pixels and the remaining image budget. Large or late images may lose detail or be omitted. |
+| SVG | Inline and external SVGs go through a passive XML decoder with a 1 MiB input limit, 48 levels and 4,096 elements. Local paint references can work. Scripts, external references, text, animation, filters and unsupported elements can cause the whole image to be skipped. |
+| Video | User activation starts a download of up to 8 MiB within the page allowance. The Windows player accepts a subset of self-contained H.264 MP4s. A playlist, external media reference, unsupported stream or missing decoder can prevent playback. |
+| Scripts | The page runtime has a 12 MiB heap, a 512 KiB stack, up to 128 timers and 16 pending fetches. Each host operation has a 120 ms cooperative deadline and a 4,096-job budget. A productive startup can use up to 32 slices, returning to the message loop between slices. When a script exceeds its deadline without progress, Sentinel discards its runtime and partial output. The startup edit queue holds up to 128 pending edits within the markup limit. Static pages without runnable scripts or event attributes skip the runtime. |
+| Modules | Static imports use paths relative to the importing file, root-relative paths or same-origin HTTP(S) URLs, with dot segments resolved and fragments ignored for reuse. Each redirect must stay on the document origin. A worker scans one module at a time per page in a temporary runtime without running it. External modules require a JavaScript MIME type, even if the server would otherwise omit `Content-Type`. Import lists over 256 distinct modules are rejected before downloading. One slot covers at most two sibling imports, and the second of a pair waits for the first to finish or fail. Cancellation is cooperative through the load stop token and the scan deadline. Bare package names, import maps and downloading through dynamic `import()` are unsupported. |
+| Script APIs | Tests cover DOM prototype checks, `new Image()`, `URLSearchParams` and up to 128 user timing marks and measures. Navigation timing returns an empty list. `screen` uses viewport dimensions and 24-bit color depth. `getBoundingClientRect()` reads the last completed layout and returns a zero box for a detached element. A style change may take until the next layout to affect the result. |
+| CSS inspection | `CSS.supports()` and inline style validation use the renderer parser. Native queries accept up to 1,024 UTF-8 bytes per argument and 128 bytes per property name. A connected `<style>` element exposes rules through `sheet.cssRules` without fetching imports. Incomplete, commented, over-deep or oversized sheet text yields no rules. Invalid or unsupported rules can be omitted. `getComputedStyle()` resolves inline `var()` references, including inherited custom properties, within depth 16 and 256 steps. Expansion checks intermediate output at 1,024 UTF-16 code units before native validation. Cyclic, invalid and oversized values can read as empty. These APIs do not compute the stylesheet cascade. |
+| CSS rendering | The loader resolves nested imports against the final stylesheet URL. It stops cycles and limits expansion to 16 levels, 256 stylesheet applications and 12 MiB of CSS per layout. A value that parses can still paint incorrectly. Shadows and rounded corners are approximate. Sticky positioning, complex transforms and advanced Grid sizing remain limited. |
+| Site data | An origin can hold up to 100 cookies. Each storage area allows 1,024 entries and 524,288 UTF-16 code units including accounting. Persistent data uses a Windows user-protected file with a 16 MiB limit. Session storage stays in memory. Storage events, IndexedDB and Cache Storage are unsupported. |
 
-Sentinel implements a limited DOM, classic scripts, ordinary links and URL-encoded forms. Frame support extracts article content from same-origin HTML. It lacks full embedded browsing contexts, module scripts, a complete CSS engine, SVG rendering, media playback, persistent web storage and a general download manager. Some interactive sites will not work. No test establishes universal compatibility or process isolation. Use a supported, sandboxed browser for sensitive activity.
+Sentinel supports ordinary links, URL-encoded forms and a limited DOM. Frames extract article content from same-origin HTML. They lack independent browsing contexts. The renderer and page scripts run in the browser process. Use a supported, sandboxed browser for sensitive activity.
