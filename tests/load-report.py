@@ -92,6 +92,28 @@ def distribution(name, times):
           f'p95 {percentile(.95):7.2f} ms   max {percentile(1):7.2f} ms')
 
 
+def response_limits(rows):
+    """Match size refusals to the enclosing fetch on the same worker."""
+    pending = {}
+    counts = Counter()
+    for row in rows:
+        thread = row['thread']
+        if row['event'] == 'response_limit':
+            if thread in pending:
+                counts['unknown', pending[thread]['bytes']] += 1
+            pending[thread] = row
+        elif row['event'].startswith('fetch_') and thread in pending:
+            limit = pending.pop(thread)
+            # Video downloads and truncated traces can lack a fetch span.
+            # A later job on the same worker must not inherit the refusal.
+            start = row['us'] - row['durationUs']
+            kind = row['event'][6:] if start <= limit['us'] <= row['us'] else 'unknown'
+            counts[kind, limit['bytes']] += 1
+    for limit in pending.values():
+        counts['unknown', limit['bytes']] += 1
+    return counts
+
+
 def memory_peaks(rows, samples, start, stop):
     """Identify when Windows first reported each high-water mark, even after a free."""
     initial = [r for r in rows if start <= r['us'] <= stop]
@@ -176,6 +198,8 @@ def report(directory):
         if events[key]:
             discarded = sum(r['bytes'] for r in events[key])
             print(f'{label:<25} {len(events[key]):4} refusals, {discarded:,} body bytes discarded')
+    for (kind, cap), count in sorted(response_limits(rows).items()):
+        print(f'  {kind:<23} {count:4} over the {cap:,}-byte response limit')
     # A native paint message can now update several disjoint rectangles. Use
     # completion of the whole message for latency, including its last blit.
     paints = [r for r in (events['window_paint'] or events['paint']) if r['us'] > stop]
