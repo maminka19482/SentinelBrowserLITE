@@ -72,6 +72,8 @@ update their ordered lists in CMake. Verify that they apply in a fresh build.
 Keep the leading space on blank context lines in unified diffs.
 QuickJS headers, engine code and the generated DOM bridge must use the same
 patched representation.
+Keep individual embedded JavaScript raw string literals below 12,000 UTF-8 bytes
+so they compile with Visual Studio 2022. Adjacent literals preserve the program.
 
 ## Reports and pull requests
 

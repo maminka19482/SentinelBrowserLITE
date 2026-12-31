@@ -1,5 +1,6 @@
 patches/litehtml/*.patch text eol=lf whitespace=-blank-at-eol
 patches/quickjs/*.patch text eol=lf whitespace=-blank-at-eol
+src/*.inc text eol=lf
 data/hagezi-light.txt -text
 LICENSE text eol=lf
 licenses/*.txt text eol=lf -whitespace

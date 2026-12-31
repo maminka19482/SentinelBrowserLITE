@@ -238,7 +238,8 @@ function pseudoFor(type) {
   if (!table) pseudoObjects.set(this, table = Object.create(null));
   if (!table[type]) {
     const pseudo = Object.create(CSSPseudoElement.prototype);
-    const nested = type.match(/^(::(?:first-letter|before|after))::/);
+)JS"
+R"JS(    const nested = type.match(/^(::(?:first-letter|before|after))::/);
     const parent = nested ? this.pseudo(nested[1]) : this;
     Object.defineProperties(pseudo, {type:{value:type}, element:{value:this}, parent:{value:parent}});
     table[type] = pseudo;
@@ -643,7 +644,8 @@ class ResizeObserver {
     const {targets} = observerData.get(this);
     const state = findTarget(this, targets, target);
     if (state?.box === box) return;
-    if (state) Object.assign(state, {box, width:0, height:0});
+)JS"
+R"JS(    if (state) Object.assign(state, {box, width:0, height:0});
     else {
       if (observedCount >= 256) throw new RangeError('Too many observed elements');
       targets.add({target:new WeakRef(target), box, width:0, height:0});

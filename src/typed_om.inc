@@ -274,7 +274,8 @@ R"JS(
       super(op, args);
       const values = Object.assign(Object.create(CSSNumericArray.prototype), this._args);
       Object.defineProperty(values, 'length', {value: this._args.length});
-      Object.defineProperty(this, 'values', {value: Object.freeze(values)});
+)JS"
+R"JS(      Object.defineProperty(this, 'values', {value: Object.freeze(values)});
     }
   }
   class CSSMathSum extends NumericList { constructor(...xs) { super('sum', xs); } }
@@ -544,7 +545,8 @@ R"JS(
   attributes(CSSHWB, {h: colorHue, w: colorPercent, b: colorPercent});
   class CSSLab extends CSSColorValue {
     constructor(l, a, b, alpha) { super(alpha); this.l = l; this.a = a; this.b = b; }
-    toString() { return this._serialize('lab', [this.l, this.a, this.b]); }
+)JS"
+R"JS(    toString() { return this._serialize('lab', [this.l, this.a, this.b]); }
   }
   class CSSOKLab extends CSSColorValue {
     constructor(l, a, b, alpha) { super(alpha); this.l = l; this.a = a; this.b = b; }

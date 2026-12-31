@@ -792,7 +792,8 @@ function controlType(node) {
   const raw = node._attrs.type;
   if (!raw || raw.length > 14) return 'text';
   const type = raw.toLowerCase();
-  return /^(hidden|text|search|tel|url|email|password|date|month|week|time|datetime-local|number|range|color|checkbox|radio|file|submit|image|reset|button)$/.test(type) ? type : 'text';
+)JS"
+R"JS(  return /^(hidden|text|search|tel|url|email|password|date|month|week|time|datetime-local|number|range|color|checkbox|radio|file|submit|image|reset|button)$/.test(type) ? type : 'text';
 }
 function disabledControl(node) {
   if (node.disabled) return true;
@@ -1056,7 +1057,8 @@ Object.defineProperties(N.prototype, {
         return;
       }
       if (definitions.size) return editTree(() => replaceContent(this, s));
-      replaceContent(this, s);
+)JS"
+R"JS(      replaceContent(this, s);
     }
   },
   innerText: {
@@ -1347,7 +1349,8 @@ function computedIdentifiers(node, value) {
   }
   return B.cssIdent(value,index,count,node._attrs) ?? null;
 }
-// Author declarations available to the bounded CSSOM. The native layout
+)JS"
+R"JS(// Author declarations available to the bounded CSSOM. The native layout
 // remains the source of resolved geometry and interaction measurements.
 const inheritedStyle = /^(?:color|cursor|direction|visibility|white-space|white-space-collapse|word-break|overflow-wrap|word-wrap|line-break|line-height|letter-spacing|word-spacing|tab-size|writing-mode|text-orientation|text-(?:align|align-last|indent|justify|transform|shadow|wrap|wrap-mode|wrap-style|rendering)|-webkit-text-fill-color|hyphens|hyphenate-character|font(?:-[\w-]+)?|list-style(?:-[\w-]+)?|border-collapse|border-spacing|caption-side|empty-cells|quotes|pointer-events|fill(?:-[\w-]+)?|stroke(?:-[\w-]+)?)$/;
 // Resolve each inherited variable where it was declared. Memoize only for this
@@ -1589,7 +1592,8 @@ class MediaList {
   _commit(next) {
     var text = next.join(', ');
     if (text === this.mediaText) return;
-    if (this._onChange) this._onChange(text);
+)JS"
+R"JS(    if (this._onChange) this._onChange(text);
     this._queries = next;
   }
   _sync(text) { this._queries = mediaQueries(text); }
@@ -2082,7 +2086,8 @@ function mediaParts(query) {
       parts.push(B.cssList(part) === undefined ? 'not all' : part);
       start = i + 1;
     } else if (quote) { if (c === quote) quote = ''; }
-    else if (c === '"' || c === "'") quote = c;
+)JS"
+R"JS(    else if (c === '"' || c === "'") quote = c;
     else if (c === '(') ++depth;
     else if (c === ')' && depth) --depth;
   }
@@ -2699,7 +2704,8 @@ var location = {
         if (hash && hash.charAt(0) !== '#') hash = '#' + hash;
         var url = state.href.split('#', 1)[0] + hash;
         if (url !== state.href) navigate(url);
-      } else if (k === 'href' || k === 'pathname' || k === 'search') navigate(v);
+)JS"
+R"JS(      } else if (k === 'href' || k === 'pathname' || k === 'search') navigate(v);
     }
   });
 });
@@ -3238,7 +3244,8 @@ function liveEntry(node) {
   return n === doc;
 }
 function nodeFromId(id) {
-  if (id === 0) return doc;
+)JS"
+R"JS(  if (id === 0) return doc;
   var node = lookup.get(id);
   if (node && (!lookupStale || liveEntry(node))) return node;
   if (lookupStale) {

@@ -23,6 +23,11 @@ returned 404. The preview includes the existing list snapshot, verified against
 its original SHA-256, together with its license. The library downloads and
 patches applied in the fresh build directory.
 
+The first hosted Windows build rejected several embedded JavaScript raw string
+literals under Visual Studio 2022. They were split into smaller adjacent
+literals, with the concatenated program checked for equality. The `.inc` files
+also use LF on checkout so literal sizes do not depend on Git's CRLF setting.
+
 ## YouTube on 31 December 2026
 
 Windows x64 Release at `c348938` passed all 98 native tests serially and all 13 desktop scripts, including `web-api`. The live YouTube requirement remains unmet. Watch and home showed loading placeholders, and search returned an empty results area. No search submission, result navigation, playback or player controls were verified. A local MP4 test cannot establish YouTube playback.
