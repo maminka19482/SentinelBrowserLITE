@@ -1,0 +1,123 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -859,7 +859,8 @@
+    their source. Never retain a pointer into the caller's eval input. */
+ typedef struct JSFunctionSource {
+     int refs, len;
+-    char text[];
++    bool packed;
++    uint32_t offsets[]; /* byte offsets for packed chunks, otherwise plain text */
+ } JSFunctionSource;
+ 
+ static void release_function_source(JSRuntime *rt, JSFunctionSource *owner, char *text)
+@@ -902,6 +903,7 @@
+     int col_num;
+     int source_len;
+     int pc2line_len;
++    int source_offset;
+     uint8_t *pc2line_buf;
+     char *source;
+     JSFunctionSource *source_owner;
+@@ -22622,6 +22624,7 @@
+ 
+     const char *source_start; /* borrowed during parsing only */
+     JSFunctionSource *source_owner;
++    int source_offset;
+     char *source;  /* raw source, utf-8 encoded */
+     int source_len;
+ 
+@@ -37330,6 +37333,8 @@
+     return 0;
+ }
+ 
++#include "source_codec.inc"
++
+ /* Called before compiling children. A closure can outlive its parent, even
+    if compilation fails later. Keep just the source, never the parent's other
+    constants. Debug dumps need terminated strings. Other consumers use lengths. */
+@@ -37347,22 +37352,31 @@
+         fd->source_start + fd->source_len <= parent->source_start + parent->source_len) {
+         fd->source_owner = parent->source_owner;
+         fd->source_owner->refs++;
+-        fd->source = parent->source + (fd->source_start - parent->source_start);
++        if (fd->source_owner->packed)
++            fd->source_offset = parent->source_offset + (fd->source_start - parent->source_start);
++        else
++            fd->source = parent->source + (fd->source_start - parent->source_start);
+         return 0;
+     }
+     if (list_empty(&fd->child_list) || ctx->rt->dump_flags) {
+         fd->source = js_strndup(ctx, fd->source_start, fd->source_len);
+         return fd->source ? 0 : -1;
++    }
++    if (fd->source_len >= 65536) {
++        int packed = pack_source(ctx, fd->source_start, fd->source_len, &fd->source_owner);
++        if (packed)
++            return packed < 0 ? -1 : 0;
+     }
+     owner = js_malloc(ctx, sizeof(*owner) + (size_t)fd->source_len + 1);
+     if (!owner)
+         return -1;
+     owner->refs = 1;
+     owner->len = fd->source_len;
+-    memcpy(owner->text, fd->source_start, fd->source_len);
+-    owner->text[fd->source_len] = '\0';
++    owner->packed = false;
++    memcpy(owner->offsets, fd->source_start, fd->source_len);
++    ((char *)owner->offsets)[fd->source_len] = '\0';
+     fd->source_owner = owner;
+-    fd->source = owner->text;
++    fd->source = (char *)owner->offsets;
+     return 0;
+ }
+ 
+@@ -37509,7 +37523,7 @@
+ 
+     if (compute_stack_size(ctx, fd, &stack_size) < 0)
+         goto fail;
+-    if (!fd->source && fd->source_start && retain_function_source(ctx, fd))
++    if (!fd->source_owner && !fd->source && fd->source_start && retain_function_source(ctx, fd))
+         goto fail;
+ 
+     cpool_offset = BC_POOL_OFFSET;
+@@ -37576,6 +37590,7 @@
+     } else {
+         dbuf_free(&fd->pc2line);
+     }
++    b->source_offset = fd->source_offset;
+     b->source = fd->source;
+     b->source_owner = fd->source_owner;
+     b->source_len = fd->source_len;
+@@ -39352,7 +39367,14 @@
+         bc_put_leb128(s, b->col_num);
+         bc_put_leb128(s, b->pc2line_len);
+         dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
+-        if (s->allow_source && b->source) {
++        if (s->allow_source && b->source_owner && b->source_owner->packed) {
++            char *text = unpack_source(s->ctx, b);
++            if (!text)
++                goto fail;
++            bc_put_leb128(s, b->source_len);
++            dbuf_put(&s->dbuf, text, b->source_len);
++            js_free(s->ctx, text);
++        } else if (s->allow_source && b->source) {
+             bc_put_leb128(s, b->source_len);
+             dbuf_put(&s->dbuf, b->source, b->source_len);
+         } else {
+@@ -43136,7 +43158,15 @@
+     p = JS_VALUE_GET_OBJ(this_val);
+     if (js_class_has_bytecode(p->class_id)) {
+         JSFunctionBytecode *b = p->u.func.function_bytecode;
+-        /* `b->source` must be pure ASCII or UTF-8 encoded */
++        if (b->source_owner && b->source_owner->packed) {
++            char *text = unpack_source(ctx, b);
++            JSValue result;
++            if (!text)
++                return JS_EXCEPTION;
++            result = JS_NewStringLen(ctx, text, b->source_len);
++            js_free(ctx, text);
++            return result;
++        }
+         if (b->source)
+             return JS_NewStringLen(ctx, b->source, b->source_len);
+     }

@@ -130,16 +130,18 @@ add_custom_command(OUTPUT "${bridge_header}"
     DEPENDS compile_bridge VERBATIM)
 target_sources(script PRIVATE "${bridge_header}")
 target_include_directories(script PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-# Only the decoder is needed by DecompressionStream. Keep its objects in
-# script.lib, with no runtime DLL or system zlib version dependency.
+# Share one static codec between DecompressionStream and QuickJS source storage.
 unpack(zlib "https://zlib.net/fossils/zlib-1.4.tar.gz"
     02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584 "${CMAKE_BINARY_DIR}/vendor")
 set(zlib_dir "${CMAKE_BINARY_DIR}/vendor/zlib-1.4")
-add_library(sbl_inflate OBJECT "${zlib_dir}/adler32.c" "${zlib_dir}/crc32.c" "${zlib_dir}/inflate.c"
+add_library(sbl_zlib OBJECT "${zlib_dir}/adler32.c" "${zlib_dir}/crc32.c" "${zlib_dir}/inflate.c"
+    "${zlib_dir}/deflate.c" "${zlib_dir}/trees.c"
     "${zlib_dir}/inffast.c" "${zlib_dir}/inftrees.c" "${zlib_dir}/zutil.c")
-target_compile_definitions(sbl_inflate PRIVATE Z_SOLO)
+target_compile_definitions(sbl_zlib PRIVATE Z_SOLO)
+target_include_directories(qjs PRIVATE "${zlib_dir}")
+target_sources(qjs PRIVATE $<TARGET_OBJECTS:sbl_zlib>)
 target_include_directories(script PRIVATE "${zlib_dir}")
-target_sources(script PRIVATE src/fetch.cpp src/import_map.cpp $<TARGET_OBJECTS:sbl_inflate>)
+target_sources(script PRIVATE src/fetch.cpp src/import_map.cpp)
 target_link_libraries(file_actions PRIVATE image reader comdlg32)
 target_link_libraries(http PRIVATE navigation winhttp normaliz)
 target_sources(http PRIVATE src/site_data.cpp)

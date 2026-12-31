@@ -163,6 +163,56 @@ void closure_storage() {
     JS_FreeRuntime(rt);
 }
 
+void packed_source() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // Start the nested function near a chunk boundary. Its UTF-8 source
+    // spans multiple complete chunks and outlives both parent and input.
+    const std::string inner = "function child(){/*" + std::string(35000, 'x') + "π*/return 42}";
+    std::string source = "(function outer(){/*" + std::string(16320, 'a') +
+        "*/return function middle(){return " + inner + "}/*" + std::string(30000, 'b') + "*/})()()";
+    JSMemoryUsage before{}, after{};
+    JS_ComputeMemoryUsage(rt, &before);
+    auto code = JS_Eval(ctx, source.c_str(), source.size(), "packed.js", JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(code));
+    JS_ComputeMemoryUsage(rt, &after);
+    CHECK(after.malloc_size - before.malloc_size < 32768);
+    source.assign(source.size(), '!');
+    size_t size = 0;
+    auto* bytes = JS_WriteObject(ctx, &size, code, JS_WRITE_OBJ_BYTECODE);
+    CHECK(bytes && size);
+    auto restored = JS_ReadObject(ctx, bytes, size, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, bytes);
+    CHECK(!JS_IsException(restored));
+    for (auto program : {code, restored}) {
+        auto child = JS_EvalFunction(ctx, program);
+        CHECK(JS_IsFunction(ctx, child));
+        JS_RunGC(rt);
+        auto stringify = JS_GetPropertyStr(ctx, child, "toString");
+        CHECK(JS_IsFunction(ctx, stringify));
+        JS_SetMemoryLimit(rt, 1);
+        CHECK(JS_IsException(JS_Call(ctx, stringify, child, 0, nullptr)));
+        JS_SetMemoryLimit(rt, 12u * 1024 * 1024);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        auto string = JS_Call(ctx, stringify, child, 0, nullptr);
+        CHECK(JS_IsString(string));
+        auto* text = JS_ToCString(ctx, string);
+        CHECK(text && inner == text);
+        JS_FreeCString(ctx, text);
+        JS_FreeValue(ctx, string);
+        JS_FreeValue(ctx, stringify);
+
+        auto result = JS_Call(ctx, child, JS_UNDEFINED, 0, nullptr);
+        CHECK(JS_IsNumber(result) && JS_VALUE_GET_INT(result) == 42);
+        JS_FreeValue(ctx, result);
+        JS_FreeValue(ctx, child);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 struct Checkpoints {
     unsigned stop, seen = 0;
     static int poll(JSContext*, void* opaque) {
@@ -393,6 +443,12 @@ int main() {
     value_roundtrips();
     property_transitions();
     closure_storage();
+    packed_source();
+    const std::string bundle = "function pack(){/*" + std::string(120000, 'a') +
+                               "*/return function nested(){return 42}}";
+    const auto stops = parse(bundle, Input::Script);
+    CHECK(stops >= 7);
+    for (unsigned i = 1; i <= stops; ++i) CHECK(parse(bundle, Input::Script, i) >= i);
     packed_positions();
     single_function_checkpoints();
     branch_offsets();
