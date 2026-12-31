@@ -1,0 +1,62 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -22995,6 +22995,7 @@
+     int parent_scope_level; /* scope level in parent at point of definition */
+     struct list_head child_list; /* list of JSFunctionDef.link */
+     struct list_head link;
++    unsigned packed_definition_size;
+ 
+     int eval_type; /* only valid if is_eval = true */
+ 
+@@ -33989,10 +33990,20 @@
+ 
+ #ifndef QJS_DISABLE_PARSER
+ 
++#include "compiler_definitions.inc"
++
+ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
+ {
+     int i;
+     struct list_head *el, *el1;
++
++    JSFunctionDef *allocation = fd;
++    JSFunctionDef storage;
++    if (fd->packed_definition_size) {
++        decode_function_def(fd, &storage);
++        relink_function_def(fd, &storage);
++        fd = &storage;
++    }
+ 
+     /* free the child functions */
+     list_for_each_safe(el, el1, &fd->child_list) {
+@@ -34051,7 +34062,7 @@
+         /* remove in parent list */
+         list_del(&fd->link);
+     }
+-    js_free(ctx, fd);
++    js_free(ctx, allocation);
+ }
+ 
+ #endif // QJS_DISABLE_PARSER
+@@ -37934,6 +37945,11 @@
+     size_t function_size, byte_code_offset, cpool_offset;
+     bool external_pc2line;
+ 
++    JSFunctionDef *full = unpack_function_def(ctx, fd);
++    if (!full)
++        goto fail;
++    fd = full;
++
+     /* The second pass runs after lexing. Charge a function boundary
+        like 64 tokens, before any resources change ownership. */
+     ctx->interrupt_counter -= 63;
+@@ -38999,6 +39015,9 @@
+     trim_compile_table(ctx, (void **)&fd->label_slots, sizeof(fd->label_slots[0]),
+                        &fd->label_size, fd->label_count);
+     trim_bytecode(ctx, &fd->byte_code);
++    /* A caller retaining the definition may still edit a class body. */
++    if (!pfd && s->buf_end - s->buf_start >= 65536 && !ctx->rt->dump_flags)
++        pack_function_def(ctx, fd);
+     return 0;
+  fail:
+     s->cur_func = fd->parent;

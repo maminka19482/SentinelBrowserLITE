@@ -77,6 +77,13 @@ server-rendered feed, but four embedded data-URL modules were unavailable; the
 latest Release loading-and-scrolling run peaked at 56,184,832 bytes. A partial
 page below the ceiling is not a successful result. See the [measurements](verification.md).
 
+Compacting completed compiler descriptors reduced additional peak allocations
+for that same saved 9.8 MB bundle from 47.31 MB to 35.79 MB with identical
+retained compiled memory. It still fails the shipping JS heap limit. New checks
+of YouTube, Google, Gemini and Twitch also remain short of full original
+homepage rendering below 50 MB; the verification log records their screenshots'
+visible results and whole-process peaks separately from compiler allocation.
+
 Memory reports should name the page, build configuration, sample interval and
 counter. Process working set, private working set and private committed memory
 measure different things. A single screenshot or a CSS feature-detection score

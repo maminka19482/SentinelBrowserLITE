@@ -117,7 +117,12 @@ int wmain(int argc, wchar_t** argv) try {
             siblings += "return x},";
         }
         siblings += "]})";
-        return compiler_memory("siblings", siblings) ? 0 : 1;
+        if (!compiler_memory("siblings", siblings)) return 1;
+        std::string descriptors = "(function(){const f=[";
+        for (unsigned i = 0; i < 16000; ++i)
+            descriptors += "function(a){return late+a+" + std::to_string(i) + "},";
+        descriptors += "];var late=40;return f[15999](2)})()";
+        return compiler_memory("descriptors", descriptors) ? 0 : 1;
     }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--compile-file") {
         // Compare the ordinary heap with a diagnostic ceiling in an isolated
