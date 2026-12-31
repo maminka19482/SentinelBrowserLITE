@@ -1,0 +1,169 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -959,7 +959,7 @@
+     uint8_t arguments_allowed : 1;
+     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
+     uint8_t has_vardefs : 1; /* stripped bytecode may omit locals */
+-    uint8_t inline_pc2line : 1; /* compiler only, never serialized */
++    uint8_t external_pc2line : 1; /* trailing pointer instead of inline line data */
+     uint8_t has_code : 1; /* reader may fail before installing instructions */
+     uint8_t shared_source : 1;
+     bool wide_scopes; /* storage only, never serialized */
+@@ -979,7 +979,6 @@
+     int source_len;
+     int pc2line_len;
+     int source_offset;
+-    uint8_t *pc2line_buf;
+     union {
+         char *source;
+         JSFunctionSource *source_owner;
+@@ -1025,6 +1024,20 @@
+ static inline uint8_t *bc_code(JSFunctionBytecode *b)
+ {
+     return (uint8_t *)(bc_closures(b) + b->closure_var_count);
++}
++
++/* Instructions end at an arbitrary byte boundary. Only large line tables
++   and debug bytecode read from disk need a pointer at that offset. */
++static inline uint8_t *bc_lines(JSFunctionBytecode *b)
++{
++    if (!b->pc2line_len)
++        return NULL;
++    uint8_t *tail = bc_code(b) + b->byte_code_len;
++    if (!b->external_pc2line)
++        return tail;
++    uint8_t *lines;
++    memcpy(&lines, tail, sizeof(lines));
++    return lines;
+ }
+ 
+ /* Packed source is materialized only by unpack_source. */
+@@ -8018,7 +8031,7 @@
+     int memory_used_count, js_func_size, i;
+ 
+     memory_used_count = 0;
+-    js_func_size = sizeof(*b);
++    js_func_size = sizeof(*b) + (b->external_pc2line ? sizeof(uint8_t *) : 0);
+     if (b->has_vardefs) {
+         js_func_size += (b->arg_count + b->var_count) *
+             (sizeof(JSLocal) + (b->wide_scopes ? sizeof(JSLocalScope) : 0));
+@@ -8042,7 +8055,7 @@
+     else
+         js_func_size += b->source_len + 1;
+     if (b->pc2line_len) {
+-        if (!b->inline_pc2line)
++        if (b->external_pc2line)
+             memory_used_count++;
+         hp->js_func_pc2line_count += 1;
+         hp->js_func_pc2line_size += b->pc2line_len;
+@@ -8607,7 +8620,7 @@
+     unsigned int op;
+ 
+     *col = 1;
+-    p = b->pc2line_buf;
++    p = bc_lines(b);
+     if (!p)
+         goto fail;
+     p_end = p + b->pc2line_len;
+@@ -34525,7 +34538,7 @@
+                    bc_source(b), b->line_num, NULL, b, 0);
+ #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PC2LINE
+     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PC2LINE))
+-        dump_pc2line(ctx, b->pc2line_buf, b->pc2line_len, b->line_num, b->col_num);
++        dump_pc2line(ctx, bc_lines(b), b->pc2line_len, b->line_num, b->col_num);
+ #endif
+     printf("\n");
+ }
+@@ -37919,7 +37932,7 @@
+     struct list_head *el, *el1;
+     int stack_size, scope, idx;
+     size_t function_size, byte_code_offset, cpool_offset;
+-    bool inline_pc2line;
++    bool external_pc2line;
+ 
+     /* The second pass runs after lexing. Charge a function boundary
+        like 64 tokens, before any resources change ownership. */
+@@ -38058,9 +38071,8 @@
+ 
+     /* Pack small line tables after the instructions. Keep a large table
+        separate to avoid a second large allocation at peak compile time. */
+-    inline_pc2line = fd->pass->pc2line.size > 0 && fd->pass->pc2line.size <= 4096;
+-    if (inline_pc2line)
+-        function_size += fd->pass->pc2line.size;
++    external_pc2line = fd->pass->pc2line.size > 4096;
++    function_size += external_pc2line ? sizeof(uint8_t *) : fd->pass->pc2line.size;
+     b = js_mallocz(ctx, function_size);
+     if (!b)
+         goto fail;
+@@ -38102,16 +38114,16 @@
+     b->col_num = fd->col_num;
+ 
+     b->pc2line_len = fd->pass->pc2line.size;
+-    if (inline_pc2line) {
+-        b->inline_pc2line = true;
+-        b->pc2line_buf = (uint8_t *)b + byte_code_offset + b->byte_code_len;
+-        memcpy(b->pc2line_buf, fd->pass->pc2line.buf, fd->pass->pc2line.size);
+-        dbuf_free(&fd->pass->pc2line);
+-    } else if (fd->pass->pc2line.size) {
+-        b->pc2line_buf = js_realloc_rt(ctx->rt, fd->pass->pc2line.buf, fd->pass->pc2line.size);
+-        if (!b->pc2line_buf)
+-            b->pc2line_buf = fd->pass->pc2line.buf;
++    uint8_t *tail = (uint8_t *)b + byte_code_offset + b->byte_code_len;
++    if (external_pc2line) {
++        uint8_t *lines = js_realloc_rt(ctx->rt, fd->pass->pc2line.buf, fd->pass->pc2line.size);
++        if (!lines)
++            lines = fd->pass->pc2line.buf;
++        b->external_pc2line = true;
++        memcpy(tail, &lines, sizeof(lines));
+     } else {
++        if (b->pc2line_len)
++            memcpy(tail, fd->pass->pc2line.buf, b->pc2line_len);
+         dbuf_free(&fd->pass->pc2line);
+     }
+     if (fd->source_owner) {
+@@ -38193,8 +38205,8 @@
+ 
+     JS_FreeAtomRT(rt, b->func_name);
+     JS_FreeAtomRT(rt, b->filename);
+-    if (!b->inline_pc2line)
+-        js_free_rt(rt, b->pc2line_buf);
++    if (b->external_pc2line)
++        js_free_rt(rt, bc_lines(b));
+     release_function_source(rt, b->shared_source ? b->source_owner : NULL,
+                             b->shared_source ? NULL : b->source);
+ 
+@@ -39908,7 +39920,7 @@
+         bc_put_leb128(s, b->line_num);
+         bc_put_leb128(s, b->col_num);
+         bc_put_leb128(s, b->pc2line_len);
+-        dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
++        dbuf_put(&s->dbuf, bc_lines(b), b->pc2line_len);
+         if (s->allow_source && b->shared_source && b->source_owner->packed) {
+             char *text = unpack_source(s->ctx, b);
+             if (!text)
+@@ -40820,6 +40832,9 @@
+     function_size += bc.closure_var_count * sizeof(JSClosureVar);
+     byte_code_offset = function_size;
+     function_size += bc.byte_code_len;
++    /* The line table length follows the instructions in the input. */
++    if (has_debug_info)
++        function_size += sizeof(uint8_t *);
+ 
+     b = js_mallocz(ctx, function_size);
+     if (!b)
+@@ -40957,10 +40972,12 @@
+         goto fail;
+     if (b->pc2line_len) {
+         bc_read_trace(s, "positions: %d bytes\n", b->pc2line_len);
+-        b->pc2line_buf = js_mallocz(ctx, b->pc2line_len);
+-        if (!b->pc2line_buf)
++        uint8_t *lines = js_mallocz(ctx, b->pc2line_len);
++        if (!lines)
+             goto fail;
+-        if (bc_get_buf(s, b->pc2line_buf, b->pc2line_len))
++        memcpy(bc_code(b) + b->byte_code_len, &lines, sizeof(lines));
++        b->external_pc2line = true;
++        if (bc_get_buf(s, lines, b->pc2line_len))
+             goto fail;
+     }
+     if (bc_get_leb128_int(s, &b->source_len))
