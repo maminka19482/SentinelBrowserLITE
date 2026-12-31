@@ -427,6 +427,32 @@ void closure_storage() {
         JS_FreeValue(ctx, sum);
     }
     JS_FreeValue(ctx, inner);
+    // Growing the weak table moves the bytecode links of observed functions.
+    // Removing their last observer must restore each link before slot reuse.
+    const char observed[] = R"JS((() => {
+        const map = new WeakMap(), set = new WeakSet();
+        const methods = Array.from({length: 1024}, (_, i) =>
+            ({__proto__: {base: 42}, read() { return super.base + i; }}).read);
+        for (const fn of methods) { map.set(fn, fn); set.add(fn); }
+        return phase => methods.every((fn, i) => {
+            if (fn() !== i + 42) return false;
+            if (phase === 0) return map.get(fn) === fn && map.delete(fn);
+            if (phase === 1) return set.delete(fn) && fn() === i + 42;
+            map.set(fn, i);
+            return map.get(fn) === i && fn() === i + 42;
+        });
+    })())JS";
+    auto check = JS_Eval(ctx, observed, sizeof(observed) - 1, "observed.js", JS_EVAL_TYPE_GLOBAL);
+    CHECK(JS_IsFunction(ctx, check));
+    for (int phase = 0; phase < 3; ++phase) {
+        JS_RunGC(rt);
+        auto arg = JS_NewInt32(ctx, phase);
+        auto result = JS_Call(ctx, check, JS_UNDEFINED, 1, &arg);
+        CHECK(JS_IsBool(result) && JS_ToBool(ctx, result) == 1);
+        JS_FreeValue(ctx, result);
+    }
+    JS_FreeValue(ctx, check);
+    JS_RunGC(rt);
     auto obj = JS_NewObject(ctx);
     const auto id = JS_GetClassID(obj);
     JSClassID actual = 0;

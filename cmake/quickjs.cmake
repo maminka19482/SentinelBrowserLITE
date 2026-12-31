@@ -40,7 +40,8 @@ set(qjs_patches "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/shared_source.patch
                 "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/capture_indices.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/literal_slots.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/named_slots.patch"
-                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/compiler_regions.patch")
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/compiler_regions.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs/function_link.patch")
 target_include_directories(qjs PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/patches/quickjs")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${qjs_patches})
 set(qjs_stage "${CMAKE_BINARY_DIR}/quickjs-src")

@@ -1,0 +1,523 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -293,7 +293,8 @@
+        the object body keeps only JSGCObjectHeader.link (no ref_count/flags). */
+     uint8_t  detached : 1; /* JSVarRef owns its value */
+     uint8_t  coro_storage : 1; /* JSVarRef has a coroutine tail */
+-    uint8_t  gc_obj_type : 5; /* JSGCObjectTypeEnum for GC objects */
++    uint8_t  gc_obj_type : 4; /* JSGCObjectTypeEnum for GC objects */
++    uint8_t  has_weak : 1; /* JSObject stores a weak slot index */
+     uint8_t  mark : 1;        /* used by the cycle collector */
+     int      ref_count;
+     _Alignas(JS_ARENA_ALIGN) uint8_t user_data[];
+@@ -354,7 +355,10 @@
+ /* An index fits the padding after JSObject.class_id. Only weak targets
+    need a list head. Slot zero is reserved for objects without observers. */
+ typedef union JSWeakSlot {
+-    struct JSWeakRefRecord *head;
++    struct {
++        struct JSWeakRefRecord *head;
++        uint32_t bytecode_id;
++    };
+     uint32_t next_free;
+ } JSWeakSlot;
+ 
+@@ -1253,7 +1257,12 @@
+     uint8_t inline_props : 1; /* ordinary slots or array length */
+     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
+     uint16_t class_id; /* see JS_CLASS_x */
+-    uint32_t weak_slot;
++    /* Weak observers temporarily displace the bytecode link into their
++       table entry. Neither link owns an additional reference. */
++    union {
++        uint32_t weak_slot;
++        uint32_t bytecode_id;
++    };
+     JSShape *shape; /* prototype and property names + flag */
+     /* Reserve at least one slot. After a spill the first holds the external
+        vector. Keep the original capacity so payloads and captures never move. */
+@@ -1287,7 +1296,6 @@
+     struct JSAsyncFunctionData *async_function_data; /* JS_CLASS_ASYNC_FUNCTION_RESOLVE, JS_CLASS_ASYNC_FUNCTION_REJECT */
+     struct JSAsyncFromSyncIteratorData *async_from_sync_iterator_data; /* JS_CLASS_ASYNC_FROM_SYNC_ITERATOR */
+     struct JSAsyncGeneratorData *async_generator_data; /* JS_CLASS_ASYNC_GENERATOR */
+-    JSFunctionBytecode *function_bytecode;
+     JSValue object_data;
+ } JSObjectPayload;
+ 
+@@ -1342,10 +1350,12 @@
+ #define native_data(p) (*(JSNativeData *)((p)->slots + 1))
+ #define regexp_data(p) (*(JSRegExp *)((p)->slots + 1))
+ 
++static bool js_class_has_bytecode(JSClassID class_id);
++
+ static inline size_t object_payload_size(JSClassID id, uint32_t capacity)
+ {
+     size_t slots = (capacity ? capacity : 1) * sizeof(JSProperty);
+-    if (id == JS_CLASS_OBJECT)
++    if (id == JS_CLASS_OBJECT || js_class_has_bytecode(id))
+         return slots;
+     if (id == JS_CLASS_ARRAY || id == JS_CLASS_ARGUMENTS || id == JS_CLASS_MAPPED_ARGUMENTS)
+         return slots + sizeof(JSArrayData);
+@@ -1361,7 +1371,7 @@
+ /* Only methods using super need a home pointer before the captures. */
+ static inline JSObject **home_slot(JSObject *p)
+ {
+-    return (JSObject **)(object_payload(p) + 1);
++    return (JSObject **)object_payload(p);
+ }
+ 
+ /* Captures always reference stable runtime allocations, even while a
+@@ -1374,17 +1384,26 @@
+     return b->closure_var_count * sizeof(JSCapture) + b->need_home_object * sizeof(JSObject *);
+ }
+ 
+-static inline JSCapture *function_refs(JSObject *p)
+-{
+-    JSFunctionBytecode *b = object_payload(p)->function_bytecode;
++static inline JSGCObjectHeader *gc_node(JSRuntime *rt, uint32_t id);
++
++static inline JSFunctionBytecode *function_code(JSRuntime *rt, JSObject *p)
++{
++    uint32_t id = unlikely(js_rc(p)->has_weak) ?
++        rt->weak_slots[p->weak_slot].bytecode_id : p->bytecode_id;
++    return id ? (JSFunctionBytecode *)gc_node(rt, id) : NULL;
++}
++
++static inline JSCapture *function_refs(JSRuntime *rt, JSObject *p)
++{
++    JSFunctionBytecode *b = function_code(rt, p);
+     if (!b || !b->closure_var_count)
+         return NULL;
+     return (JSCapture *)(home_slot(p) + b->need_home_object);
+ }
+ 
+-static inline JSObject *function_home(JSObject *p)
+-{
+-    JSFunctionBytecode *b = object_payload(p)->function_bytecode;
++static inline JSObject *function_home(JSRuntime *rt, JSObject *p)
++{
++    JSFunctionBytecode *b = function_code(rt, p);
+     return b && b->need_home_object ? *home_slot(p) : NULL;
+ }
+ 
+@@ -1609,9 +1628,11 @@
+ 
+ static void release_weak_slot(JSRuntime *rt, JSObject *p)
+ {
++    uint32_t code = rt->weak_slots[p->weak_slot].bytecode_id;
+     rt->weak_slots[p->weak_slot].next_free = rt->weak_free;
+     rt->weak_free = p->weak_slot;
+-    p->weak_slot = 0;
++    js_rc(p)->has_weak = false;
++    p->bytecode_id = code;
+ }
+ static bool is_valid_weakref_target(JSValueConst val);
+ static int insert_weakref_record(JSContext *ctx, JSValueConst target,
+@@ -6508,9 +6529,10 @@
+     p->tmp_mark = 0;
+     p->is_HTMLDDA = 0;
+     p->is_prototype = 0;
+-    p->weak_slot = 0;
++    js_rc(p)->has_weak = false;
++    p->bytecode_id = 0;
+     p->small_capacity = capacity;
+-    if (class_id != JS_CLASS_OBJECT)
++    if (class_id != JS_CLASS_OBJECT && !js_class_has_bytecode(class_id))
+         object_payload(p)->opaque = NULL;
+     p->shape = sh;
+     p->inline_props = inlined;
+@@ -6817,7 +6839,7 @@
+ }
+ 
+ /* return NULL without exception if not a function or no bytecode */
+-static JSFunctionBytecode *JS_GetFunctionBytecode(JSValueConst val)
++static JSFunctionBytecode *JS_GetFunctionBytecode(JSRuntime *rt, JSValueConst val)
+ {
+     JSObject *p;
+     if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
+@@ -6825,7 +6847,7 @@
+     p = JS_VALUE_GET_OBJ(val);
+     if (!js_class_has_bytecode(p->class_id))
+         return NULL;
+-    return object_payload(p)->function_bytecode;
++    return function_code(rt, p);
+ }
+ 
+ static void js_method_set_home_object(JSContext *ctx, JSValue func_obj,
+@@ -6839,9 +6861,9 @@
+     p = JS_VALUE_GET_OBJ(func_obj);
+     if (!js_class_has_bytecode(p->class_id))
+         return;
+-    b = object_payload(p)->function_bytecode;
++    b = function_code(ctx->rt, p);
+     if (b->need_home_object) {
+-        p1 = function_home(p);
++        p1 = function_home(ctx->rt, p);
+         if (p1) {
+             JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, p1));
+         }
+@@ -7358,13 +7380,13 @@
+     JSCapture *var_refs;
+     int i;
+ 
+-    p1 = function_home(p);
++    p1 = function_home(rt, p);
+     if (p1) {
+         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, p1));
+     }
+-    b = object_payload(p)->function_bytecode;
++    b = function_code(rt, p);
+     if (b) {
+-        var_refs = function_refs(p);
++        var_refs = function_refs(rt, p);
+         if (var_refs) {
+             for(i = 0; i < b->closure_var_count; i++)
+                 free_var_ref(rt, capture_ref(rt, var_refs[i]));
+@@ -7378,12 +7400,12 @@
+                                       JS_MarkFunc *mark_func)
+ {
+     JSObject *p = JS_VALUE_GET_OBJ(val);
+-    JSCapture *var_refs = function_refs(p);
+-    JSFunctionBytecode *b = object_payload(p)->function_bytecode;
++    JSCapture *var_refs = function_refs(rt, p);
++    JSFunctionBytecode *b = function_code(rt, p);
+     int i;
+ 
+-    if (function_home(p)) {
+-        JS_MarkValue(rt, JS_MKPTR(JS_TAG_OBJECT, function_home(p)),
++    if (function_home(rt, p)) {
++        JS_MarkValue(rt, JS_MKPTR(JS_TAG_OBJECT, function_home(rt, p)),
+                      mark_func);
+     }
+     if (b) {
+@@ -7497,7 +7519,7 @@
+     p->inline_props = false;
+     p->slots[0].u.external = NULL;
+ 
+-    if (unlikely(p->weak_slot)) {
++    if (unlikely(js_rc(p)->has_weak)) {
+         /* Releasing held values can run finalizers and grow the table. */
+         JSWeakRefRecord *head = rt->weak_slots[p->weak_slot].head;
+         release_weak_slot(rt, p);
+@@ -7509,7 +7531,7 @@
+         (*finalizer)(rt, JS_MKPTR(JS_TAG_OBJECT, p));
+ 
+     /* fail safe */
+-    if (p->class_id != JS_CLASS_OBJECT)
++    if (p->class_id != JS_CLASS_OBJECT && !js_class_has_bytecode(p->class_id))
+         object_payload(p)->opaque = NULL;
+     p->class_id = 0;
+ 
+@@ -7712,7 +7734,7 @@
+                 prs++;
+             }
+ 
+-            if (unlikely(p->weak_slot)) {
++            if (unlikely(js_rc(p)->has_weak)) {
+                 mark_weak_map_value(rt, rt->weak_slots[p->weak_slot].head, mark_func);
+             }
+ 
+@@ -8157,8 +8179,8 @@
+         case JS_CLASS_ASYNC_GENERATOR_FUNCTION:
+         case JS_CLASS_BYTECODE_FUNCTION: /* u.func */
+             {
+-                JSFunctionBytecode *b = object_payload(p)->function_bytecode;
+-                JSCapture *var_refs = function_refs(p);
++                JSFunctionBytecode *b = function_code(rt, p);
++                JSCapture *var_refs = function_refs(rt, p);
+                 /* home_object: object will be accounted for in list scan */
+                 if (b)
+                     s->obj_size += closure_bytes(b);
+@@ -8743,7 +8765,7 @@
+         backtrace_barrier = false;
+ 
+         if (js_class_has_bytecode(p->class_id)) {
+-            b = object_payload(p)->function_bytecode;
++            b = function_code(ctx->rt, p);
+             backtrace_barrier = b->backtrace_barrier;
+         }
+ 
+@@ -8923,7 +8945,7 @@
+     /* the backtrace is added later if called from a bytecode function */
+     sf = rt->current_stack_frame;
+     add_backtrace = !rt->in_out_of_memory &&
+-        (!sf || (JS_GetFunctionBytecode(sf->cur_func) == NULL));
++        (!sf || (JS_GetFunctionBytecode(rt, sf->cur_func) == NULL));
+     return JS_ThrowError2(ctx, error_num, add_backtrace, fmt, ap);
+ }
+ 
+@@ -9045,7 +9067,7 @@
+     p = JS_VALUE_GET_OBJ(func_obj);
+     if (!js_class_has_bytecode(p->class_id))
+         goto fini;
+-    name = object_payload(p)->function_bytecode->func_name;
++    name = function_code(ctx->rt, p)->func_name;
+     if (name == JS_ATOM_NULL)
+         goto fini;
+     return JS_ThrowTypeErrorAtom(ctx, "%s is not a constructor", name);
+@@ -9932,7 +9954,7 @@
+     p1 = JS_VALUE_GET_OBJ(func);
+     if (!js_class_has_bytecode(p1->class_id))
+         goto not_obj;
+-    home_obj = function_home(p1);
++    home_obj = function_home(ctx->rt, p1);
+     if (!home_obj)
+         goto not_obj;
+     prs = find_own_property(&pr, home_obj, JS_ATOM_Private_brand);
+@@ -12687,7 +12709,7 @@
+     p = JS_VALUE_GET_OBJ(obj);
+     if (p->class_id != class_id)
+         return NULL;
+-    if (p->class_id == JS_CLASS_OBJECT || p->class_id == JS_CLASS_ARRAY ||
++    if (js_class_has_bytecode(p->class_id) || p->class_id == JS_CLASS_OBJECT || p->class_id == JS_CLASS_ARRAY ||
+         p->class_id == JS_CLASS_ARGUMENTS || p->class_id == JS_CLASS_MAPPED_ARGUMENTS)
+         return NULL;
+     return object_payload(p)->opaque;
+@@ -12711,7 +12733,7 @@
+     }
+     p = JS_VALUE_GET_OBJ(obj);
+     *class_id = p->class_id;
+-    if (p->class_id == JS_CLASS_OBJECT || p->class_id == JS_CLASS_ARRAY ||
++    if (js_class_has_bytecode(p->class_id) || p->class_id == JS_CLASS_OBJECT || p->class_id == JS_CLASS_ARRAY ||
+         p->class_id == JS_CLASS_ARGUMENTS || p->class_id == JS_CLASS_MAPPED_ARGUMENTS)
+         return NULL;
+     return object_payload(p)->opaque;
+@@ -15423,19 +15445,19 @@
+     }
+ 
+     if (js_class_has_bytecode(p->class_id)) {
+-        JSFunctionBytecode *b = object_payload(p)->function_bytecode;
++        JSFunctionBytecode *b = function_code(rt, p);
+         JSCapture *var_refs;
+         if (b->closure_var_count) {
+-            var_refs = function_refs(p);
++            var_refs = function_refs(rt, p);
+             printf(" Closure:");
+             for(i = 0; i < b->closure_var_count; i++) {
+                 printf(" ");
+                 JSVarRef *ref = capture_ref(rt, var_refs[i]);
+                 if (ref) JS_DumpValue(rt, *var_ref_slot(ref));
+             }
+-            if (function_home(p)) {
++            if (function_home(rt, p)) {
+                 printf(" HomeObject: ");
+-                JS_DumpValue(rt, JS_MKPTR(JS_TAG_OBJECT, function_home(p)));
++                JS_DumpValue(rt, JS_MKPTR(JS_TAG_OBJECT, function_home(rt, p)));
+             }
+         }
+     }
+@@ -17137,7 +17159,7 @@
+ static JSValue js_throw_type_error(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+ {
+-    JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);
++    JSFunctionBytecode *b = JS_GetFunctionBytecode(ctx->rt, this_val);
+     if (!b || b->is_strict_mode || !b->has_prototype) {
+         return JS_ThrowTypeError(ctx, "invalid property access");
+     }
+@@ -17147,7 +17169,7 @@
+ static JSValue js_function_proto_fileName(JSContext *ctx,
+                                           JSValueConst this_val)
+ {
+-    JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);
++    JSFunctionBytecode *b = JS_GetFunctionBytecode(ctx->rt, this_val);
+     if (b) {
+         return JS_AtomToString(ctx, b->filename);
+     }
+@@ -17158,7 +17180,7 @@
+                                        JSValueConst this_val,
+                                        int magic)
+ {
+-    JSFunctionBytecode *b = JS_GetFunctionBytecode(this_val);
++    JSFunctionBytecode *b = JS_GetFunctionBytecode(ctx->rt, this_val);
+     if (b) {
+         int *field = (int *) ((char *)b + magic);
+         return js_int32(*field);
+@@ -18079,7 +18101,7 @@
+     JSLocal *vd;
+ 
+     p = JS_VALUE_GET_OBJ(sf->cur_func);
+-    b = object_payload(p)->function_bytecode;
++    b = function_code(ctx->rt, p);
+ 
+     if (is_arg) {
+         vd = &bc_locals(b)[var_idx];
+@@ -18146,11 +18168,11 @@
+     int i;
+ 
+     p = JS_VALUE_GET_OBJ(func_obj);
+-    object_payload(p)->function_bytecode = b;
++    p->bytecode_id = gc_id(&b->header);
+     if (b->need_home_object)
+         *home_slot(p) = NULL;
+     if (b->closure_var_count) {
+-        var_refs = function_refs(p);
++        var_refs = function_refs(ctx->rt, p);
+         /* Marking and partial finalization must see NULL for unbound slots. */
+         memset(var_refs, 0, sizeof(var_refs[0]) * b->closure_var_count);
+         for(i = 0; i < b->closure_var_count; i++) {
+@@ -18705,9 +18727,9 @@
+             /* the stack frame is already allocated */
+             sf = &s->frame;
+             p = JS_VALUE_GET_OBJ(sf->cur_func);
+-            b = object_payload(p)->function_bytecode;
++            b = function_code(rt, p);
+             ctx = b->realm;
+-            var_refs = function_refs(p);
++            var_refs = function_refs(rt, p);
+             local_buf = arg_buf = sf->arg_buf;
+             var_buf = sf->var_buf;
+             stack_buf = sf->var_buf + b->var_count;
+@@ -18735,7 +18757,7 @@
+         return call_func(caller_ctx, func_obj, this_obj, argc,
+                          argv, flags);
+     }
+-    b = object_payload(p)->function_bytecode;
++    b = function_code(rt, p);
+ 
+     if (unlikely(argc < b->arg_count || (flags & JS_CALL_FLAG_COPY_ARGV))) {
+         arg_allocated_size = b->arg_count;
+@@ -18754,7 +18776,7 @@
+     arg_buf = (JSValue *)argv;
+     sf->arg_count = argc;
+     sf->cur_func = unsafe_unconst(func_obj);
+-    var_refs = function_refs(p);
++    var_refs = function_refs(rt, p);
+ 
+     local_buf = alloca(alloca_size);
+     if (unlikely(arg_allocated_size)) {
+@@ -18951,7 +18973,7 @@
+                 case OP_SPECIAL_OBJECT_HOME_OBJECT:
+                     {
+                         JSObject *p1;
+-                        p1 = function_home(p);
++                        p1 = function_home(rt, p);
+                         if (unlikely(!p1))
+                             *sp++ = JS_UNDEFINED;
+                         else
+@@ -21633,7 +21655,7 @@
+     case JS_CLASS_ASYNC_GENERATOR_FUNCTION:
+         {
+             JSFunctionBytecode *b;
+-            b = object_payload(p)->function_bytecode;
++            b = function_code(ctx->rt, p);
+             realm = b->realm;
+         }
+         break;
+@@ -21717,7 +21739,7 @@
+                          argv, flags);
+     }
+ 
+-    b = object_payload(p)->function_bytecode;
++    b = function_code(ctx->rt, p);
+     if (b->is_derived_class_constructor) {
+         return JS_CallInternal(ctx, func_obj, JS_UNDEFINED, new_target, argc, argv, flags);
+     } else {
+@@ -21787,7 +21809,7 @@
+ 
+     sf = &s->frame;
+     p = JS_VALUE_GET_OBJ(func_obj);
+-    b = object_payload(p)->function_bytecode;
++    b = function_code(ctx->rt, p);
+     sf->is_strict_mode = b->is_strict_mode;
+     sf->is_constructor = false;
+     sf->cur_pc = bc_code(b);
+@@ -31794,7 +31816,7 @@
+ 
+     if (!var_ref) {
+         JSObject *p = JS_VALUE_GET_OBJ(m->func_obj);
+-        var_ref = capture_ref(ctx->rt, function_refs(p)[me->u.local.var_idx]);
++        var_ref = capture_ref(ctx->rt, function_refs(ctx->rt, p)[me->u.local.var_idx]);
+     }
+     if (var_ref)
+         return var_ref;
+@@ -32197,12 +32219,12 @@
+         return -1;
+ 
+     p = JS_VALUE_GET_OBJ(func_obj);
+-    object_payload(p)->function_bytecode = b;
++    p->bytecode_id = gc_id(&b->header);
+     JS_REF_COUNT(b)++;
+     if (b->need_home_object)
+         *home_slot(p) = NULL;
+     if (b->closure_var_count) {
+-        var_refs = function_refs(p);
++        var_refs = function_refs(ctx->rt, p);
+         /* Marking and partial finalization must see NULL for unbound slots. */
+         memset(var_refs, 0, sizeof(var_refs[0]) * b->closure_var_count);
+ 
+@@ -32370,7 +32392,7 @@
+ 
+     if (!is_c_module) {
+         p = JS_VALUE_GET_OBJ(m->func_obj);
+-        var_refs = function_refs(p);
++        var_refs = function_refs(ctx->rt, p);
+ 
+         for(i = 0; i < m->import_entries_count; i++) {
+             mi = &m->import_entries[i];
+@@ -32539,7 +32561,7 @@
+     p = JS_VALUE_GET_OBJ(sf->cur_func);
+     if (!js_class_has_bytecode(p->class_id))
+         return JS_ATOM_NULL;
+-    b = object_payload(p)->function_bytecode;
++    b = function_code(ctx->rt, p);
+     return JS_DupAtom(ctx, b->filename);
+ }
+ 
+@@ -39124,8 +39146,8 @@
+         assert(JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT);
+         p = JS_VALUE_GET_OBJ(sf->cur_func);
+         assert(js_class_has_bytecode(p->class_id));
+-        b = object_payload(p)->function_bytecode;
+-        var_refs = function_refs(p);
++        b = function_code(ctx->rt, p);
++        var_refs = function_refs(ctx->rt, p);
+         is_strict_mode = b->is_strict_mode;
+     } else {
+         sf = NULL;
+@@ -43628,7 +43650,7 @@
+ 
+     p = JS_VALUE_GET_OBJ(this_val);
+     if (js_class_has_bytecode(p->class_id)) {
+-        JSFunctionBytecode *b = object_payload(p)->function_bytecode;
++        JSFunctionBytecode *b = function_code(ctx->rt, p);
+         if (b->shared_source && b->source_owner->packed) {
+             char *text = unpack_source(ctx, b);
+             JSValue result;
+@@ -54466,7 +54488,7 @@
+         case JS_TAG_OBJECT:
+             {
+                 JSObject *p = JS_VALUE_GET_OBJ(key);
+-                assert(p->weak_slot);
++                assert(js_rc(p)->has_weak);
+                 return &rt->weak_slots[p->weak_slot].head;
+             }
+             break;
+@@ -64493,7 +64515,7 @@
+     JSRuntime *rt = ctx->rt;
+     if (JS_IsObject(target)) {
+         JSObject *p = JS_VALUE_GET_OBJ(target);
+-        if (!p->weak_slot) {
++        if (!js_rc(p)->has_weak) {
+             if (!rt->weak_free) {
+                 uint32_t old = rt->weak_capacity;
+                 uint32_t cap = old ? old * 2 : 16;
+@@ -64510,7 +64532,9 @@
+                 for (uint32_t i = rt->weak_free; i < cap; i++)
+                     slots[i].next_free = i + 1 < cap ? i + 1 : 0;
+             }
++            rt->weak_slots[rt->weak_free].bytecode_id = p->bytecode_id;
+             p->weak_slot = rt->weak_free;
++            js_rc(p)->has_weak = true;
+             rt->weak_free = rt->weak_slots[p->weak_slot].next_free;
+             rt->weak_slots[p->weak_slot].head = NULL;
+         }
+@@ -64588,7 +64612,7 @@
+ 
+     p = JS_VALUE_GET_OBJ(sf->cur_func);
+     if (js_class_has_bytecode(p->class_id)) {
+-        JSFunctionBytecode *b = object_payload(p)->function_bytecode;
++        JSFunctionBytecode *b = function_code(ctx->rt, p);
+         int line_num1, col_num1;
+         line_num1 = find_line_num(ctx, b,
+                                   sf->cur_pc - bc_code(b) - 1,
