@@ -322,16 +322,16 @@ void closure_storage() {
     JS_FreeRuntime(rt);
 }
 
-void packed_source() {
+void shared_source(bool packed) {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
     auto* ctx = JS_NewContext(rt);
     CHECK(ctx);
-    // Start the nested function near a chunk boundary. Its UTF-8 source
-    // spans multiple complete chunks and outlives both parent and input.
-    const std::string inner = "function child(){/*" + std::string(35000, 'x') + "π*/return 42}";
-    std::string source = "(function outer(){/*" + std::string(16320, 'a') +
-        "*/return function middle(){return " + inner + "}/*" + std::string(30000, 'b') + "*/})()()";
+    // Both plain and packed slices outlive the parent and input. Start the
+    // packed slice near a chunk boundary and span multiple complete chunks.
+    const std::string inner = "function child(){/*" + std::string(packed ? 35000 : 70, 'x') + "π*/return 42}";
+    std::string source = "(function outer(){/*" + std::string(packed ? 16320 : 10, 'a') +
+        "*/return function middle(){return " + inner + "}/*" + std::string(packed ? 30000 : 10, 'b') + "*/})()()";
     JSMemoryUsage before{}, after{};
     JS_ComputeMemoryUsage(rt, &before);
     auto code = JS_Eval(ctx, source.c_str(), source.size(), "packed.js", JS_EVAL_FLAG_COMPILE_ONLY);
@@ -675,7 +675,8 @@ int main() {
     value_roundtrips();
     property_transitions();
     closure_storage();
-    packed_source();
+    shared_source(false);
+    shared_source(true);
     const std::string bundle = "function pack(){/*" + std::string(120000, 'a') +
                                "*/return function nested(){return 42}}";
     const auto stops = parse(bundle, Input::Script);

@@ -1,0 +1,299 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -922,7 +922,8 @@
+     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
+     uint8_t has_vardefs : 1; /* stripped bytecode may omit locals */
+     uint8_t inline_pc2line : 1; /* compiler only, never serialized */
+-    uint8_t *byte_code_buf; /* (self pointer) */
++    uint8_t has_code : 1; /* reader may fail before installing instructions */
++    uint8_t shared_source : 1;
+     int byte_code_len;
+     JSAtom func_name;
+     uint16_t arg_count;
+@@ -940,8 +941,10 @@
+     int pc2line_len;
+     int source_offset;
+     uint8_t *pc2line_buf;
+-    char *source;
+-    JSFunctionSource *source_owner;
++    union {
++        char *source;
++        JSFunctionSource *source_owner;
++    };
+ } JSFunctionBytecode;
+
+ /* Both compiler and bytecode reader pack these tables in order. */
+@@ -963,6 +966,22 @@
+     if (b->has_vardefs)
+         vars += b->arg_count + b->var_count;
+     return (JSClosureVar *)vars;
++}
++
++/* Instructions immediately follow the closure table in both layouts. */
++static inline uint8_t *bc_code(JSFunctionBytecode *b)
++{
++    return (uint8_t *)(bc_closures(b) + b->closure_var_count);
++}
++
++/* Packed source is materialized only by unpack_source. */
++static inline char *bc_source(JSFunctionBytecode *b)
++{
++    if (!b->shared_source)
++        return b->source;
++    if (b->source_owner->packed)
++        return NULL;
++    return (char *)b->source_owner->offsets + b->source_offset;
+ }
+
+ typedef struct JSBoundFunction {
+@@ -7731,11 +7750,11 @@
+     if (b->closure_var_count) {
+         js_func_size += b->closure_var_count * sizeof(JSClosureVar);
+     }
+-    if (b->byte_code_buf) {
++    if (b->has_code) {
+         hp->js_func_code_size += b->byte_code_len;
+     }
+     memory_used_count++;
+-    if (b->source_owner)
++    if (b->shared_source)
+         js_func_size += (sizeof(JSFunctionSource) + b->source_owner->len + 1) / b->source_owner->refs;
+     else
+         js_func_size += b->source_len + 1;
+@@ -8512,7 +8531,7 @@
+                 int line_num1, col_num1;
+                 uint32_t pc;
+
+-                pc = sf->cur_pc - b->byte_code_buf - 1;
++                pc = sf->cur_pc - bc_code(b) - 1;
+                 line_num1 = find_line_num(ctx, b, pc, &col_num1);
+                 atom_str = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
+                 dbuf_printf(&dbuf, " (%s", atom_str ? atom_str : "<null>");
+@@ -18480,7 +18499,7 @@
+     /* ordinary C-stack frame: not owned by a coroutine GC object */
+     sf->cur_gc_obj = NULL;
+     sp = stack_buf;
+-    pc = b->byte_code_buf;
++    pc = bc_code(b);
+     /* sf->cur_pc must we set to pc before any recursive calls to JS_CallInternal. */
+     sf->cur_pc = NULL;
+     sf->prev_frame = rt->current_stack_frame;
+@@ -19571,7 +19590,7 @@
+             {
+                 int32_t diff;
+                 diff = get_u32(pc);
+-                sp[0] = JS_NewCatchOffset(ctx, pc + diff - b->byte_code_buf);
++                sp[0] = JS_NewCatchOffset(ctx, pc + diff - bc_code(b));
+                 sp++;
+                 pc += 4;
+             }
+@@ -19581,7 +19600,7 @@
+                 int32_t diff;
+                 diff = get_u32(pc);
+                 /* XXX: should have a different tag to avoid security flaw */
+-                sp[0] = js_int32(pc + 4 - b->byte_code_buf);
++                sp[0] = js_int32(pc + 4 - bc_code(b));
+                 sp++;
+                 pc += diff;
+             }
+@@ -19600,7 +19619,7 @@
+                     goto exception;
+                 }
+                 sp--;
+-                pc = b->byte_code_buf + pos;
++                pc = bc_code(b) + pos;
+             }
+             BREAK;
+
+@@ -21234,7 +21253,7 @@
+         CASE(OP_invalid):
+         DEFAULT:
+             JS_ThrowInternalError(ctx, "invalid opcode: pc=%u opcode=0x%02x",
+-                                  (int)(pc - b->byte_code_buf - 1), opcode);
++                                  (int)(pc - bc_code(b) - 1), opcode);
+             goto exception;
+         }
+     }
+@@ -21261,7 +21280,7 @@
+                     rt->current_exception = JS_UNINITIALIZED;
+                     JS_FreeValueRT(rt, ctx->error_back_trace);
+                     ctx->error_back_trace = JS_UNDEFINED;
+-                    pc = b->byte_code_buf + pos;
++                    pc = bc_code(b) + pos;
+                     goto restart;
+                 }
+             }
+@@ -21483,7 +21502,7 @@
+     b = p->u.func.function_bytecode;
+     sf->is_strict_mode = b->is_strict_mode;
+     sf->is_constructor = false;
+-    sf->cur_pc = b->byte_code_buf;
++    sf->cur_pc = bc_code(b);
+     arg_buf_len = max_int(b->arg_count, argc);
+     local_count = arg_buf_len + b->var_count + b->stack_size;
+     alloc_size = sizeof(JSValue) * max_int(local_count, 1) +
+@@ -33987,7 +34006,7 @@
+
+ static __maybe_unused void print_func_name(JSFunctionBytecode *b)
+ {
+-    print_lines(b->source, 0, 1);
++    print_lines(bc_source(b), 0, 1);
+ }
+
+ static __maybe_unused void dump_pc2line(JSContext *ctx,
+@@ -34127,15 +34146,15 @@
+     }
+     printf("  stack_size: %d\n", b->stack_size);
+     printf("  byte_code_len: %d\n", b->byte_code_len);
+-    op = b->byte_code_buf;
+-    for (i = 0; op < &b->byte_code_buf[b->byte_code_len]; i++)
++    op = bc_code(b);
++    for (i = 0; op < &bc_code(b)[b->byte_code_len]; i++)
+         op += short_opcode_info(*op).size;
+     printf("  opcodes: %d\n", i);
+-    dump_byte_code(ctx, 3, b->byte_code_buf, b->byte_code_len,
++    dump_byte_code(ctx, 3, bc_code(b), b->byte_code_len,
+                    NULL, b->arg_count, NULL, b->var_count,
+                    bc_closures(b), b->closure_var_count,
+                    bc_pool(b), b->cpool_count,
+-                   b->source, b->line_num, NULL, b, 0);
++                   bc_source(b), b->line_num, NULL, b, 0);
+ #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PC2LINE
+     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PC2LINE))
+         dump_pc2line(ctx, b->pc2line_buf, b->pc2line_len, b->line_num, b->col_num);
+@@ -37676,9 +37695,9 @@
+         goto fail;
+     JS_REF_COUNT(b) = 1;
+
+-    b->byte_code_buf = (void *)((uint8_t*)b + byte_code_offset);
++    b->has_code = true;
+     b->byte_code_len = fd->byte_code.size;
+-    memcpy(b->byte_code_buf, fd->byte_code.buf, fd->byte_code.size);
++    memcpy((uint8_t *)b + byte_code_offset, fd->byte_code.buf, fd->byte_code.size);
+     js_free(ctx, fd->byte_code.buf);
+     fd->byte_code.buf = NULL;
+
+@@ -37711,7 +37730,7 @@
+     b->pc2line_len = fd->pass->pc2line.size;
+     if (inline_pc2line) {
+         b->inline_pc2line = true;
+-        b->pc2line_buf = b->byte_code_buf + b->byte_code_len;
++        b->pc2line_buf = (uint8_t *)b + byte_code_offset + b->byte_code_len;
+         memcpy(b->pc2line_buf, fd->pass->pc2line.buf, fd->pass->pc2line.size);
+         dbuf_free(&fd->pass->pc2line);
+     } else if (fd->pass->pc2line.size) {
+@@ -37721,9 +37740,14 @@
+     } else {
+         dbuf_free(&fd->pass->pc2line);
+     }
+-    b->source_offset = fd->source_offset;
+-    b->source = fd->source;
+-    b->source_owner = fd->source_owner;
++    if (fd->source_owner) {
++        b->shared_source = true;
++        b->source_owner = fd->source_owner;
++        b->source_offset = fd->source_owner->packed ? fd->source_offset :
++            (int)(fd->source - (char *)fd->source_owner->offsets);
++    } else {
++        b->source = fd->source;
++    }
+     b->source_len = fd->source_len;
+
+     if (fd->scopes != fd->def_scope_array)
+@@ -37775,8 +37799,8 @@
+ {
+     int i;
+
+-    if (b->byte_code_buf)
+-        free_bytecode_atoms(rt, b->byte_code_buf, b->byte_code_len, true);
++    if (b->has_code)
++        free_bytecode_atoms(rt, bc_code(b), b->byte_code_len, true);
+
+     if (b->has_vardefs) {
+         for(i = 0; i < b->arg_count + b->var_count; i++) {
+@@ -37797,7 +37821,8 @@
+     JS_FreeAtomRT(rt, b->filename);
+     if (!b->inline_pc2line)
+         js_free_rt(rt, b->pc2line_buf);
+-    release_function_source(rt, b->source_owner, b->source);
++    release_function_source(rt, b->shared_source ? b->source_owner : NULL,
++                            b->shared_source ? NULL : b->source);
+
+     remove_gc_object(&b->header);
+     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
+@@ -39325,7 +39350,7 @@
+ }
+
+ static int JS_WriteFunctionBytecode(BCWriterState *s,
+-                                    const JSFunctionBytecode *b)
++                                    JSFunctionBytecode *b)
+ {
+     int pos, len, bc_len, op;
+     JSAtom atom;
+@@ -39336,7 +39361,7 @@
+     bc_buf = js_malloc(s->ctx, bc_len);
+     if (!bc_buf)
+         return -1;
+-    memcpy(bc_buf, b->byte_code_buf, bc_len);
++    memcpy(bc_buf, bc_code(b), bc_len);
+
+     pos = 0;
+     while (pos < bc_len) {
+@@ -39510,16 +39535,16 @@
+         bc_put_leb128(s, b->col_num);
+         bc_put_leb128(s, b->pc2line_len);
+         dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
+-        if (s->allow_source && b->source_owner && b->source_owner->packed) {
++        if (s->allow_source && b->shared_source && b->source_owner->packed) {
+             char *text = unpack_source(s->ctx, b);
+             if (!text)
+                 goto fail;
+             bc_put_leb128(s, b->source_len);
+             dbuf_put(&s->dbuf, text, b->source_len);
+             js_free(s->ctx, text);
+-        } else if (s->allow_source && b->source) {
++        } else if (s->allow_source && bc_source(b)) {
+             bc_put_leb128(s, b->source_len);
+-            dbuf_put(&s->dbuf, b->source, b->source_len);
++            dbuf_put(&s->dbuf, bc_source(b), b->source_len);
+         } else {
+             bc_put_leb128(s, 0);
+         }
+@@ -40253,7 +40278,7 @@
+     bc_buf = (uint8_t*)b + byte_code_offset;
+     if (bc_get_buf(s, bc_buf, bc_len))
+         return -1;
+-    b->byte_code_buf = bc_buf;
++    b->has_code = true;
+
+     pos = 0;
+     while (pos < bc_len) {
+@@ -43301,7 +43326,7 @@
+     p = JS_VALUE_GET_OBJ(this_val);
+     if (js_class_has_bytecode(p->class_id)) {
+         JSFunctionBytecode *b = p->u.func.function_bytecode;
+-        if (b->source_owner && b->source_owner->packed) {
++        if (b->shared_source && b->source_owner->packed) {
+             char *text = unpack_source(ctx, b);
+             JSValue result;
+             if (!text)
+@@ -43310,8 +43335,8 @@
+             js_free(ctx, text);
+             return result;
+         }
+-        if (b->source)
+-            return JS_NewStringLen(ctx, b->source, b->source_len);
++        if (bc_source(b))
++            return JS_NewStringLen(ctx, bc_source(b), b->source_len);
+     }
+     {
+         JSValue name;
+@@ -64254,7 +64279,7 @@
+         JSFunctionBytecode *b = p->u.func.function_bytecode;
+         int line_num1, col_num1;
+         line_num1 = find_line_num(ctx, b,
+-                                  sf->cur_pc - b->byte_code_buf - 1,
++                                  sf->cur_pc - bc_code(b) - 1,
+                                   &col_num1);
+         csd->native = false;
+         csd->line_num = line_num1;
