@@ -498,6 +498,43 @@ void debug_positions(bool large) {
     JS_FreeRuntime(rt);
 }
 
+void forward_label_chains() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    JS_SetMemoryLimit(rt, 12u * 1024 * 1024);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    // A chain of forward gotos is redirected by find_jump_target before the
+    // first pass assigns addresses. Also exercise the label address reuse
+    // across a backward loop and with-scope jumps.
+    const std::string input = R"JS((function() {
+        let x = 0, i = 0;
+        loop: for (;;) {
+            if (i === 3) break;
+            i++;
+            if (i === 1) continue loop;
+            x += i;
+        }
+        return x + (() => 1)();
+    })())JS";
+    auto code = JS_Eval(ctx, input.c_str(), input.size(), "labels.js",
+                        JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    CHECK(!JS_IsException(code));
+    size_t bytes = 0;
+    auto* data = JS_WriteObject(ctx, &bytes, code, JS_WRITE_OBJ_BYTECODE);
+    CHECK(data && bytes);
+    auto restored = JS_ReadObject(ctx, data, bytes, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, data);
+    CHECK(!JS_IsException(restored));
+    for (auto program : {code, restored}) {
+        auto result = JS_EvalFunction(ctx, program);
+        CHECK(JS_IsNumber(result) && JS_VALUE_GET_INT(result) == 6);
+        JS_FreeValue(ctx, result);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void packed_positions() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -550,6 +587,7 @@ int main() {
     packed_positions();
     single_function_checkpoints();
     branch_offsets();
+    forward_label_chains();
     module_validation();
     debug_positions(false);
     debug_positions(true);

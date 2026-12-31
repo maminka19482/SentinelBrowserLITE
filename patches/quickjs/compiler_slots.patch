@@ -1,0 +1,49 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -792,9 +792,10 @@
+
+ typedef struct JSVarScope {
+     int parent;  /* index into fd->scopes of the enclosing scope */
+-    int first;   /* index into fd->vars of the last variable in this scope */
+-    uint8_t has_using : 1; /* scope has using declarations */
+-    uint8_t is_await_using : 1; /* scope has await using declarations */
++    /* first holds a local index (JS_MAX_LOCAL_VARS), -1 or ARG_SCOPE_END. */
++    signed int first : 30;
++    unsigned int has_using : 1; /* scope has using declarations */
++    unsigned int is_await_using : 1; /* scope has await using declarations */
+     int using_label_catch; /* label for catch handler (-1 if none) */
+     int using_label_end;   /* label for end of disposal block (-1 if none) */
+ } JSVarScope;
+@@ -22552,9 +22553,11 @@
+
+ typedef struct LabelSlot {
+     int ref_count;
+-    int pos;    /* phase 1 address, -1 means not resolved yet */
++    union {
++        int pos;  /* phase 1 address consumed by resolve_variables */
++        int addr; /* final address assigned by resolve_labels */
++    };
+     int pos2;   /* phase 2 address, -1 means not resolved yet */
+-    int addr;   /* phase 3 address, -1 means not resolved yet */
+     int jumps_before; /* number of jumps emitted before addr */
+ } LabelSlot;
+
+@@ -24467,7 +24470,6 @@
+     ls->ref_count = 0;
+     ls->pos = -1;
+     ls->pos2 = -1;
+-    ls->addr = -1;
+     ls->jumps_before = 0;
+     return label;
+ }
+@@ -36316,6 +36318,10 @@
+     JumpSlot *jp;
+
+     label_slots = s->label_slots;
++    /* All lookups now use pos2. Reuse the original position for the
++       output address, with -1 indicating a forward reference. */
++    for (i = 0; i < s->label_count; i++)
++        label_slots[i].addr = -1;
+
+     line_num = s->line_num;
+     col_num = s->col_num;
