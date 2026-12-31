@@ -1,0 +1,284 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -495,15 +495,25 @@
+        (e.g. mapped `arguments`) must stay non-coro even though cur_gc_obj is
+        later set. Cleared when the var_ref is detached; the ref is released on
+        detach/free. */
+-    uint8_t is_coro;
++    uint8_t is_coro : 1;
++    uint8_t is_arg : 1;
++    uint16_t var_idx; /* index in arg_buf or var_buf while open */
+     uint16_t var_ref_idx; /* slot in JSStackFrame.var_refs[] while open */
+-    JSValue *pvalue; /* pointer to the value, either on the stack or
+-                        to 'value' */
+     union {
+         JSValue value; /* used when is_detached = true */
+         JSStackFrame *stack_frame; /* used when is_detached = false */
+     };
+ } JSVarRef;
++
++/* The frame owns both buffers until close_var_ref copies the value.
++   A detached reference needs no pointer back into its own storage. */
++static inline JSValue *var_ref_slot(JSVarRef *ref)
++{
++    if (ref->is_detached)
++        return &ref->value;
++    JSStackFrame *sf = ref->stack_frame;
++    return &(ref->is_arg ? sf->arg_buf : sf->var_buf)[ref->var_idx];
++}
+
+ /* Accessors for the reference count and GC mark/type. These fields live in the
+    arena block header (the 8 bytes before every allocation, reached via
+@@ -7522,7 +7532,7 @@
+             JSVarRef *var_ref = (JSVarRef *)gp;
+             if (var_ref->is_detached) {
+                 /* the var_ref owns its value */
+-                JS_MarkValue(rt, *var_ref->pvalue, mark_func);
++                JS_MarkValue(rt, *var_ref_slot(var_ref), mark_func);
+             } else {
+                 /* open var_ref: the value lives in the coroutine's frame
+                    and is marked by the coroutine itself; only keep that
+@@ -7940,7 +7950,7 @@
+                             hp->memory_used_count += 1 / ref_count;
+                             hp->js_func_size += sizeof(*var_refs[i]) / ref_count;
+                             /* handle non object closed values */
+-                            if (var_refs[i]->pvalue == &var_refs[i]->value) {
++                            if (var_refs[i]->is_detached) {
+                                 /* potential multiple count */
+                                 compute_value_size(var_refs[i]->value, hp);
+                             }
+@@ -9430,7 +9440,7 @@
+                         return JS_CallFree(ctx, func, this_obj, 0, NULL);
+                     }
+                 } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
+-                    JSValue val = *pr->u.var_ref->pvalue;
++                    JSValue val = *var_ref_slot(pr->u.var_ref);
+                     if (unlikely(JS_IsUninitialized(val)))
+                         return JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
+                     return js_dup(val);
+@@ -9801,7 +9811,7 @@
+                 if (unlikely((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) &&
+                     (flags & (JS_GPN_SET_ENUM | JS_GPN_ENUM_ONLY))) {
+                     JSVarRef *var_ref = p->prop[i].u.var_ref;
+-                    if (unlikely(JS_IsUninitialized(*var_ref->pvalue))) {
++                    if (unlikely(JS_IsUninitialized(*var_ref_slot(var_ref)))) {
+                         JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
+                         return -1;
+                     }
+@@ -9987,7 +9997,7 @@
+                     if (pr->u.getset->setter)
+                         desc->setter = js_dup(JS_MKPTR(JS_TAG_OBJECT, pr->u.getset->setter));
+                 } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF) {
+-                    JSValue val = *pr->u.var_ref->pvalue;
++                    JSValue val = *var_ref_slot(pr->u.var_ref);
+                     if (unlikely(JS_IsUninitialized(val))) {
+                         JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
+                         return -1;
+@@ -10010,7 +10020,7 @@
+             }
+             /* for consistency, send the exception even if desc is NULL */
+             if (unlikely((prs->flags & JS_PROP_TMASK) == JS_PROP_VARREF)) {
+-                if (unlikely(JS_IsUninitialized(*pr->u.var_ref->pvalue))) {
++                if (unlikely(JS_IsUninitialized(*var_ref_slot(pr->u.var_ref)))) {
+                     JS_ThrowReferenceErrorUninitialized(ctx, prs->atom);
+                     return -1;
+                 }
+@@ -10226,7 +10236,7 @@
+         return true;
+     case JS_CLASS_MAPPED_ARGUMENTS:
+         if (unlikely(idx >= p->u.array.count)) return false;
+-        *pval = js_dup(*p->u.array.u.var_refs[idx]->pvalue);
++        *pval = js_dup(*var_ref_slot(p->u.array.u.var_refs[idx]));
+         return true;
+     case JS_CLASS_INT8_ARRAY:
+         if (unlikely(idx >= p->u.array.count)) return false;
+@@ -10859,7 +10869,7 @@
+                spaces. */
+             if (p->class_id == JS_CLASS_MODULE_NS)
+                 goto read_only_prop;
+-            set_value(ctx, pr->u.var_ref->pvalue, val);
++            set_value(ctx, var_ref_slot(pr->u.var_ref), val);
+             return true;
+         } else if ((prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+             /* Instantiate property and retry (potentially useless) */
+@@ -11116,7 +11126,7 @@
+         case JS_CLASS_MAPPED_ARGUMENTS:
+             if (unlikely(idx >= (uint32_t)p->u.array.count))
+                 goto slow_path;
+-            set_value(ctx, p->u.array.u.var_refs[idx]->pvalue, val);
++            set_value(ctx, var_ref_slot(p->u.array.u.var_refs[idx]), val);
+             break;
+         case JS_CLASS_UINT8C_ARRAY:
+             if (JS_ToUint8ClampFree(ctx, &v, val))
+@@ -11621,11 +11631,11 @@
+                             /* JS_PROP_WRITABLE is always true for variable
+                                references, but they are write protected in module name
+                                spaces. */
+-                            if (!js_same_value(ctx, val, *pr->u.var_ref->pvalue))
++                            if (!js_same_value(ctx, val, *var_ref_slot(pr->u.var_ref)))
+                                 goto not_configurable;
+                         }
+                         /* update the reference */
+-                        set_value(ctx, pr->u.var_ref->pvalue, js_dup(val));
++                        set_value(ctx, var_ref_slot(pr->u.var_ref), js_dup(val));
+                     }
+                     /* if writable is set to false, no longer a
+                        reference (for mapped arguments) */
+@@ -11633,7 +11643,7 @@
+                         JSValue val1;
+                         if (js_shape_prepare_update(ctx, p, &prs))
+                             return -1;
+-                        val1 = js_dup(*pr->u.var_ref->pvalue);
++                        val1 = js_dup(*var_ref_slot(pr->u.var_ref));
+                         free_var_ref(ctx->rt, pr->u.var_ref);
+                         pr->u.value = val1;
+                         prs->flags &= ~(JS_PROP_TMASK | JS_PROP_WRITABLE);
+@@ -17775,7 +17785,6 @@
+     var_ref->is_detached = true;
+     var_ref->is_coro = false;
+     var_ref->value = JS_UNDEFINED;
+-    var_ref->pvalue = &var_ref->value;
+     if (is_gc_object)
+         add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+     return var_ref;
+@@ -17823,7 +17832,9 @@
+         var_ref->var_ref_idx = var_ref_idx;
+         var_ref->stack_frame = sf;
+         sf->var_refs[var_ref_idx] = var_ref;
+-        var_ref->pvalue = pvalue;
++        assert((unsigned)var_idx <= UINT16_MAX);
++        var_ref->var_idx = var_idx;
++        var_ref->is_arg = is_arg;
+         /* If this local belongs to a coroutine (async function, generator or
+            async generator), keep the coroutine reachable for as long as a
+            closure references the variable: make the open var_ref a GC object
+@@ -17848,7 +17859,6 @@
+         var_ref->is_detached = true;
+         var_ref->is_coro = false;
+         var_ref->value = js_dup(*pvalue);
+-        var_ref->pvalue = &var_ref->value;
+         add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
+         return var_ref;
+     }
+@@ -18140,8 +18150,7 @@
+     /* Read the coroutine (if any) before js_dup() overwrites the union
+        member that aliases stack_frame with 'value'. */
+     coro = var_ref->is_coro ? var_ref->stack_frame->cur_gc_obj : NULL;
+-    var_ref->value = js_dup(*var_ref->pvalue);
+-    var_ref->pvalue = &var_ref->value;
++    var_ref->value = js_dup(*var_ref_slot(var_ref));
+     /* the reference is no longer to a local variable */
+     var_ref->is_detached = true;
+     var_ref->is_coro = false;
+@@ -19306,18 +19315,18 @@
+         CASE(OP_set_arg1): set_value(ctx, &arg_buf[1], js_dup(sp[-1])); BREAK;
+         CASE(OP_set_arg2): set_value(ctx, &arg_buf[2], js_dup(sp[-1])); BREAK;
+         CASE(OP_set_arg3): set_value(ctx, &arg_buf[3], js_dup(sp[-1])); BREAK;
+-        CASE(OP_get_var_ref0): *sp++ = js_dup(*var_refs[0]->pvalue); BREAK;
+-        CASE(OP_get_var_ref1): *sp++ = js_dup(*var_refs[1]->pvalue); BREAK;
+-        CASE(OP_get_var_ref2): *sp++ = js_dup(*var_refs[2]->pvalue); BREAK;
+-        CASE(OP_get_var_ref3): *sp++ = js_dup(*var_refs[3]->pvalue); BREAK;
+-        CASE(OP_put_var_ref0): set_value(ctx, var_refs[0]->pvalue, *--sp); BREAK;
+-        CASE(OP_put_var_ref1): set_value(ctx, var_refs[1]->pvalue, *--sp); BREAK;
+-        CASE(OP_put_var_ref2): set_value(ctx, var_refs[2]->pvalue, *--sp); BREAK;
+-        CASE(OP_put_var_ref3): set_value(ctx, var_refs[3]->pvalue, *--sp); BREAK;
+-        CASE(OP_set_var_ref0): set_value(ctx, var_refs[0]->pvalue, js_dup(sp[-1])); BREAK;
+-        CASE(OP_set_var_ref1): set_value(ctx, var_refs[1]->pvalue, js_dup(sp[-1])); BREAK;
+-        CASE(OP_set_var_ref2): set_value(ctx, var_refs[2]->pvalue, js_dup(sp[-1])); BREAK;
+-        CASE(OP_set_var_ref3): set_value(ctx, var_refs[3]->pvalue, js_dup(sp[-1])); BREAK;
++        CASE(OP_get_var_ref0): *sp++ = js_dup(*var_ref_slot(var_refs[0])); BREAK;
++        CASE(OP_get_var_ref1): *sp++ = js_dup(*var_ref_slot(var_refs[1])); BREAK;
++        CASE(OP_get_var_ref2): *sp++ = js_dup(*var_ref_slot(var_refs[2])); BREAK;
++        CASE(OP_get_var_ref3): *sp++ = js_dup(*var_ref_slot(var_refs[3])); BREAK;
++        CASE(OP_put_var_ref0): set_value(ctx, var_ref_slot(var_refs[0]), *--sp); BREAK;
++        CASE(OP_put_var_ref1): set_value(ctx, var_ref_slot(var_refs[1]), *--sp); BREAK;
++        CASE(OP_put_var_ref2): set_value(ctx, var_ref_slot(var_refs[2]), *--sp); BREAK;
++        CASE(OP_put_var_ref3): set_value(ctx, var_ref_slot(var_refs[3]), *--sp); BREAK;
++        CASE(OP_set_var_ref0): set_value(ctx, var_ref_slot(var_refs[0]), js_dup(sp[-1])); BREAK;
++        CASE(OP_set_var_ref1): set_value(ctx, var_ref_slot(var_refs[1]), js_dup(sp[-1])); BREAK;
++        CASE(OP_set_var_ref2): set_value(ctx, var_ref_slot(var_refs[2]), js_dup(sp[-1])); BREAK;
++        CASE(OP_set_var_ref3): set_value(ctx, var_ref_slot(var_refs[3]), js_dup(sp[-1])); BREAK;
+
+         CASE(OP_get_var_ref):
+             {
+@@ -19325,7 +19334,7 @@
+                 JSValue val;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                val = *var_refs[idx]->pvalue;
++                val = *var_ref_slot(var_refs[idx]);
+                 sp[0] = js_dup(val);
+                 sp++;
+             }
+@@ -19335,7 +19344,7 @@
+                 int idx;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                set_value(ctx, var_refs[idx]->pvalue, sp[-1]);
++                set_value(ctx, var_ref_slot(var_refs[idx]), sp[-1]);
+                 sp--;
+             }
+             BREAK;
+@@ -19344,7 +19353,7 @@
+                 int idx;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                set_value(ctx, var_refs[idx]->pvalue, js_dup(sp[-1]));
++                set_value(ctx, var_ref_slot(var_refs[idx]), js_dup(sp[-1]));
+             }
+             BREAK;
+         CASE(OP_get_var_ref_check):
+@@ -19353,7 +19362,7 @@
+                 JSValue val;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                val = *var_refs[idx]->pvalue;
++                val = *var_ref_slot(var_refs[idx]);
+                 if (unlikely(JS_IsUninitialized(val))) {
+                     JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
+                     goto exception;
+@@ -19367,11 +19376,11 @@
+                 int idx;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                if (unlikely(JS_IsUninitialized(*var_refs[idx]->pvalue))) {
++                if (unlikely(JS_IsUninitialized(*var_ref_slot(var_refs[idx])))) {
+                     JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
+                     goto exception;
+                 }
+-                set_value(ctx, var_refs[idx]->pvalue, sp[-1]);
++                set_value(ctx, var_ref_slot(var_refs[idx]), sp[-1]);
+                 sp--;
+             }
+             BREAK;
+@@ -19380,11 +19389,11 @@
+                 int idx;
+                 idx = get_u16(pc);
+                 pc += 2;
+-                if (unlikely(!JS_IsUninitialized(*var_refs[idx]->pvalue))) {
++                if (unlikely(!JS_IsUninitialized(*var_ref_slot(var_refs[idx])))) {
+                     JS_ThrowReferenceErrorUninitialized2(ctx, b, idx, true);
+                     goto exception;
+                 }
+-                set_value(ctx, var_refs[idx]->pvalue, sp[-1]);
++                set_value(ctx, var_ref_slot(var_refs[idx]), sp[-1]);
+                 sp--;
+             }
+             BREAK;
+@@ -31017,7 +31026,7 @@
+     JS_FreeAtom(ctx, name);
+     if (!me)
+         goto fail;
+-    set_value(ctx, me->u.local.var_ref->pvalue, val);
++    set_value(ctx, var_ref_slot(me->u.local.var_ref), val);
+     return 0;
+  fail:
+     JS_FreeValue(ctx, val);
+@@ -31872,7 +31881,6 @@
+         var_ref->value = JS_UNINITIALIZED;
+     else
+         var_ref->value = JS_UNDEFINED;
+-    var_ref->pvalue = &var_ref->value;
+     var_ref->is_detached = true;
+     var_ref->is_coro = false;
+     add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);

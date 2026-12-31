@@ -292,6 +292,17 @@ void closure_storage() {
         try { Branded.prototype.read.call({}); return false; } catch (error) {
             if (!(error instanceof TypeError)) return false;
         }
+        // Use a non-strict function so arguments aliases the parameter.
+        const mapped = Function('a', 'b', `
+            let local = 10;
+            const update = () => ++local + ++b;
+            arguments[1] = 4;
+            if (update() !== 16 || arguments[1] !== 5) throw Error('open binding');
+            return [arguments, update];
+        `);
+        const [args, update] = mapped(1, 2);
+        args[1] = 7;
+        if (update() !== 20 || args[1] !== 8 || args[0] !== 1) return false;
         function* suspended(x) { yield () => ++x; return x; }
         const iterator = suspended(6), increment = iterator.next().value;
         return new Child().n === 16 && increment() === 7 && iterator.next().value === 7 && increment() === 8;
