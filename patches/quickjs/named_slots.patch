@@ -1,0 +1,197 @@
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -596,6 +596,8 @@
+     JSShape *anonymous_shape; /* initial shape for unnamed constructors */
+ #define JS_SHARED_ARITIES 9
+     struct JSProperty *anonymous_slots;
++#define JS_NAME_BUCKETS 256
++    struct JSProperty **named_slots; /* weak, one candidate per bucket */
+     JSShape *array_shape;   /* initial shape for Array objects */
+     JSShape *arguments_shape;  /* shape for arguments objects */
+     JSShape *mapped_arguments_shape;  /* shape for mapped arguments objects */
+@@ -1246,6 +1248,7 @@
+     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable */
+     uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
+     uint8_t shared_props : 1; /* immutable until first modification */
++    uint8_t named_props : 1; /* reference-counted inferred name slots */
+     uint8_t small_capacity : 4; /* retained even after spilling */
+     uint8_t inline_props : 1; /* ordinary slots or array length */
+     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
+@@ -3389,6 +3392,7 @@
+     JS_FreeValue(ctx, ctx->function_proto);
+ 
+     js_free_shape_null(ctx->rt, ctx->anonymous_shape);
++    js_free_rt(ctx->rt, ctx->named_slots);
+     js_free_rt(ctx->rt, ctx->anonymous_slots);
+     js_free_shape_null(ctx->rt, ctx->array_shape);
+     js_free_shape_null(ctx->rt, ctx->arguments_shape);
+@@ -6491,6 +6495,7 @@
+     p->shape = sh;
+     p->inline_props = inlined;
+     p->shared_props = shared;
++    p->named_props = false;
+     if (!inlined)
+         p->slots[0].u.external = shared ? props : js_malloc(ctx, sizeof(JSProperty) * sh->prop_size);
+     if (unlikely(!object_props(p))) {
+@@ -7422,6 +7427,27 @@
+     JS_MarkValue(rt, it->obj, mark_func);
+ }
+ 
++static unsigned name_bucket(JSString *name, int length)
++{
++    return (name->hash + 31u * length) % JS_NAME_BUCKETS;
++}
++
++/* The cache owns no references. Each function owns its name and realm as
++   usual. Only the storage of the three immutable properties is shared.
++   Unlink before releasing either value, even during cycle collection. */
++static bool release_named_slots(JSObject *p)
++{
++    JSProperty *slots = object_props(p);
++    JSContext *ctx = js_autoinit_get_realm(&slots[2]);
++    unsigned index = name_bucket(JS_VALUE_GET_STRING(slots[1].u.value),
++                                 JS_VALUE_GET_INT(slots[0].u.value));
++    if (--JS_REF_COUNT(slots))
++        return false;
++    if (ctx->named_slots[index] == slots)
++        ctx->named_slots[index] = NULL;
++    return true;
++}
++
+ static void free_object(JSRuntime *rt, JSObject *p)
+ {
+     int i;
+@@ -7429,6 +7455,8 @@
+     JSShape *sh;
+     JSShapeProperty *pr;
+ 
++    bool free_slots = p->named_props ? release_named_slots(p) :
++                      !p->inline_props && !p->shared_props;
+     p->free_mark = 1; /* used to tell the object is invalid when
+                          freeing cycles */
+     /* free all the fields */
+@@ -7438,7 +7466,7 @@
+         free_property(rt, &object_props(p)[i], pr->flags);
+         pr++;
+     }
+-    if (!p->inline_props && !p->shared_props)
++    if (free_slots)
+         js_free_rt(rt, object_props(p));
+     /* as an optimization we destroy the shape immediately without
+        putting it in gc_zero_ref_count_list */
+@@ -7883,6 +7911,7 @@
+     double str_size;
+     int64_t js_func_count;
+     double js_func_size;
++    double named_prop_size;
+     int64_t js_func_code_size;
+     int64_t js_func_pc2line_count;
+     int64_t js_func_pc2line_size;
+@@ -7970,6 +7999,10 @@
+         s->memory_used_count += 2; /* ctx + ctx->class_proto */
+         s->memory_used_size += sizeof(JSContext) +
+             sizeof(JSValue) * rt->class_count;
++        if (ctx->named_slots) {
++            s->memory_used_count++;
++            s->memory_used_size += JS_NAME_BUCKETS * sizeof(JSProperty *);
++        }
+         if (ctx->anonymous_slots) {
+             s->memory_used_count++;
+             s->prop_size += JS_SHARED_ARITIES * 3 * sizeof(JSProperty);
+@@ -8034,6 +8067,11 @@
+         s->obj_count++;
+         s->obj_size += object_payload_size(p->class_id, p->small_capacity);
+         if (object_props(p)) {
++            if (p->named_props) {
++                double share = 1.0 / JS_REF_COUNT(object_props(p));
++                hp->memory_used_count += share;
++                hp->named_prop_size += share * 3 * sizeof(JSProperty);
++            }
+             if (!p->inline_props && !p->shared_props) {
+                 s->memory_used_count++;
+                 s->prop_size += sh->prop_size * sizeof(*object_props(p));
+@@ -8255,6 +8293,7 @@
+     s->str_count = round(mem.str_count);
+     s->str_size = round(mem.str_size);
+     s->js_func_count = mem.js_func_count;
++    s->prop_size += round(mem.named_prop_size);
+     s->js_func_size = round(mem.js_func_size);
+     s->js_func_code_size = mem.js_func_code_size;
+     s->js_func_pc2line_count = mem.js_func_pc2line_count;
+@@ -9491,10 +9530,18 @@
+     JSShape *sh = p->shape;
+     JSProperty *slots;
+     assert(p->class_id == JS_CLASS_BYTECODE_FUNCTION && sh->prop_count == 3);
+-    slots = js_malloc(ctx, sh->prop_size * sizeof(*slots));
+-    if (!slots)
+-        return -1;
+-    memcpy(slots, object_props(p), sh->prop_count * sizeof(*slots));
++    if (p->named_props && JS_REF_COUNT(object_props(p)) == 1) {
++        release_named_slots(p);
++        slots = object_props(p);
++    } else {
++        slots = js_malloc(ctx, sh->prop_size * sizeof(*slots));
++        if (!slots)
++            return -1;
++        memcpy(slots, object_props(p), sh->prop_count * sizeof(*slots));
++        if (p->named_props)
++            release_named_slots(p);
++    }
++    p->named_props = false;
+     p->slots[0].u.external = slots;
+     p->shared_props = false;
+     return 0;
+@@ -12099,9 +12146,53 @@
+     return (p->len != 0);
+ }
+ 
++/* OP_set_name initializes the configurable name of a fresh anonymous
++   constructor. Preserve the usual copy-on-write behavior for later edits.
++   A collision only replaces the weak lookup entry, never live slots. */
++static int infer_constructor_name(JSContext *ctx, JSObject *p, JSAtom name)
++{
++    JSProperty *base = object_props(p);
++    JSString *str = ctx->rt->atom_array[name];
++    int length = JS_VALUE_GET_INT(base[0].u.value);
++    unsigned index = name_bucket(str, length);
++    JSProperty *slots;
++
++    if (!ctx->named_slots)
++        ctx->named_slots = js_mallocz_rt(ctx->rt, JS_NAME_BUCKETS * sizeof(JSProperty *));
++    if (!ctx->named_slots)
++        return JS_DefinePropertyValue(ctx, JS_MKPTR(JS_TAG_OBJECT, p), JS_ATOM_name,
++                                      JS_AtomToString(ctx, name), JS_PROP_CONFIGURABLE);
++    slots = ctx->named_slots[index];
++    if (!slots || JS_VALUE_GET_STRING(slots[1].u.value) != str ||
++        JS_VALUE_GET_INT(slots[0].u.value) != length) {
++        slots = js_malloc(ctx, 3 * sizeof(*slots));
++        if (!slots)
++            return -1;
++        slots[0] = base[0];
++        slots[1].u.value = JS_MKPTR(JS_TAG_STRING, str);
++        slots[2] = base[2];
++        JS_REF_COUNT(slots) = 0;
++        ctx->named_slots[index] = slots;
++    }
++    JS_REF_COUNT(slots)++;
++    js_dup(slots[1].u.value);
++    JS_FreeValue(ctx, base[1].u.value);
++    p->slots[0].u.external = slots;
++    p->named_props = true;
++    return 0;
++}
++
+ static int JS_DefineObjectName(JSContext *ctx, JSValue obj,
+                                JSAtom name, int flags)
+ {
++    if (name != JS_ATOM_NULL && !__JS_AtomIsTaggedInt(name) && JS_IsObject(obj) &&
++        flags == JS_PROP_CONFIGURABLE) {
++        JSObject *p = JS_VALUE_GET_OBJ(obj);
++        if (p->shared_props && !p->named_props && p->shape->prop_size == 3 &&
++            ctx->rt->atom_array[name]->atom_type == JS_ATOM_TYPE_STRING &&
++            ctx->rt->atom_array[name]->len && js_autoinit_get_realm(&object_props(p)[2]) == ctx)
++            return infer_constructor_name(ctx, p, name);
++    }
+     if (name != JS_ATOM_NULL
+     &&  JS_IsObject(obj)
+     &&  !js_object_has_name(ctx, obj)

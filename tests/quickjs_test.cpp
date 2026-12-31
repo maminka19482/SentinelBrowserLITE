@@ -301,6 +301,43 @@ void property_transitions() {
     JS_FreeRuntime(rt);
 }
 
+void inferred_constructor_names() {
+    auto* rt = JS_NewRuntime();
+    CHECK(rt);
+    auto* ctx = JS_NewContext(rt);
+    CHECK(ctx);
+    const auto run = [&](const std::string& source) {
+        auto value = JS_Eval(ctx, source.data(), source.size(), "names.js", JS_EVAL_TYPE_GLOBAL);
+        CHECK(JS_IsBool(value) && JS_ToBool(ctx, value) == 1);
+        JS_FreeValue(ctx, value);
+        JS_RunGC(rt);
+    };
+    run(R"JS(
+        function make(n) { const Item = function(x) { this.value = n + x }; return Item }
+        const a = make(1), b = make(2), c = make(3);
+        const different = {Item: function(x,y) {}}.Item;
+        a !== b && b.name === 'Item' && different.length === 2 && b.length === 1
+    )JS");
+    // Force collisions while earlier functions still own their property storage.
+    std::string many = "(function(){const all = {";
+    for (int i = 0; i < 1024; ++i)
+        many += "item" + std::to_string(i) + ": function(x){},";
+    run(many + "}; return Object.keys(all).every(k => all[k].name === k)})()");
+    run(R"JS(
+        Object.defineProperty(a, 'name', {value:'changed'});
+        delete b.length;
+        b.extra = b;
+        a.prototype.test = 8;
+        const d = make(4);
+        a.name === 'changed' && b.name === 'Item' && !Object.hasOwn(b,'length') &&
+        c.length === 1 && c.name === 'Item' && !('extra' in c) &&
+        c.prototype !== a.prototype && !('test' in c.prototype) &&
+        new c(7).value === 10 && new d(7).value === 11 && d.name === 'Item'
+    )JS");
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 void collect_suspended_bindings() {
     auto* rt = JS_NewRuntime();
     CHECK(rt);
@@ -899,6 +936,7 @@ int main() {
     weak_targets();
     value_roundtrips();
     property_transitions();
+    inferred_constructor_names();
     closure_storage();
     collect_suspended_bindings();
     growing_source();
