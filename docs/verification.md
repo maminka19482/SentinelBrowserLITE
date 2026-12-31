@@ -2,13 +2,13 @@
 
 ## YouTube on 31 December 2026
 
-Windows x64 Release at `0764693` passed all 98 native tests serially and all 13 desktop scripts, including `web-api`. The live YouTube requirement remains unmet. Each fresh process stopped at loading placeholders. No search submission, result navigation, playback or player controls were verified. A local MP4 test cannot establish YouTube playback.
+Windows x64 Release at `c348938` passed all 98 native tests serially and all 13 desktop scripts, including `web-api`. The live YouTube requirement remains unmet. Watch and home showed loading placeholders, and search returned an empty results area. No search submission, result navigation, playback or player controls were verified. A local MP4 test cannot establish YouTube playback.
 
 | Live page | Peak process working set in bytes | Visible result |
 | --- | ---: | --- |
-| Search for NASA space station | 48,644,096 | Empty results area |
-| Me at the zoo | 50,552,832 | Placeholder rows |
-| Home | 50,745,344 | Placeholder grid |
+| Search for NASA space station | 47,939,584 | Empty results area |
+| Me at the zoo | 49,930,240 | Placeholder rows |
+| Home | 51,159,040 | Placeholder grid |
 
 Run these from the repository root. Each run writes screenshots and samples. Inspect the captures even when the memory check passes. The threshold is strictly below 50,000,000 bytes across the whole interaction.
 
@@ -29,11 +29,11 @@ For a locally saved script, run `build-smooth/script_bench.exe --compile-file FI
 
 | Saved watch script | Input bytes | Peak heap delta in bytes | Retained heap delta in bytes | Fits 12 MiB alone |
 | --- | ---: | ---: | ---: | --- |
-| app.js | 1,258,673 | 8,592,314 | 4,305,652 | Yes |
-| player.js | 3,435,949 | 21,747,262 | 10,428,233 | No |
-| late.js | 9,805,979 | 47,794,678 | 25,427,505 | No |
+| app.js | 1,258,673 | 8,855,206 | 4,521,961 | Yes |
+| player.js | 3,435,949 | 22,273,744 | 10,828,398 | No |
+| late.js | 9,805,979 | 48,891,934 | 26,454,255 | No |
 
-The benchmark counts backing allocations, including unused arena space. The largest script took 595 ms to compile under the diagnostic heap limit. This single timing includes allocator instrumentation. The shipping operation deadline is 120 ms.
+The benchmark counts backing allocations, including unused arena space. The largest script took 568 ms to compile under the diagnostic heap limit. This single timing includes allocator instrumentation. The shipping operation deadline is 120 ms.
 
 A local instrumented replay ran the saved watch scripts with a 184 MiB heap ceiling, 12-second deadline, 2 MiB stack, relayout and 45 ticks. The table gives medians of three runs per revision.
 
@@ -51,6 +51,12 @@ A local instrumented replay ran the saved watch scripts with a 184 MiB heap ceil
 | `dcae829` | 187.71 | 107,334,484 |
 | `bfbe035` | 180.59 | 101,162,912 |
 | `0764693` | 177.03 | 98,533,740 |
+| `d142850` | 174.81 | 96,722,842 |
+| `c348938` | 172.79 | 95,188,170 |
+
+The literal sizing change saved 1,810,898 bytes of retained allocations. The name cache saved another 1,534,672 bytes. Both runs used the regenerated bridge and retained 5,203,134 bytes of instructions, with a layout height of 3,893. Rebuild the script target before linking a replay so that the embedded bridge uses the same compiler as the page. The final three runs held 512,840 objects after collection.
+
+A diagnostic count before these changes found 47,291 seven-field objects with the same producer and consumer links. After literal sizing, 73,378 functions had private three-property vectors with string names. The cache keeps up to 256 weak lookup entries per realm. Functions keep separate identities and captures, and detach their property storage on mutation. Tests exercise collisions, deletion, redefinition, independent prototypes and collection.
 
 From `5e377d9` through `0764693`, the median final allocation fell by 11,011,308 bytes. Reusing the first inline property slot for the external property pointer saved 2,210,564 bytes. Replacing GC list pointers with 32-bit region and offset indices saved 6,171,572 bytes including the runtime lookup table. Using the same encoding for captured bindings saved 2,629,172 bytes. The table retains its peak capacity until runtime teardown. The collector test exercises recovery after allocation failure and reclamation of cyclic graphs. The closure test forwards 513 bindings and updates them across collections.
 
@@ -237,7 +243,7 @@ The 120 ms deadline is cooperative. A parser can keep running until the next int
 - `smoke` and `interaction` exercise tabs, local files, Reader round trips, popups, keyboard input and same-origin fetch. Local servers log requests before replying. The checks confirm that the GET and HEAD redirect destinations are reachable directly and receive no cross-origin fetch. Form submissions switch to GET on 303 and retain the body on same-origin 307 and 308.
 - `interaction` checks that forms use the values and field names set by handlers, omit disabled fields and keep the original submitter. It checks typing and caret position while images, styles or scripts arrive. If a handler hits its time limit, Sentinel suppresses the pending click or submission. The test confirms that the next link still works.
 - Relative fetches use the document URL at the time of the call. A history change between calls produced requests under `/old/` and `/new/`. With an explicit base, both went to `/assets/`. The native script test also distinguishes the filename `data.json` from the unsupported `data:` scheme.
-- Navigation cases cover native anchors, script fragment changes, Back and Forward through history entries, URL replacement, reload and redirects. Direct and redirected links to `#caf%C3%A9+tea` reached the `cafÃ©+tea` element. The address field and script retained the escaped fragment and the literal plus sign.
+- Navigation cases cover native anchors, script fragment changes, Back and Forward through history entries, URL replacement, reload and redirects. Direct and redirected links to `#caf%C3%A9+tea` reached the `cafÃƒÂ©+tea` element. The address field and script retained the escaped fragment and the literal plus sign.
 - `blocking` checks that a second host receives no blocked probes, that the site exception allows scripts, frames and HTML and CSS images, and that the exception survives a restart. The test also navigates directly to the listed host.
 - `controls` checks for overlapping or off-window controls at narrow and normal sizes, tab overflow, Reader zoom, theme persistence, viewport events and script-created images. The CSS fixture checks nested imports, redirects, cycles, a failed import, a relative SVG and a single download for a stylesheet used for both screen and print. `lifecycle` checks hidden and resumed events, suspension, bookmarks and a visible Reader over a sleeping document.
 - `site_data`, `cookie_http` and the desktop `site-data` script exercise cookie paths, expiry, Secure and HttpOnly restrictions, redirects, storage quotas, tab isolation, restarts and failed writes. The desktop test cancels a deletion, confirms one and checks after restart that the other origin kept its data.
