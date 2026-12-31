@@ -295,7 +295,22 @@ void closure_storage() {
             return eval('x + z') + read() + read();
         }
         if (scoped(2) !== 35) return false;
-        // Cross the inline capture boundary with and without a home object.
+        // Grow properties without disturbing the home pointer or captures.
+        const bare = () => 42;
+        const derived = {__proto__: {x: 42}, getX() { return super.x; }};
+        for (const fn of [bare, derived.getX, make(8)]) {
+            fn.first = fn;
+            fn.second = 12;
+            fn.third = fn.second + 1;
+            if (fn.first !== fn || fn.third !== 13) return false;
+        }
+        if (bare() !== 42 || derived.getX() !== 42) return false;
+        const data = new DataView(new ArrayBuffer(16), 4, 8);
+        data.setUint32(0, 0x12345678, true);
+        const bytes = new Uint8Array(data.buffer, 4, 4);
+        if (bytes.join() !== '120,86,52,18' || data.byteLength !== 8) return false;
+        const pattern = new RegExp('a(b+)', 'g');
+        if (pattern.exec('abb')[1] !== 'bb' || pattern.lastIndex !== 3) return false;
         function factory(x, y, z) {
             const base = { get offset() { return this.value; } };
             return {
