@@ -196,7 +196,9 @@ std::string module_url(std::wstring_view origin, std::wstring_view base, std::st
         if (mapped) url = std::move(*mapped);
     }
     if (!keep_fragment) if (const auto hash = url.find('#'); hash != url.npos) url.resize(hash);
-    if (url.empty() || !same_web_origin(origin,wide(url))) return {};
+    const auto target = web_address(wide(url));
+    const auto page = web_address(origin);
+    if (url.empty() || !target || !page || (page->secure && !target->secure)) return {};
     return url;
 }
 }

@@ -127,6 +127,12 @@ struct ModuleLoader {
     struct Waiter { std::size_t index; JSValue token, attributes; };
     std::vector<Waiter> waiters;
 
+    bool valid_url(std::string_view url) const {
+        if (url.size() > 8192 || url.find('\0') != url.npos) return false;
+        const auto target = web_address(wide(url));
+        return target && (!origin.starts_with(L"https://") || target->secure);
+    }
+
     ModuleLoader(JSRuntime* rt, std::wstring_view origin, const ImportMap* map, std::vector<ModuleSource> initial = {})
         : sources(std::move(initial)), origin(origin), map(map) {
         for (std::size_t i = 0; i < sources.size(); ++i) {
@@ -197,9 +203,10 @@ struct ModuleLoader {
         if (!type) return nullptr;
         const auto* source = loader.find(name,*type);
         try {
-            if (!source || source->code.size() > module_limit || source->url().size() > 8192 ||
-                (!source->name.starts_with("<inline-") && (!same_web_origin(loader.origin, wide(name)) ||
-                !same_web_origin(loader.origin, wide(source->url()))))) {
+            // Sources are supplied only by the host after its MIME and CORS
+            // checks. URL resolution alone never authorizes a download.
+            if (!source || source->code.size() > module_limit || !loader.valid_url(source->url()) ||
+                (!source->name.starts_with("<inline-") && !loader.valid_url(name))) {
                 JS_ThrowReferenceError(ctx, "Invalid module source");
                 return nullptr;
             }
@@ -273,26 +280,26 @@ struct ModuleLoader {
     // import() and inserted module elements share one map and one download.
     // Inline elements have distinct identities but resolve relative to the document base.
     std::size_t queue(ModuleKey target, std::size_t& slots, ScriptUpdate& update,
-                      unsigned inline_id = 0, std::string_view code = {}) {
+                      unsigned inline_id = 0, std::string_view code = {}, bool credentials = false) {
         if (!inline_id) {
             const auto cached = index(target.url,target.type);
             if (cached != max_modules) return cached;
         }
         if (!slots || sources.size() == max_modules) return max_modules;
         const auto i = sources.size();
-        sources.push_back({inline_id ? inserted_module_name(inline_id) : target.url,{},{},false,target.type});
+        sources.push_back({inline_id ? inserted_module_name(inline_id) : target.url,{},{},false,target.type,credentials});
         loading.set(i);
-        update.modules.push_back({std::move(target),{},inline_id,std::string(code)});
+        update.modules.push_back({std::move(target),{},inline_id,std::string(code),credentials});
         --slots;
         return i;
     }
 
     void request(JSContext* ctx, ModuleKey target, JSValue token, JSValueConst attributes,
-                 std::size_t& slots, ScriptUpdate& update) {
+                 std::size_t& slots, ScriptUpdate& update, bool credentials = false) {
         auto i = index(target.url,target.type);
         if (i != max_modules && (failed[i] || !dependents(loading)[i])) return complete(ctx,i,token,attributes);
         if (waiters.size() >= max_modules) return reject(ctx, token, "Too many pending imports");
-        if (i == max_modules) i = queue(std::move(target), slots, update);
+        if (i == max_modules) i = queue(std::move(target), slots, update,0,{},credentials);
         if (i == max_modules) return reject(ctx, token, "Module limit reached");
         waiters.push_back({i,token,JS_UNDEFINED});
         waiters.back().attributes = JS_DupValue(ctx,attributes);
@@ -300,8 +307,7 @@ struct ModuleLoader {
 
     bool received(std::size_t i, ModuleSource source, ModuleImports& deps,
                   std::size_t& slots, ScriptUpdate& update) {
-        if (source.failed || source.code.size() > module_limit || source.url().size() > 8192 ||
-            !same_web_origin(origin, wide(source.url())) || deps.size() > max_modules) return false;
+        if (source.failed || source.code.size() > module_limit || !valid_url(source.url()) || deps.size() > max_modules) return false;
         if (source.type == ModuleType::Json && !deps.empty()) return false;
         // The worker's compile-only scan returns distinct URL/type pairs.
         // Charge a whole sibling group atomically before publishing any of it.
@@ -313,16 +319,18 @@ struct ModuleLoader {
         });
         const auto cost = (deps.size() + 1) / 2;
         if (cost > slots || sources.size() + deps.size() > max_modules) return false;
-        for (const auto& dep : deps) if (dep.url.size() > 8192 || !same_web_origin(origin, wide(dep.url))) return false;
+        for (const auto& dep : deps) if (!valid_url(dep.url)) return false;
+        const bool credentials = sources[i].include_credentials;
+        source.include_credentials = credentials;
         if (source.base == source.name) std::string{}.swap(source.base);
         sources[i] = std::move(source);
         for (const auto& dep : deps) {
             imports[i].set(sources.size());
             loading.set(sources.size());
-            sources.push_back({dep.url,{},{},false,dep.type});
+            sources.push_back({dep.url,{},{},false,dep.type,credentials});
         }
         for (std::size_t j = 0; j < deps.size(); j += 2)
-            update.modules.push_back({std::move(deps[j]), j + 1 < deps.size() ? std::move(deps[j+1]) : ModuleKey{}});
+            update.modules.push_back({std::move(deps[j]), j + 1 < deps.size() ? std::move(deps[j+1]) : ModuleKey{},0,{},credentials});
         slots -= cost;
         return true;
     }
@@ -1058,7 +1066,7 @@ struct Script::Impl {
     // on the caller's stack, with its existing deadline and microtask budget.
     static JSValue js_insert_script(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
         auto* p = self(ctx);
-        if (!p || !p->out || p->interrupted || argc != 7 || !JS_IsObject(argv[0]) ||
+        if (!p || !p->out || p->interrupted || argc != 8 || !JS_IsObject(argv[0]) ||
             !JS_IsString(argv[1]) || !JS_IsString(argv[2])) return JS_FALSE;
         const bool external = JS_ToBool(ctx,argv[3]) > 0, module = JS_ToBool(ctx,argv[4]) > 0;
         const bool ordered = JS_ToBool(ctx,argv[5]) > 0;
@@ -1094,10 +1102,10 @@ struct Script::Impl {
                 if (const auto at = url.find(L'#'); at != url.npos) url.resize(at);
                 if (!url.empty() && url.size() <= 8192 &&
                     (!p->origin.starts_with(L"https://") || url.starts_with(L"https://"))) {
-                    if (module && same_web_origin(p->origin,url) && (external || input.size <= markup_limit - p->inline_bytes)) {
+                    if (module && web_address(url) && (external || input.size <= markup_limit - p->inline_bytes)) {
                         if (!p->modules) p->modules = std::make_unique<ModuleLoader>(p->rt,p->origin,p->import_map.get());
                         script.module = p->modules->queue({utf8(url)},*p->slots,*p->out,external ? 0 : id,
-                                                          external ? std::string_view{} : input.view());
+                                                          external ? std::string_view{} : input.view(),JS_ToBool(ctx,argv[7]) > 0);
                         if (script.module != max_modules) {
                             script.state = PendingScript::Waiting;
                             script.inline_bytes = external ? 0 : input.size;
@@ -1329,7 +1337,8 @@ struct Script::Impl {
                 JS_FinishDynamicImport(ctx,token,JS_EXCEPTION,JS_GetException(ctx));
                 return;
             }
-            page.modules->request(ctx, {std::move(url),*type}, token, attributes, *page.slots, *page.out);
+            page.modules->request(ctx, {std::move(url),*type}, token, attributes, *page.slots, *page.out,
+                                  parent && parent->include_credentials);
         } catch (...) {
             JS_ThrowOutOfMemory(ctx);
             JS_FinishDynamicImport(ctx, token, JS_EXCEPTION, JS_GetException(ctx));
@@ -2232,7 +2241,7 @@ struct Script::Impl {
         JS_SetPropertyStr(ctx, b, "intersectionsAPI", JS_NewCFunction(ctx, feature<intersections_script>, "intersectionsAPI", 0));
         JS_SetPropertyStr(ctx, b, "traversalAPI", JS_NewCFunction(ctx, feature<traversal_script>, "traversalAPI", 0));
         JS_SetPropertyStr(ctx, b, "scriptAPI", JS_NewCFunction(ctx, feature<script_elements_script>, "scriptAPI", 0));
-        JS_SetPropertyStr(ctx, b, "insertScript", JS_NewCFunction(ctx, js_insert_script, "insertScript", 7));
+        JS_SetPropertyStr(ctx, b, "insertScript", JS_NewCFunction(ctx, js_insert_script, "insertScript", 8));
         JS_SetPropertyStr(ctx, b, "cloneClass", JS_NewCFunction(ctx, js_clone_class, "cloneClass", 1));
         JS_SetPropertyStr(ctx, b, "postTask", JS_NewCFunction(ctx, js_post_task, "postTask", 1));
         JS_SetPropertyStr(ctx, b, "bindQuery", JS_NewCFunction(ctx, &Impl::js_bind_query, "bindQuery", 2));

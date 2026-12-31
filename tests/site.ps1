@@ -20,12 +20,13 @@ function Start-TestSite {
                 $url
                 $length = -1
                 $cookie = ''
-                $accept = $requestedWith = ''
+                $accept = $requestedWith = $origin = ''
                 while ($line = $reader.ReadLine()) {
                     if ($line -match '^Accept: (.*)$') { $accept = $Matches[1] }
                     if ($line -match '^X-Requested-With: (.*)$') { $requestedWith = $Matches[1] }
                     if ($line -match '^Content-Length: (\d+)') { $length = [int]$Matches[1] }
                     if ($line -match '^Cookie: (.*)$') { $cookie = $Matches[1] }
+                    if ($line -match '^Origin: (.*)$') { $origin = $Matches[1] }
                 }
                 $body = ''
                 if ($length -gt 0 -and $url.StartsWith('/post-')) {
@@ -39,6 +40,56 @@ function Start-TestSite {
                 $status = '200 OK'
                 $extra = ''
                 $html = switch ($url) {
+                    '/cors-seed' { $extra="Set-Cookie: module=secret; Path=/`r`n"; '<title>CORS seeded</title>' }
+                    { $_ -match '^/module-cors\?port=\d+$' } {
+                        $port = $url.Split('=')[-1]
+                        @"
+<title>Loading CORS modules</title>
+<script type=importmap>{"imports":{"remote":"http://127.0.0.1:$port/cors/start.js"}}</script>
+<script>window.ready=[]; window.hits=0; window.partial=false;
+window.onload=async()=>{
+  try { await Promise.all(ready); document.title='CORS modules '+[remote,secure,inserted,meta,hits,partial].join(':'); }
+  catch(e){document.title='FAILED: '+e.message;}
+};</script>
+<script type=module src="http://127.0.0.1:$port/cors/start.js"></script>
+<script type=module>import 'remote';</script>
+<script type=module crossorigin="USE-CREDENTIALS" src="http://127.0.0.1:$port/cors/secure.js"></script>
+<script>
+ready.push(new Promise((resolve,reject)=>{
+  const el=document.createElement('script'); el.type='module'; el.crossOrigin='use-credentials';
+  el.src='http://127.0.0.1:$port/cors/inserted.js'; el.onload=resolve; el.onerror=reject; document.head.append(el);
+}));
+</script>
+"@
+                    }
+                    '/cors/start.js' {
+                        $type='text/javascript'; $extra="Access-Control-Allow-Origin: *`r`n"
+                        if ($origin -and !$cookie) { @'
+import {n} from './value.js'; import './empty.js'; import data from './config' with {type:'json'};
+++hits; window.meta=import.meta.url.endsWith('/cors/start.js');
+ready.push(import('./later.js').then(m=>window.remote=n+data+m.n));
+'@ } else { 'throw Error("anonymous module credentials")' }
+                    }
+                    '/cors/value.js' { $type='text/javascript'; $extra="Access-Control-Allow-Origin: *`r`n"; 'export const n=20' }
+                    '/cors/empty.js' { $type='text/javascript'; $extra="Access-Control-Allow-Origin: *`r`n"; '' }
+                    '/cors/config' { $type='application/json'; $extra="Access-Control-Allow-Origin: *`r`n"; '2' }
+                    '/cors/later.js' { $type='text/javascript'; $extra="Access-Control-Allow-Origin: *`r`n"; 'export const n=20' }
+                    '/cors/secure.js' {
+                        $type='text/javascript'; $extra="Access-Control-Allow-Origin: $origin`r`nAccess-Control-Allow-Credentials: true`r`n"
+                        if ($origin -and $cookie -ceq 'module=secret') { @'
+import {n} from './secure-value.js';
+ready.push(import('./secure-later.js').then(m=>window.secure=n+m.n));
+'@ } else { 'throw Error("credentialed entry")' }
+                    }
+                    { $_ -in '/cors/secure-value.js','/cors/secure-later.js','/cors/inserted.js' } {
+                        $type='text/javascript'; $extra="Access-Control-Allow-Origin: $origin`r`nAccess-Control-Allow-Credentials: true`r`n"
+                        if ($origin -and $cookie -ceq 'module=secret') {
+                            if ($url -eq '/cors/inserted.js') { 'window.inserted=42' } else { 'export const n=21' }
+                        } else { 'throw Error("credentialed dependency")' }
+                    }
+                    { $_ -in '/foreign.js','/foreign-dep.js','/foreign-hop.js' } {
+                        $type='text/javascript'; 'window.partial=true; export const n=0'
+                    }
                     { $_ -match '^/web-api\?port=\d+$' } {
                         $extra = "Set-Cookie: a=1; Path=/; HttpOnly`r`n"
                         [IO.File]::ReadAllText((Join-Path (Split-Path $clipPath) 'web-api.html'))

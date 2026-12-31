@@ -11,7 +11,7 @@ conformance claim. The browser is still an experiment.
 | Interface | Tabs, history, bookmarks, Reader, saving HTML, printing, keyboard controls and zoom are implemented. |
 | Rendering | Patched litehtml handles live HTML/CSS, images and static SVG. Support varies by property and layout; a successful parser check does not establish correct rendering. |
 | JavaScript | QuickJS-NG runs scripts with a custom DOM and Web API bridge. Engine language support does not imply browser API support. |
-| Modules | Same-origin modules and import maps are implemented with bounded discovery and downloads. Embedded data-URL modules and ordinary cross-origin module graphs are unsupported. This is not a complete browser module loader. |
+| Modules | HTTP(S) modules, import maps and CORS-authorized CDN graphs use bounded discovery and downloads. Module elements preserve their credentials mode through static and dynamic dependencies. Embedded data-URL modules are unsupported; classic-script import credentials and other module-fetch policies remain incomplete. |
 | Forms | Basic URL-encoded GET and POST navigation works. Multipart uploads and text/plain submissions are not implemented. |
 | Fetch and XHR | GET and HEAD only, using same-origin transport rules. Standard CORS and general request bodies are missing. Author headers are restricted; Authorization is not exposed. |
 | Cookies | Paths, expiry, deletion, Secure, HttpOnly and prefix checks are implemented. Jars are separated by exact scheme, host and effective port. Parent-domain cookies are rejected and SameSite behavior is simplified. Cross-host sign-in flows can fail. |
@@ -93,7 +93,7 @@ does not establish loading time, correctness or browser compatibility.
 
 - Reduce the compilation and retained memory of the original YouTube homepage
   workload before admitting its larger resources. Continue Reddit module-loader
-  compatibility with bounded data URLs and properly enforced cross-origin rules.
+  compatibility with bounded data URLs and remaining module-fetch policies.
 - Improve site compatibility with small failing page fixtures, especially forms,
   fetch, cookies, modules and layout. Record which resource or API caused a failure.
 - Design an actual renderer sandbox and process boundary before claiming

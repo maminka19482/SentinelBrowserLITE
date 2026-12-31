@@ -23,6 +23,7 @@ struct ModuleSource {
     std::string name, code, base{};
     bool failed = false;
     ModuleType type = ModuleType::JavaScript;
+    bool include_credentials = false;
     const std::string& url() const { return base.empty() ? name : base; }
 };
 // Two siblings share a resource slot. The host starts the second only after
@@ -33,6 +34,7 @@ struct ModuleRequest {
     // distinct name in the module map even if two have identical source.
     unsigned inline_id = 0;
     std::string code{};
+    bool include_credentials = false;
 };
 inline std::string inserted_module_name(unsigned id) { return "<inline-inserted-" + std::to_string(id) + ">"; }
 struct ScriptRequest {
@@ -122,7 +124,7 @@ public:
     void viewport_scrolled();
     ScriptUpdate event(unsigned node, const std::string& kind, const std::string& value = {}, unsigned submitter = 0);
     ScriptUpdate tick();
-    // The loader validates MIME and origin and discovers dependencies before
+    // The loader validates MIME and CORS and discovers dependencies before
     // delivery. A missing dependency list represents a failed download or scan.
     ScriptUpdate module_response(ModuleSource source, std::optional<ModuleImports> imports);
     // A valid empty script still fires load. The loader checks every hop

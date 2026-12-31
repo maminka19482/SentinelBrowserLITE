@@ -51,13 +51,16 @@ static void static_module_dependencies() {
     CHECK(!imports(R"(import './ok.js\0invalid' with { type: 'json' };)"));
     CHECK(!imports(R"(export * from './ok.js\0invalid';)"));
     CHECK(!imports("import './ok.js' with { type: 'JSON' };"));
-    CHECK(!imports("import 'https://other.test/a.json' with { type: 'json' };"));
+    const auto remote_json = imports("import 'https://other.test/a.json' with { type: 'json' };");
+    CHECK(remote_json && remote_json->size() == 1 && remote_json->front().type == sbl::ModuleType::Json);
     CHECK(!imports("import './ok.js'; const broken = /[/;"));
     CHECK(!imports("import './ok.js' with { type: 'text' };"));
     CHECK(!imports("export * from './bad.js' with { unknown: 'x' };"));
     const auto loop = imports("while (true) {}");
     CHECK(imports("") && loop && loop->empty());
-    CHECK(!imports("import './ok.js'; import 'https://other.test/a.js';"));
+    const auto remote = imports("import './ok.js'; import 'https://other.test/a.js';");
+    CHECK(remote && remote->size() == 2 && remote->back().url == "https://other.test/a.js");
+    CHECK(!imports("import 'http://other.test/a.js';"));
     CHECK(!imports("import 'package';"));
     CHECK(!imports("import './ok.js'; export const ;"));
     CHECK(!imports(std::string(1024 * 1024 + 1, ' ')));
@@ -1431,11 +1434,13 @@ int main() {
     CHECK(cycle_start.title == "cycle");
 
     sbl::Script cross_origin;
-    const auto rejected_module = cross_origin.start("https://example.org/", "Origin", nodes, {}, {}, {}, {},
-        {{"https://example.org/main.js", "import 'https://other.test/value.js'; document.title = 'bad';"},
-         {"https://other.test/value.js", "export const value = 'bad';"}},
+    // Host-provided sources have already passed transport CORS and MIME
+    // checks; linking must not impose a second same-origin restriction.
+    const auto allowed_module = cross_origin.start("https://example.org/", "Origin", nodes, {}, {}, {}, {},
+        {{"https://example.org/main.js", "import {value} from 'https://other.test/value.js'; document.title = value;"},
+         {"https://other.test/value.js", "export const value = 'remote';"}},
         {"https://example.org/main.js"});
-    CHECK(rejected_module.title == "Origin");
+    CHECK(allowed_module.title == "remote");
 
     const auto ordered = modules.start("https://example.org/page", "Start", nodes,
         {"window.order = 'classic'; document.addEventListener('DOMContentLoaded', () => document.title = order);"}, {}, {}, {},

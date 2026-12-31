@@ -615,11 +615,14 @@ bool classify(Plan& plan, std::string_view html, Document& document, std::stop_t
             plan.script_capable = true;
             entry.executable = true;
             const bool module = equals_ignore_case(trim(attribute_of(element, "type")), "module");
+            const auto before = plan.resources.size();
             const std::string_view src = trim(attribute_of(element, "src"));
             if (src.empty()) {
                 auto code = joined_text(entry.node, script_source_limit);
                 if (!code.empty()) push(module ? Resource::Module : Resource::Inline, std::move(code));
             } else push(module ? Resource::ModuleFile : Resource::ScriptFile, std::string(src));
+            if (plan.resources.size() != before)
+                plan.resources.back().include_credentials = equals_ignore_case(attribute_of(element,"crossorigin"),"use-credentials");
         } else if (name_is(tag, "link")) {
             if (!sheet(element)) continue;
             push(Resource::Style, std::string(trim(attribute_of(element, "href"))));

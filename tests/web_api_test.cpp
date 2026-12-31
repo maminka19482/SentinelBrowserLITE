@@ -577,12 +577,14 @@ void script_snapshots() {
 }
 
 void inserted_modules() {
-    std::size_t slots = 5;
+    std::size_t slots = 6;
     sbl::Script page(std::make_shared<sbl::SiteData>(),{},nullptr,&slots);
     auto u = run(page,R"JS(
         const results = [];
         function add(src,mod = true) {
             const s = document.createElement('script'); s.async = false;
+            s.crossOrigin = 'USE-CREDENTIALS';
+            if (s.crossOrigin !== 'use-credentials') throw Error('crossOrigin reflection');
             if (mod) s.type = 'module';
             if (src) s.src = src;
             else s.text = "import { v } from './shared.js'; results.push(v + ':' + import.meta.url.endsWith('/index.html'))";
@@ -594,16 +596,20 @@ void inserted_modules() {
         add('https://other.test/cross.js'); add('missing.js'); add('over-budget.js');
         window.onload = () => document.title = results.join(',');
     )JS");
-    CHECK(u.scripts.size() == 2 && u.modules.size() == 3 && u.title.empty() && u.next_ms < 0 && slots == 0);
+    CHECK(u.scripts.size() == 2 && u.modules.size() == 4 && u.title.empty() && u.next_ms < 0 && slots == 0);
     const auto scripts = std::move(u.scripts);
     auto modules = std::move(u.modules);
     const std::string shared = "https://example.org/app/shared.js";
-    CHECK(modules[0].target.url == shared && modules[1].target.url == url && modules[1].inline_id && modules[2].target.url.ends_with("missing.js"));
+    CHECK(modules[0].target.url == shared && modules[1].target.url == url && modules[1].inline_id &&
+          modules[2].target.url == "https://other.test/cross.js" && modules[3].target.url.ends_with("missing.js"));
+    for (const auto& request : modules) CHECK(request.include_credentials);
     auto imports = sbl::module_imports(modules[1].code,sbl::wide(url),sbl::wide(url));
     CHECK(imports && imports->size() == 1 && imports->at(0).url == shared);
     u = page.module_response({sbl::inserted_module_name(modules[1].inline_id),std::move(modules[1].code),url},std::move(imports));
     CHECK(!u.interrupted && u.modules.empty() && u.title.empty());
     u = page.module_response({modules[2].target.url,{}},std::nullopt);
+    CHECK(u.title.empty() && !u.interrupted);
+    u = page.module_response({modules[3].target.url,{}},std::nullopt);
     CHECK(u.title.empty() && !u.interrupted);
     u = page.module_response({shared,"results.push('module ' + (document.currentScript === null)); export const v = 42;"},
                              sbl::ModuleImports{});
@@ -1190,7 +1196,7 @@ void dynamic_imports() {
     }, {shared,"<inline-1>"});
     CHECK(u.title == "1" && u.modules.empty() && slots == 8);
     u = run(page,R"JS(
-        Promise.allSettled([import('package'),import('https://elsewhere.test/bad.js'),
+        Promise.allSettled([import('package'),import('http://elsewhere.test/bad.js'),
             import('./bad.json',{with:{type:'css'}})]).then(results => {
             document.title = String(results.every(r => r.status === 'rejected' && r.reason instanceof TypeError));
         });
@@ -1212,7 +1218,11 @@ void dynamic_imports() {
     CHECK(u.modules.empty() && (u.title == "ABDC" || u.title == "ABCD"));
     u = run(page,"import('./a.js').catch(e => document.title = e.name)");
     CHECK(u.modules.size() == 1 && u.modules[0].target.url == root + "app/a.js");
-    u = respond(root + "app/a.js", "document.title='bad'", "https://other.test/a.js");
+    u = respond(root + "app/a.js", "document.title='remote'", "https://other.test/a.js");
+    CHECK(u.title == "remote");
+    u = run(page,"import('./insecure.js').catch(e => document.title = e.name)");
+    CHECK(u.modules.size() == 1);
+    u = respond(root + "app/insecure.js", "document.title='bad'", "http://other.test/a.js");
     CHECK(u.title == "TypeError");
 
     slots = 2;
@@ -1289,7 +1299,7 @@ void json_modules() {
         Promise.allSettled([import('./data',{with:{type:'json',extra:'x'}}),
             import('./data',{with:{type:'json\0suffix'}}), import('./data\0suffix'),
             import('./data',{with:{type:42}}), import('./data',{with:{type:'JSON'}}),
-            import('https://other.test/data',{with:{type:'json'}})])
+            import('http://other.test/data',{with:{type:'json'}})])
             .then(a => document.title = String(a.every(x => x.status === 'rejected' && x.reason instanceof TypeError)));
     )JS");
     CHECK(u.modules.empty() && u.title == "true" && slots == 14);
@@ -1306,7 +1316,7 @@ void json_modules() {
         if (test == 0) response.code = "document.title='executed'";
         if (test == 1) response.code = "{bad}";
         if (test == 2) response.code.assign(module_limit+1,' ');
-        if (test == 3) response.base = "https://other.test/data";
+        if (test == 3) response.base = "http://other.test/data";
         u = page.module_response(std::move(response),ModuleImports{});
         CHECK(!u.interrupted && u.modules.empty() && u.title == (test < 2 ? "SyntaxError:cached" : "TypeError:cached"));
     }

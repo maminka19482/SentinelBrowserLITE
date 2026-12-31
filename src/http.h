@@ -34,6 +34,11 @@ struct FetchMetadata {
     std::string status_text{}, headers{};
     bool opaque_redirect = false;
 };
+// Module GETs use CORS, with no author-controlled headers or request body.
+// Ordinary fetch/XHR keeps its separate, currently same-origin policy.
+struct CorsOptions {
+    bool include_credentials = false;
+};
 struct WebAddress {
     std::wstring origin, host, path;
     bool secure;
@@ -44,5 +49,5 @@ bool same_web_origin(std::wstring_view a, std::wstring_view b);
 Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
               const Permit& permit, std::optional<std::string_view> post = {}, std::atomic_size_t* remaining = nullptr,
               bool head_only = false, CookieContext cookies = {}, const FetchOptions* fetch = nullptr,
-              FetchMetadata* metadata = nullptr);
+              FetchMetadata* metadata = nullptr, const CorsOptions* cors = nullptr);
 }

@@ -32,7 +32,8 @@ function prepare(el) {
   // Mark before evaluation. A script may synchronously change or move itself.
   flags.set(el,flags.get(el) & ~available);
   if (!module && !map && 'nomodule' in attrs) return;
-  if (!insert(el,source,baseURL(),external,module,!asyncValue(el),map) && postTask())
+  const credentials = (attrs.crossorigin ?? '').toLowerCase() === 'use-credentials';
+  if (!insert(el,source,baseURL(),external,module,!asyncValue(el),map,credentials) && postTask())
     postTask(() => notify(el,false));
 }
 function inserted(parent,node) {
