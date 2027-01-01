@@ -24,6 +24,10 @@ sbl::ScriptUpdate run(sbl::Script& page, std::string script) {
 void character_data() {
     sbl::Script page;
     auto u = run(page,R"JS(
+        check(document.name === undefined && new Text('x').name === undefined &&
+          new DocumentFragment().name === undefined && !Object.hasOwn(Node.prototype,'name'),'element name placement');
+        button.name = 'submit';
+        check(button.name === 'submit' && button.getAttribute('name') === 'submit','element name reflection');
         const t = button.firstChild, tail = t.splitText(2);
         check(t instanceof Text && t instanceof CharacterData && t.data === 'he' && tail.data === 'llo' &&
             t.wholeText === 'hello' && tail.wholeText === 'hello' && tail.previousSibling === t,'split');
@@ -577,7 +581,7 @@ void script_snapshots() {
 }
 
 void inserted_modules() {
-    std::size_t slots = 5;
+    std::size_t slots = 6;
     sbl::Script page(std::make_shared<sbl::SiteData>(),{},nullptr,&slots);
     auto u = run(page,R"JS(
         const results = [];
@@ -594,16 +598,19 @@ void inserted_modules() {
         add('https://other.test/cross.js'); add('missing.js'); add('over-budget.js');
         window.onload = () => document.title = results.join(',');
     )JS");
-    CHECK(u.scripts.size() == 2 && u.modules.size() == 3 && u.title.empty() && u.next_ms < 0 && slots == 0);
+    CHECK(u.scripts.size() == 2 && u.modules.size() == 4 && u.title.empty() && u.next_ms < 0 && slots == 0);
     const auto scripts = std::move(u.scripts);
     auto modules = std::move(u.modules);
     const std::string shared = "https://example.org/app/shared.js";
-    CHECK(modules[0].target.url == shared && modules[1].target.url == url && modules[1].inline_id && modules[2].target.url.ends_with("missing.js"));
+    CHECK(modules[0].target.url == shared && modules[1].target.url == url && modules[1].inline_id &&
+          modules[2].target.url == "https://other.test/cross.js" && modules[3].target.url.ends_with("missing.js"));
     auto imports = sbl::module_imports(modules[1].code,sbl::wide(url),sbl::wide(url));
     CHECK(imports && imports->size() == 1 && imports->at(0).url == shared);
     u = page.module_response({sbl::inserted_module_name(modules[1].inline_id),std::move(modules[1].code),url},std::move(imports));
     CHECK(!u.interrupted && u.modules.empty() && u.title.empty());
     u = page.module_response({modules[2].target.url,{}},std::nullopt);
+    CHECK(u.title.empty() && !u.interrupted);
+    u = page.module_response({modules[3].target.url,{}},std::nullopt);
     CHECK(u.title.empty() && !u.interrupted);
     u = page.module_response({shared,"results.push('module ' + (document.currentScript === null)); export const v = 42;"},
                              sbl::ModuleImports{});
@@ -1026,7 +1033,7 @@ void signals() {
         setTimeout(() => active.abort(),0);
         AbortSignal.timeout(0).onabort = e => document.title += e.target.reason.name;
     )JS");
-    CHECK(u.title == "ab" && u.fetches.size() == 1 && u.fetches[0].url == "/running");
+    CHECK(u.title == "ab" && u.fetches.size() == 1 && u.fetches[0].url == "https://example.org/running");
     CHECK(!u.fetches[0].cancel.stop_requested());
     const auto tick = page.tick();
     CHECK(tick.title == "abAbortErrorTimeoutError" && tick.next_ms == -1);
@@ -1190,7 +1197,7 @@ void dynamic_imports() {
     }, {shared,"<inline-1>"});
     CHECK(u.title == "1" && u.modules.empty() && slots == 8);
     u = run(page,R"JS(
-        Promise.allSettled([import('package'),import('https://elsewhere.test/bad.js'),
+        Promise.allSettled([import('package'),import('http://elsewhere.test/bad.js'),
             import('./bad.json',{with:{type:'css'}})]).then(results => {
             document.title = String(results.every(r => r.status === 'rejected' && r.reason instanceof TypeError));
         });
@@ -1212,7 +1219,7 @@ void dynamic_imports() {
     CHECK(u.modules.empty() && (u.title == "ABDC" || u.title == "ABCD"));
     u = run(page,"import('./a.js').catch(e => document.title = e.name)");
     CHECK(u.modules.size() == 1 && u.modules[0].target.url == root + "app/a.js");
-    u = respond(root + "app/a.js", "document.title='bad'", "https://other.test/a.js");
+    u = respond(root + "app/a.js", "document.title='bad'", "http://other.test/a.js");
     CHECK(u.title == "TypeError");
 
     slots = 2;
@@ -1289,7 +1296,7 @@ void json_modules() {
         Promise.allSettled([import('./data',{with:{type:'json',extra:'x'}}),
             import('./data',{with:{type:'json\0suffix'}}), import('./data\0suffix'),
             import('./data',{with:{type:42}}), import('./data',{with:{type:'JSON'}}),
-            import('https://other.test/data',{with:{type:'json'}})])
+            import('http://other.test/data',{with:{type:'json'}})])
             .then(a => document.title = String(a.every(x => x.status === 'rejected' && x.reason instanceof TypeError)));
     )JS");
     CHECK(u.modules.empty() && u.title == "true" && slots == 14);
@@ -1306,7 +1313,7 @@ void json_modules() {
         if (test == 0) response.code = "document.title='executed'";
         if (test == 1) response.code = "{bad}";
         if (test == 2) response.code.assign(module_limit+1,' ');
-        if (test == 3) response.base = "https://other.test/data";
+        if (test == 3) response.base = "http://other.test/data";
         u = page.module_response(std::move(response),ModuleImports{});
         CHECK(!u.interrupted && u.modules.empty() && u.title == (test < 2 ? "SyntaxError:cached" : "TypeError:cached"));
     }
@@ -1521,6 +1528,34 @@ void messaging() {
     CHECK(u.title == "idle" && u.next_ms == -1 && !page.layout_changed());
 }
 
+void post_requests() {
+    sbl::Script page;
+    auto u = run(page,R"JS(
+        const request = new Request('/submit',{method:'POST',body:new Uint8Array([0,255,65]),
+          headers:{'content-type':'application/octet-stream','x-app':'compat','authorization':'Bearer example','cookie':'spoof=1'}});
+        fetch(request).then(r=>r.text()).then(text=>document.title += ':'+text);
+        check(request.bodyUsed,'request consumed');
+        fetch(request).catch(e=>{ if(e instanceof TypeError) document.title = 'reused'; });
+        const xhr = new XMLHttpRequest(); xhr.open('POST','/form');
+        xhr.onload = () => document.title += ':'+xhr.responseText;
+        xhr.send(new URLSearchParams({q:'two words'}));
+    )JS");
+    CHECK(u.title == "reused" && u.fetches.size() == 2);
+    auto first = std::move(u.fetches[0]), second = std::move(u.fetches[1]);
+    CHECK(!first.head_only && first.url == "https://example.org/submit" && first.options.method == "POST");
+    CHECK(first.options.body && *first.options.body == std::string("\0\xff" "A",3));
+    CHECK(first.options.headers.find("x-app: compat\n") != first.options.headers.npos &&
+          first.options.headers.find("authorization: Bearer example\n") != first.options.headers.npos &&
+          first.options.headers.find("cookie:") == first.options.headers.npos);
+    CHECK(second.options.method == "POST" && second.options.body && *second.options.body == "q=two+words" &&
+          second.options.headers.find("application/x-www-form-urlencoded") != second.options.headers.npos);
+    u = page.response(first.id,200,"saved");
+    CHECK(u.title == "reused:saved");
+    u = page.response(second.id,200,"submitted");
+    for (int i=0; i<4 && u.next_ms == 0; ++i) u = page.tick();
+    CHECK(!u.interrupted && u.title == "reused:saved:submitted");
+}
+
 void requests() {
     sbl::Script page;
     auto u = run(page,R"JS(
@@ -1542,7 +1577,7 @@ void requests() {
           try { new Request('url',args); } catch (e) { threw = e instanceof TypeError; }
           check(threw,'invalid request');
         }
-        fetch(new Request('other',{method:'POST',body:'x'})).catch(e => document.title = e.name);
+        fetch(new Request('other',{method:'PUT',body:'x'})).catch(e => document.title = e.name);
     )JS");
     CHECK(u.title == "TypeError" && u.fetches.size() == 1);
     const auto& f = u.fetches.front();
@@ -1818,6 +1853,43 @@ void xhr() {
     CHECK(v.title == "timeout4end" && u.fetches[0].cancel.stop_requested() && v.next_ms == -1);
 }
 
+void selections() {
+    sbl::Script page;
+    auto u = run(page,R"JS(
+        const s = document.getSelection();
+        check(s === window.getSelection() && s instanceof Selection && s.rangeCount === 0 &&
+              s.anchorNode === null && s.focusOffset === 0 && s.type === 'None','empty selection');
+        const p = document.createElement('p');
+        p.textContent = 'editor selection'; document.body.append(p);
+        const text = p.firstChild, range = document.createRange();
+        range.setStart(text,0); range.setEnd(text,6); s.addRange(range);
+        check(s.getRangeAt(0) === range && String(s) === 'editor' && s.type === 'Range' &&
+              s.direction === 'forward' && s.containsNode(text,true) && !s.containsNode(text),'range');
+        range.setEnd(text,4);
+        check(s.focusOffset === 4 && String(s) === 'edit','shared range');
+        s.setBaseAndExtent(text,6,text,1);
+        check(s.anchorOffset === 6 && s.focusOffset === 1 && s.direction === 'backward' && String(s) === 'ditor','backwards');
+        s.extend(text,8);
+        check(s.anchorOffset === 6 && s.focusOffset === 8 && String(s) === ' s','extend');
+        s.collapseToEnd();
+        check(s.isCollapsed && s.type === 'Caret' && s.anchorOffset === 8,'collapse');
+        s.selectAllChildren(p);
+        check(String(s) === 'editor selection' && s.containsNode(text),'all children');
+        const detached = document.implementation.createHTMLDocument('other');
+        check(detached.getSelection() === null,'detached document');
+        s.removeRange(s.getRangeAt(0));
+        let denied = 0;
+        try { s.getRangeAt(0); } catch(e) { if (e.name === 'IndexSizeError') ++denied; }
+        try { s.collapseToStart(); } catch(e) { if (e.name === 'InvalidStateError') ++denied; }
+        try { new Selection(); } catch(e) { if (e.name === 'TypeError') ++denied; }
+        check(denied === 3 && s.rangeCount === 0,'selection errors');
+        let changes = 0; document.addEventListener('selectionchange',()=>++changes);
+        setTimeout(()=>document.title = 'selection '+changes,0);
+    )JS");
+    CHECK(!u.interrupted);
+    CHECK(page.tick().title == "selection 1");
+}
+
 void scheduling() {
     sbl::Script page;
     auto u = page.start(url,"",nodes, {R"JS(
@@ -1884,8 +1956,10 @@ int main() {
     optional_apis();
     messaging();
     requests();
+    post_requests();
     forms();
     form_submission();
     xhr();
+    selections();
     scheduling();
 }

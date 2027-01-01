@@ -50,13 +50,16 @@ void resolve_imports() {
     CHECK(resolve("other",L"https://example.org/feature/nested/a.js").empty());
     CHECK(resolve("other",L"https://example.org/feature/script.js") == "https://example.org/assets/a.js");
     for (const auto key : {"pkg/../escape.js","pkg/%2e./escape.js","pkg/x/../outside.js","bad/a.js","blocked",
-                           "/disabled.js","unsafe","elsewhere","late","external","empty","partial","unmapped"})
+                           "/disabled.js","unsafe","late","external","empty","partial","unmapped"})
         CHECK(resolve(key).empty());
     auto deps = module_imports("import 'pkg/c.js'; export * from 'pkg/x/a'; import '/assets/lib/c.js';",
                                address,address,{},map.get());
     CHECK(deps && deps->size() == 2 && deps->front().url == resolve("pkg/c.js") && deps->back().url == resolve("pkg/x/a"));
     CHECK(!module_imports("import 'early'; import '/disabled.js';",address,address,{},map.get()));
-    CHECK(!module_imports("import 'elsewhere'",address,address,{},map.get()));
+    CHECK(resolve("elsewhere") == "https://other.test/x.js");
+    auto cross = module_imports("import 'elsewhere'",address,address,{},map.get());
+    CHECK(cross && cross->size() == 1 && cross->front().url == "https://other.test/x.js");
+    CHECK(module_url(address,address,"http://other.test/plain.js",nullptr).empty());
     CHECK(!module_imports("import 'early'",address,address));
     CHECK(!module_url(address,address,std::string("early\0bad",9),map.get()).size());
 }
@@ -109,11 +112,11 @@ void runtime() {
             const resolve = import.meta.resolve;
             import.meta.url = 'bad';
             let blocked = 0;
-            for (const spec of ['deny','unmapped','//other.test/x.js','asset/../x.js']) {
+            for (const spec of ['deny','unmapped','asset/../x.js']) {
                 try { resolve(spec); } catch(e) { if(e instanceof TypeError) ++blocked; }
             }
             if (resolve('value').endsWith('/app/special.js') && resolve('./b.js#id').endsWith('/dist/b.js#id') &&
-                resolve('asset/a.png').endsWith('/img/a.png') && blocked === 4)
+                resolve('asset/a.png').endsWith('/img/a.png') && resolve('//other.test/x.js') === 'https://other.test/x.js' && blocked === 3)
                 document.title += ':' + (n+a);
             setTimeout(async () => { const m = await import('alias'); document.title += ':' + m.n + ':' + runs; },0);
         )JS","https://example.org/dist/final.js"},

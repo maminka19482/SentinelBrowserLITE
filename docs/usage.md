@@ -79,12 +79,15 @@ folder can conflict with history or bookmark writes.
 | `block-domains.txt` | Optional extra ASCII hostnames, one per line; `#` starts a comment |
 | `site-data.bin` | Persistent cookies and localStorage, protected with Windows DPAPI |
 
-Cookies and storage are separated by scheme, host and effective port.
+Storage is separated by scheme, host and effective port. Cookies follow host,
+parent-domain and path scope, and are shared across ports. Secure cookies require
+HTTPS. A fixed Public Suffix List prevents cookies on shared suffixes.
 Session cookies end on exit. SessionStorage belongs to one tab and origin,
 survives reloads and ends when the tab closes. DPAPI does not protect data from
 other programs running as the same Windows user.
 
-**Menu > Clear site data** clears the displayed origin's cookies and storage
+**Menu > Clear site data** clears cookies available to the displayed host
+(including shared parent-domain cookies) and the displayed origin's storage
 across the open tabs in that window after confirmation. Reload to see the
 change; a site can write data again. **Clear recent pages** clears history and
 the closed-address list, leaving bookmarks and site data alone.

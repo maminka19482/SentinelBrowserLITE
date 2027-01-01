@@ -29,6 +29,9 @@ struct FetchOptions {
     bool omit_credentials = false;
     Redirect redirect = Redirect::Follow;
     std::string headers{};
+    bool cors = false;
+    std::string method{};
+    std::optional<std::string> body{};
 };
 struct FetchMetadata {
     std::string status_text{}, headers{};

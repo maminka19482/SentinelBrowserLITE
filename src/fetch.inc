@@ -227,18 +227,14 @@ R"JS(
   function fetch(input, init) {
     try {
       if (!arguments.length) throw new TypeError('Missing URL');
-      const old = requests.get(input);
-      const url = old ? old.url : String(input), method = String(init?.method ?? old?.method ?? 'GET').toUpperCase();
-      if (method !== 'GET' && method !== 'HEAD') throw new TypeError('Only GET and HEAD are supported');
-      if (init?.body != null || old && input.body) throw new TypeError('GET and HEAD do not accept a body');
-      const suppliedSignal = init?.signal;
-      const signal = suppliedSignal === undefined ? old?.source : suppliedSignal;
-      const omit = option(init?.credentials ?? old?.credentials ?? 'same-origin',credentials) === 'omit';
-      const direct = redirects.indexOf(option(init?.redirect ?? old?.redirect ?? 'follow',redirects));
-      const headers = init?.headers != null ? new Headers(init.headers) : old?.headers;
+      const request = new Request(input,init), state = requests.get(request);
+      const url = request.url, method = request.method;
+      if (!['GET','HEAD','POST'].includes(method)) throw new TypeError('Unsupported request method');
+      const signal = state.source, omit = request.credentials === 'omit';
+      const direct = redirects.indexOf(request.redirect), headers = request.headers;
       let lines = '';
       if (headers) for (const [name,value] of headers) {
-        if (/^(accept|accept-language|cache-control|if-modified-since|if-none-match|x-requested-with|content-type)$/.test(name))
+        if (!/^(?:sec-|proxy-)|^(?:accept-charset|accept-encoding|access-control-request-headers|access-control-request-method|connection|content-length|cookie2?|date|dnt|expect|host|keep-alive|origin|referer|te|trailer|transfer-encoding|upgrade|via|user-agent|x-http-method|x-http-method-override|x-method-override)$/.test(name))
           lines += name+': '+value+'\n';
       }
       if (signal != null) {
@@ -252,11 +248,16 @@ R"JS(
         const resp = B.__response(200, blobBytes.get(blob), blob.type, key, false,'OK','content-length:'+blob.size,false,false);
         return Promise.resolve(resp);
       }
-      const pending = B.fetch(url, method === 'HEAD', signal != null, omit, direct, lines);
-      if (signal == null) return pending;
-      const clear = onAbort(signal, reason => B.abortFetch(pending,reason));
-      pending.then(clear,clear);
-      return pending;
+      function send(bytes) {
+        if (signal != null && signalState(signal).aborted) throw signalState(signal).reason;
+        const pending = B.fetch(url, method === 'HEAD', signal != null, omit, direct, lines, method, bytes);
+        if (signal == null) return pending;
+        const clear = onAbort(signal, reason => B.abortFetch(pending,reason));
+        pending.then(clear,clear);
+        return pending;
+      }
+      const bytes = request.body ? takeMutable(request.body) : null;
+      return bytes && typeof bytes.then === 'function' ? bytes.then(send) : send(bytes);
     } catch (e) { return Promise.reject(e); }
   }
   return {URL,URLSearchParams,TextEncoder,TextDecoder,DecompressionStream,Blob,Headers,Request,Response,fetch,

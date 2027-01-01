@@ -12,7 +12,7 @@ try {
     Expect-Title 'HTTP passed'
     $requests = @(Receive-Job $first.Job)
     $expected = @("/web-api?port=$port",'/api/data?item=one&item=two','/api/anon','/api/redirect',
-        '/api/missing','/api/head','/api/manual','/api/deny',"/module-out?port=$port",'/api/held')
+        '/api/missing','/api/head','/api/manual','/api/deny',"/module-out?port=$port",'/api/held','/post-api','/post-api')
     if ((($requests | Sort-Object) -join ',') -cne (($expected | Sort-Object) -join ',')) {
         throw "Unexpected HTTP requests $requests"
     }

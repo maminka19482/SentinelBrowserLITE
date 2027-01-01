@@ -27,7 +27,7 @@ struct Server {
     std::wstring url;
     std::string location;
 
-    Server() {
+    explicit Server(bool other_host = false) {
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -35,11 +35,11 @@ struct Server {
         int size = sizeof(address);
         CHECK(getsockname(listener,reinterpret_cast<sockaddr*>(&address),&size) == 0);
         CHECK(listen(listener,4)==0);
-        location = "http://127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+        location = std::string(other_host ? "http://localhost:" : "http://127.0.0.1:") + std::to_string(ntohs(address.sin_port));
         url.assign(location.begin(),location.end());
     }
     ~Server() { closesocket(listener); }
-    void serve(std::string redirect = {}, std::string extra = {}) {
+    void serve(std::string redirect = {}, std::string extra = {}, std::string* captured = nullptr) {
         SOCKET client = accept(listener,nullptr,nullptr);
         CHECK(client != INVALID_SOCKET);
         std::string input;
@@ -48,6 +48,19 @@ struct Server {
             int n = recv(client,buffer,sizeof(buffer),0);
             CHECK(n > 0 && input.size() < 65536);
             input.append(buffer,n);
+        }
+        if (captured) {
+            size_t length = 0;
+            const auto header = input.find("\r\nContent-Length:");
+            if (header != input.npos) length = std::stoul(input.substr(header + 17));
+            const auto total = input.find("\r\n\r\n") + 4 + length;
+            while (input.size() < total) {
+                char buffer[4096];
+                const int n = recv(client,buffer,sizeof(buffer),0);
+                CHECK(n > 0 && input.size() < 65536);
+                input.append(buffer,n);
+            }
+            *captured = input;
         }
         auto start = input.find("\r\nCookie: ");
         std::string echo = "empty";
@@ -64,7 +77,7 @@ struct Server {
 };
 
 static void check_http() {
-    Server a, b;
+    Server a, b(true);
     SiteData data;
     CookieContext first{&data,a.url,false}, navigation{&data,a.url,true};
     data.set_cookie(b.url,L"strict=2; SameSite=Strict",true);
@@ -115,9 +128,68 @@ static void check_http() {
     CHECK(cancelled);
 }
 
+static void check_module_cors() {
+    Server a, b(true);
+    SiteData data;
+    data.set_cookie(a.url,L"first=yes",true);
+    data.set_cookie(b.url,L"private=yes",true);
+    FetchOptions options;
+    options.cors = true;
+    CookieContext context{&data,a.url,false};
+    std::jthread server([&] {
+        b.serve({},"Access-Control-Allow-Origin: *\r\nSet-Cookie: ignored=1\r\n");
+        b.serve();
+        b.serve({},"Access-Control-Allow-Origin: https://wrong.test\r\n");
+        b.serve({},"Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Origin: *\r\n");
+        a.serve();
+        b.serve(a.location + "/finish", "Access-Control-Allow-Origin: *\r\n");
+        a.serve({},"Access-Control-Allow-Origin: null\r\n");
+    });
+    const auto get = [&](const Server& target) {
+        return request(target.url,4096,{}, {},{},nullptr,false,context,&options);
+    };
+    auto allowed = get(b);
+    CHECK(allowed.status == 200 && allowed.body == "empty");
+    CHECK(data.cookies(b.url,true) == L"private=yes");
+    for (unsigned i = 0; i < 3; ++i) {
+        auto blocked = get(b);
+        CHECK(!blocked.status && blocked.body.empty() && !blocked.error.empty());
+    }
+    CHECK(get(a).body == "first=yes");
+    auto redirected = get(b);
+    CHECK(redirected.status == 200 && redirected.body == "empty");
+    options.headers = "x-requested-with: private\n";
+    auto needs_preflight = get(b);
+    CHECK(!needs_preflight.status && needs_preflight.body.empty());
+}
+
+static void check_post() {
+    Server site;
+    std::string first, second;
+    std::jthread server([&] { site.serve({}, {}, &first); site.serve({}, {}, &second); });
+    FetchOptions options;
+    options.method = "POST";
+    options.headers = "content-type: application/octet-stream\nauthorization: Bearer example\ncookie: forged=yes\n";
+    const std::string bytes("\0\xff" "A",3);
+    auto result = request(site.url,4096,{}, {},bytes,nullptr,false,{nullptr,site.url,false},&options);
+    CHECK(result.status == 200 && result.body == "empty");
+    options.headers.clear();
+    result = request(site.url,4096,{}, {},{},nullptr,false,{nullptr,site.url,false},&options);
+    CHECK(result.status == 200);
+    server.join();
+    CHECK(first.starts_with("POST ") && first.ends_with(bytes));
+    auto headers = first.substr(0,first.find("\r\n\r\n"));
+    for (auto& c : headers) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    CHECK(headers.find("content-type: application/octet-stream") != headers.npos && headers.find("application/x-www-form-urlencoded") == headers.npos);
+    CHECK(headers.find("authorization: bearer example") != headers.npos && headers.find("forged=yes") == headers.npos);
+    CHECK(second.starts_with("POST "));
+}
+
 int main() {
     WSADATA wsa{};
     CHECK(WSAStartup(MAKEWORD(2,2),&wsa)==0);
     check_http();
+    check_module_cors();
+    check_post();
     WSACleanup();
 }

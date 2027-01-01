@@ -4,6 +4,7 @@
 #include "markup_writer.h"
 #include "http.h"
 #include "fetch.h"
+#include "intl.h"
 #include "navigation.h"
 #include "reader.h"
 #include "css_support.h"
@@ -29,9 +30,11 @@
 namespace sbl {
 namespace {
 
-constexpr std::size_t js_heap_limit = 12u * 1024u * 1024u; // 12 MiB of JS heap per page
+constexpr std::size_t js_heap_limit = 128u * 1024u * 1024u; // Allocated on demand, bounded per page.
 constexpr std::size_t js_stack_limit = 512u * 1024u;       // 512 KiB of JS stack per page
-constexpr std::chrono::milliseconds operation_deadline{120};
+constexpr std::chrono::milliseconds operation_deadline{1000};
+constexpr std::chrono::milliseconds batch_deadline{120};
+constexpr std::chrono::milliseconds large_script_deadline{500};
 constexpr std::chrono::milliseconds interactive_turn{8};
 constexpr unsigned startup_slices = 32;
 constexpr std::size_t job_budget = 4096;   // microtasks run per operation
@@ -127,6 +130,11 @@ struct ModuleLoader {
     struct Waiter { std::size_t index; JSValue token, attributes; };
     std::vector<Waiter> waiters;
 
+    bool address_allowed(std::string_view url) const {
+        return url.size() <= 8192 && web_address(wide(url)) &&
+            (!origin.starts_with(L"https://") || url.starts_with("https://"));
+    }
+
     ModuleLoader(JSRuntime* rt, std::wstring_view origin, const ImportMap* map, std::vector<ModuleSource> initial = {})
         : sources(std::move(initial)), origin(origin), map(map) {
         for (std::size_t i = 0; i < sources.size(); ++i) {
@@ -198,8 +206,8 @@ struct ModuleLoader {
         const auto* source = loader.find(name,*type);
         try {
             if (!source || source->code.size() > module_limit || source->url().size() > 8192 ||
-                (!source->name.starts_with("<inline-") && (!same_web_origin(loader.origin, wide(name)) ||
-                !same_web_origin(loader.origin, wide(source->url()))))) {
+                (!source->name.starts_with("<inline-") && (!loader.address_allowed(name) ||
+                !loader.address_allowed(source->url())))) {
                 JS_ThrowReferenceError(ctx, "Invalid module source");
                 return nullptr;
             }
@@ -301,7 +309,7 @@ struct ModuleLoader {
     bool received(std::size_t i, ModuleSource source, ModuleImports& deps,
                   std::size_t& slots, ScriptUpdate& update) {
         if (source.failed || source.code.size() > module_limit || source.url().size() > 8192 ||
-            !same_web_origin(origin, wide(source.url())) || deps.size() > max_modules) return false;
+            !address_allowed(source.url()) || deps.size() > max_modules) return false;
         if (source.type == ModuleType::Json && !deps.empty()) return false;
         // The worker's compile-only scan returns distinct URL/type pairs.
         // Charge a whole sibling group atomically before publishing any of it.
@@ -313,7 +321,7 @@ struct ModuleLoader {
         });
         const auto cost = (deps.size() + 1) / 2;
         if (cost > slots || sources.size() + deps.size() > max_modules) return false;
-        for (const auto& dep : deps) if (dep.url.size() > 8192 || !same_web_origin(origin, wide(dep.url))) return false;
+        for (const auto& dep : deps) if (!address_allowed(dep.url)) return false;
         if (source.base == source.name) std::string{}.swap(source.base);
         sources[i] = std::move(source);
         for (const auto& dep : deps) {
@@ -492,6 +500,10 @@ struct Script::Impl {
         return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
     }
 
+    std::chrono::milliseconds turn_budget() const {
+        return scheduling == Scheduling::Interactive ? operation_deadline : batch_deadline;
+    }
+
     static int interrupt_cb(JSContext*, void* opaque) {
         auto* p = static_cast<Impl*>(opaque);
         if (!p || !p->armed) return 0;
@@ -506,7 +518,7 @@ struct Script::Impl {
             }
             ++work->slices;
             work->progress = false;
-            p->deadline = now + operation_deadline;
+            p->deadline = now + p->turn_budget();
         } else if (!work || now < work->yield_at) return 0;
         // Short turns let the UI handle input even inside a CPU-only loop.
         // Only the full operation deadline spends a slice or consumes progress.
@@ -709,7 +721,7 @@ struct Script::Impl {
             // Work done constructing the host DOM must not give an infinite
             // loop in the first authored script credit for making progress.
             work.progress = false;
-            p.deadline = std::chrono::steady_clock::now() + operation_deadline;
+            p.deadline = std::chrono::steady_clock::now() + p.turn_budget();
             for (size_t i = 0; i < work.scripts.size(); ++i) {
                 if (p.interrupted) break;
                 auto& code = work.scripts[i];
@@ -784,7 +796,7 @@ struct Script::Impl {
         stop = ScriptUpdate::Stop::None;
         jobs_left = job_budget;
         requests_left = fetch_limit;
-        deadline = std::chrono::steady_clock::now() + operation_deadline;
+        deadline = std::chrono::steady_clock::now() + turn_budget();
         armed = true;
     }
 
@@ -996,7 +1008,7 @@ struct Script::Impl {
             startup->compiling = false;
             if (!JS_IsException(r)) {
                 startup->progress = false;
-                deadline = std::chrono::steady_clock::now() + operation_deadline;
+                deadline = std::chrono::steady_clock::now() + std::max(large_script_deadline,turn_budget());
                 r = JS_EvalFunction(ctx, r);
             }
         } else {
@@ -1067,7 +1079,7 @@ struct Script::Impl {
         try {
             const bool valid = base.size <= 8192 && base.view().find('\0') == std::string_view::npos &&
                 (external ? input.size && input.size <= 8192 && input.view().find('\0') == std::string_view::npos :
-                            input.size <= script_source_limit);
+                            input.size <= module_limit);
             if (JS_ToBool(ctx,argv[6]) > 0) {
                 // Never swap the resolver while workers are scanning a graph.
                 if (external || !valid || p->modules || input.size > import_map_bytes) return JS_FALSE;
@@ -1094,7 +1106,8 @@ struct Script::Impl {
                 if (const auto at = url.find(L'#'); at != url.npos) url.resize(at);
                 if (!url.empty() && url.size() <= 8192 &&
                     (!p->origin.starts_with(L"https://") || url.starts_with(L"https://"))) {
-                    if (module && same_web_origin(p->origin,url) && (external || input.size <= markup_limit - p->inline_bytes)) {
+                    if (module && web_address(url) && (!p->origin.starts_with(L"https://") || url.starts_with(L"https://")) &&
+                        (external || input.size <= markup_limit - p->inline_bytes)) {
                         if (!p->modules) p->modules = std::make_unique<ModuleLoader>(p->rt,p->origin,p->import_map.get());
                         script.module = p->modules->queue({utf8(url)},*p->slots,*p->out,external ? 0 : id,
                                                           external ? std::string_view{} : input.view());
@@ -2224,6 +2237,7 @@ struct Script::Impl {
         JS_SetPropertyStr(ctx, b, "viewAPI", JS_NewCFunction(ctx, feature<view_script>, "viewAPI", 0));
         JS_SetPropertyStr(ctx, b, "typedAPI", JS_NewCFunction(ctx, feature<typed_script>, "typedAPI", 0));
         JS_SetPropertyStr(ctx, b, "fetchAPI", JS_NewCFunction(ctx, feature<fetch_script>, "fetchAPI", 0));
+        JS_SetPropertyStr(ctx, b, "intlAPI", JS_NewCFunction(ctx, feature<intl_script>, "intlAPI", 0));
         JS_SetPropertyStr(ctx, b, "fontsAPI", JS_NewCFunction(ctx, feature<fonts_script>, "fontsAPI", 0));
         JS_SetPropertyStr(ctx, b, "messagingAPI", JS_NewCFunction(ctx, feature<messaging_script>, "messagingAPI", 0));
         JS_SetPropertyStr(ctx, b, "formsAPI", JS_NewCFunction(ctx, feature<forms_script>, "formsAPI", 0));
@@ -2277,9 +2291,10 @@ struct Script::Impl {
         JS_SetPropertyStr(ctx, b, "timerAdd", JS_NewCFunction(ctx, &Impl::js_timer_add, "timerAdd", 3));
         JS_SetPropertyStr(ctx, b, "microtask", JS_NewCFunction(ctx, &Impl::js_microtask, "microtask", 1));
         JS_SetPropertyStr(ctx, b, "timerClear", JS_NewCFunction(ctx, &Impl::js_timer_clear, "timerClear", 1));
-        JS_SetPropertyStr(ctx, b, "fetch", JS_NewCFunction(ctx, &Impl::js_fetch, "fetch", 6));
+        JS_SetPropertyStr(ctx, b, "fetch", JS_NewCFunction(ctx, &Impl::js_fetch, "fetch", 8));
         JS_SetPropertyStr(ctx, b, "abortFetch", JS_NewCFunction(ctx, &Impl::js_abort_fetch, "abortFetch", 2));
         install_fetch_helpers(ctx, b);
+        install_intl_helpers(ctx, b);
         JS_SetPropertyStr(ctx, b, "open", JS_NewCFunction(ctx, &Impl::js_open, "open", 1));
         JS_SetPropertyStr(ctx, b, "navigate", JS_NewCFunction(ctx, &Impl::js_navigate, "navigate", 3));
         JS_SetPropertyStr(ctx, b, "submitForm", JS_NewCFunction(ctx, &Impl::js_submit_form, "submitForm", 4));
@@ -2429,6 +2444,19 @@ struct Script::Impl {
         try {
             if (!read(argv[0],url)) return JS_EXCEPTION;
             if (argc > 5 && JS_IsString(argv[5]) && !read(argv[5],options.headers)) return JS_EXCEPTION;
+            if (argc > 6 && JS_IsString(argv[6])) {
+                if (!read(argv[6],options.method)) return JS_EXCEPTION;
+                if (options.method != "GET" && options.method != "HEAD" && options.method != "POST")
+                    return rejected(ctx,"fetch: unsupported method");
+            }
+            if (argc > 7 && !JS_IsNull(argv[7]) && !JS_IsUndefined(argv[7])) {
+                size_t size = 0;
+                const auto* bytes = JS_GetUint8Array(ctx,&size,argv[7]);
+                if (!bytes && JS_HasException(ctx)) return JS_EXCEPTION;
+                if (options.method != "POST" || size > 4u * 1024u * 1024u) return rejected(ctx,"fetch: request body limit");
+                if (size) options.body.emplace(reinterpret_cast<const char*>(bytes),size);
+                else options.body.emplace();
+            }
         } catch (...) { return JS_ThrowOutOfMemory(ctx); }
         if (url.empty()) return rejected(ctx, "fetch: bad url");
         options.omit_credentials = argc > 3 && JS_ToBool(ctx,argv[3]) > 0;

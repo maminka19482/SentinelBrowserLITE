@@ -19,7 +19,7 @@ inline constexpr UINT LoadReady = WM_APP + 2;
 struct Load {
     unsigned tab;
     std::stop_source stop;
-    std::atomic_size_t remaining{12 * 1024 * 1024};
+    std::atomic_size_t remaining{64 * 1024 * 1024};
     const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     std::mutex decoding, compiling;
     ImportMapPtr import_map;

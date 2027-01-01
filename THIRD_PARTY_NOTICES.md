@@ -13,6 +13,7 @@ the domain list is included as a fixed data snapshot.
 | [libwebp](https://github.com/webmproject/libwebp) | `4fa21912338357f89e4fd51cf2368325b59e9bd9` | [BSD 3-Clause](licenses/libwebp.txt), [patent grant](licenses/libwebp-PATENTS.txt) |
 | [zlib](https://zlib.net/) | `1.4` | [zlib license](licenses/zlib.txt) |
 | [HaGeZi Multi LIGHT](https://github.com/hagezi/dns-blocklists) | `2026.1222.1504.11` | [GNU GPLv3](licenses/hagezi.txt) |
+| [Public Suffix List](https://publicsuffix.org/list/) | `2026-12-23_14-22-00_UTC`, `fb7b2f6c14cfb03225337305b59adbc9a0fadc1e` | [Mozilla Public License 2.0](licenses/public-suffix.txt) |
 
 litehtml and QuickJS-NG are modified by the patch series under `patches/`.
 The source in a build directory is therefore not an unmodified upstream release.
@@ -20,6 +21,9 @@ The source in a build directory is therefore not an unmodified upstream release.
 patch order, dependency URLs and checksums. zlib and libwebp sources are built
 without local source patches. The filter snapshot notes in `data/README.md`
 record the list's source revision and checksum.
+The compiled cookie suffix table in `src/public_suffix.inc` is generated from
+publicsuffix.org with `tools/update_public_suffix.py`; its header records the
+snapshot SHA-256. The browser also uses the ICU library supplied by Windows.
 
 Portable packages contain this file, the project GPLv3 license and upstream
 license texts under `licenses/`. Distribute the complete package with its

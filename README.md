@@ -17,8 +17,9 @@ not sensitive accounts. It is not ready to be a daily driver.
 - Tabs, back/forward history, bookmarks, keyboard navigation, zoom, and light and
   dark interface themes.
 - Live HTML/CSS pages, linked stylesheets, images and static SVG.
-- Classic JavaScript, same-origin modules and import maps, DOM changes, events,
-  timers, and limited `fetch`/XHR. Framework behavior depends on the APIs a page uses.
+- Classic JavaScript, CORS-checked module graphs and import maps, DOM changes,
+  events, timers, Intl formatting and same-origin GET/HEAD/POST `fetch`/XHR.
+  Framework behavior depends on the APIs a page uses.
 - Basic URL-encoded GET/POST forms, cookies, `localStorage`, per-tab
   `sessionStorage`, and controls for clearing an origin's site data.
 - Reader mode, local HTML reading, saving HTML, printing, and PNG-to-WebP conversion.
@@ -102,5 +103,6 @@ tests and documentation are licensed under the
 Third-party material retains its own notices and licenses.
 
 Sentinel depends on litehtml, its bundled Gumbo parser, QuickJS-NG, libwebp, zlib,
-and HaGeZi's domain list. Versions, source links, license texts and the local
-modifications are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Windows ICU, the Public Suffix List and HaGeZi's domain list. Versions, source
+links, license texts and the local modifications are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

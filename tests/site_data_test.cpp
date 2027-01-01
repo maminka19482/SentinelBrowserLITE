@@ -3,6 +3,7 @@
 #include "http.h"
 #include "site_data.h"
 #include <windows.h>
+#include <wincrypt.h>
 #include <filesystem>
 #include <fstream>
 #include <new>
@@ -33,8 +34,52 @@ constexpr auto url = L"https://example.org/dir/page";
 static std::string run(Script& script, const char* address, const char* code) {
     return script.start(address, "failed", R"([[1,0,"html",{},""],[2,1,"body",{},""]])", {code}).title;
 }
+static void cookie_domains() {
+    SiteData data;
+    const auto child = L"https://www.example.co.uk/path";
+    const auto sibling = L"https://consent.example.co.uk/path";
+    data.set_cookie(child,L"host=1; Path=/",true);
+    data.set_cookie(child,L"choice=yes; Domain=.example.co.uk; Path=/; Secure; Max-Age=600",false);
+    data.set_cookie(child,L"hidden=yes; Domain=EXAMPLE.CO.UK; Path=/; Secure; HttpOnly",true);
+    CHECK(data.cookies(sibling,false) == L"choice=yes");
+    CHECK(data.cookies(sibling,true) == L"choice=yes; hidden=yes");
+    CHECK(data.cookies(L"http://consent.example.co.uk/",true).empty());
+    CHECK(data.cookies(L"https://evil-example.co.uk/",true).empty());
+    CHECK(data.cookies(L"https://www.example.co.uk:8443/",false).find(L"host=1") != std::wstring::npos);
+    for (const auto* line : {L"bad=1; Domain=co.uk", L"bad=1; Domain=uk", L"bad=1; Domain=other.co.uk",
+                            L"bad=1; Domain=example.co.uk.", L"__Host-bad=1; Secure; Path=/; Domain=www.example.co.uk"})
+        data.set_cookie(child,line,true);
+    CHECK(data.cookies(child,true).find(L"bad=") == std::wstring::npos);
+    data.set_cookie(L"https://a.github.io/",L"bad=1; Domain=github.io",true);
+    data.set_cookie(L"https://a.b.ck/",L"bad=1; Domain=b.ck",true);
+    data.set_cookie(L"https://a.www.ck/",L"allowed=1; Domain=www.ck",true);
+    CHECK(data.cookies(L"https://b.github.io/",true).empty());
+    CHECK(data.cookies(L"https://b.ck/",true).empty());
+    CHECK(data.cookies(L"https://www.ck/",true) == L"allowed=1");
+    data.set_cookie(L"http://127.0.0.1/",L"bad=1; Domain=0.0.1",true);
+    data.set_cookie(L"http://localhost/",L"local=1; Domain=localhost",true);
+    CHECK(data.cookies(L"http://127.0.0.1/",true).empty());
+    data.set_cookie(L"http://127.0.0.1/",L"ip=1; Domain=127.0.0.1",true);
+    CHECK(data.cookies(L"http://127.0.0.1:8080/",true) == L"ip=1");
+    CHECK(data.cookies(L"http://sub.127.0.0.1/",true).empty());
+    CHECK(data.cookies(L"http://sub.localhost/",true).empty());
+    CHECK(data.cookies(L"http://localhost:8080/",true) == L"local=1");
+    data.set_cookie(L"http://consent.example.co.uk/",L"choice=forged; Domain=example.co.uk; Path=/",true);
+    data.set_cookie(sibling,L"hidden=forged; Domain=example.co.uk; Path=/",false);
+    CHECK(data.cookies(sibling,true) == L"choice=yes; hidden=yes");
+    data.set_cookie(sibling,L"choice=deleted; Domain=example.co.uk; Path=/; Secure; Max-Age=0",false);
+    CHECK(data.cookies(sibling,false).empty());
+    data.set_cookie(L"https://example.co.uk/",L"parent=private; Path=/",true);
+    data.set_cookie(L"https://unrelated.test/",L"other=1; Path=/",true);
+    CHECK(data.clear(child));
+    CHECK(data.cookies(child,true).empty());
+    CHECK(data.cookies(sibling,true).empty());
+    CHECK(data.cookies(L"https://example.co.uk/",true) == L"parent=private");
+    CHECK(data.cookies(L"https://unrelated.test/",true) == L"other=1");
+}
 
 int main() {
+    cookie_domains();
     Script isolated;
     CHECK(run(isolated, page, R"(
         document.cookie='name=value';
@@ -76,6 +121,54 @@ int main() {
 
     const auto dir = fs::temp_directory_path() / (L"sbl-data-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
     CHECK(fs::create_directory(dir));
+    const auto domains = dir / L"domains";
+    CHECK(fs::create_directory(domains));
+    {
+        SiteData data(domains);
+        data.set_cookie(L"https://www.example.org/",L"choice=yes; Domain=.example.org; Path=/; Secure; Max-Age=600",false);
+        data.set_cookie(L"https://www.example.org/",L"host=private; Path=/; Max-Age=600",true);
+    }
+    {
+        SiteData data(domains);
+        CHECK(data.cookies(L"https://consent.example.org/",false) == L"choice=yes");
+        CHECK(data.cookies(L"https://www.example.org:8443/",false) == L"choice=yes; host=private");
+        CHECK(data.cookies(L"http://consent.example.org/",true).empty());
+        std::ifstream held(domains / L"site-data.bin",std::ios::binary);
+        CHECK(!data.clear(L"https://www.example.org/"));
+        CHECK(data.cookies(L"https://consent.example.org/",false) == L"choice=yes");
+        CHECK(data.cookies(L"https://www.example.org/",false) == L"choice=yes; host=private");
+    }
+    // Existing profiles retain their exact-host cookies and origin storage.
+    const auto legacy = dir / L"legacy";
+    CHECK(fs::create_directory(legacy));
+    {
+        std::string bytes = "SBL1";
+        const auto number = [&](uint32_t n) { bytes.append(reinterpret_cast<const char*>(&n),sizeof(n)); };
+        const auto text = [&](std::wstring_view s) {
+            number(static_cast<uint32_t>(s.size()));
+            bytes.append(reinterpret_cast<const char*>(s.data()),s.size()*sizeof(wchar_t));
+        };
+        number(1); text(L"https://example.org:443"); number(1); text(L"key"); text(L"preserved");
+        number(2); text(L"https://example.org:443"); number(1); text(L"old"); text(L"yes"); text(L"/");
+        number(1800000000); number(2);
+        DATA_BLOB input{static_cast<DWORD>(bytes.size()),reinterpret_cast<BYTE*>(bytes.data())}, encrypted{};
+        CHECK(CryptProtectData(&input,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&encrypted));
+        std::ofstream(legacy / L"site-data.bin",std::ios::binary).write(reinterpret_cast<char*>(encrypted.pbData),encrypted.cbData);
+        LocalFree(encrypted.pbData);
+    }
+    {
+        SiteData data(legacy);
+        CHECK(data.cookies(url,true) == L"old=yes");
+        CHECK(data.cookies(L"https://sub.example.org/",true).empty());
+        CHECK(data.get({},L"https://example.org:443",L"key") == L"preserved");
+        data.set_cookie(url,L"new=yes; Domain=example.org; Path=/; Secure; Max-Age=600",true);
+    }
+    {
+        SiteData data(legacy);
+        CHECK(data.cookies(url,true) == L"old=yes; new=yes");
+        CHECK(data.cookies(L"https://sub.example.org/",true) == L"new=yes");
+        CHECK(data.get({},L"https://example.org:443",L"key") == L"preserved");
+    }
     {
         SiteData data(dir);
         const std::wstring origin = L"https://example.org:443";
@@ -127,8 +220,9 @@ int main() {
         CHECK(data->cookies(url,true)==L"p=2; secret=yes; a=1");
         CHECK(data->cookies(url,true,true)==L"p=2; a=1");
         CHECK(run(b,"https://EXAMPLE.org:443/directory", "document.title=[document.cookie,localStorage.shared,sessionStorage.length].join(':')") == "a=1:persistent-marker:0");
-        for (auto other : {"https://example.org:8443/", "http://example.org/", "https://sub.example.org/"})
-            CHECK(run(a,other,"document.title=[document.cookie,localStorage.length,sessionStorage.length].join(':'); localStorage.key2=2") == ":0:0");
+        CHECK(run(a,"https://example.org:8443/","document.title=[document.cookie,localStorage.length,sessionStorage.length].join(':'); localStorage.key2=2") == "a=1:0:0");
+        CHECK(run(a,"http://example.org/","document.title=[document.cookie,localStorage.length,sessionStorage.length].join(':'); localStorage.key2=2") == "a=1:0:0");
+        CHECK(run(a,"https://sub.example.org/","document.title=[document.cookie,localStorage.length,sessionStorage.length].join(':'); localStorage.key2=2") == ":0:0");
         CHECK(run(a,page,"history.pushState({},'', '/other'); document.title=document.cookie+sessionStorage.own") == "a=11");
         auto update = a.start(page, "bad", R"([[1,0,"html",{},""],[2,1,"base",{"href":"https://sub.example.org/"},""]])",{R"(
             const saved = localStorage;

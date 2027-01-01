@@ -5,6 +5,56 @@ fixtures recorded in each section; later code may supersede them. See the
 [current compatibility notes](compatibility.md) and [build instructions](../CONTRIBUTING.md)
 for the maintained overview.
 
+## Consent and startup compatibility, January 1, 2027
+
+Compatibility takes priority over the previous 50 MB target for YouTube, Twitch
+and Gemini. The current source admits 16 MiB external classic scripts, 8 MiB
+stylesheets, 64 MiB of responses per navigation and a 128 MiB JavaScript heap.
+Inline scripts, inert script data and modules retain separate 1 MiB limits.
+Interactive execution yields every 8 ms and uses a 1-second watchdog; batch
+tests retain their 120 ms deadline and the productive-startup slice bound remains.
+
+YouTube's consent loop was traced to rejection of parent-domain cookies, including
+`SOCS`. Cookies now use host/domain/path scope with public-suffix, Secure,
+HttpOnly and prefix checks. Existing SBL1 profiles migrate their host-only cookies
+and origin storage to SBL2. Domain cookies survive profile reopening; failed or
+cancelled multi-domain writes and clears roll back. Storage remains origin-scoped.
+
+Gemini's blank startup had several concrete failures: a Node-level `name` getter
+that incorrectly ran on Document, a CSS-indexing timeout, and the editor's call
+to missing `document.getSelection()`. Name reflection now belongs to HTMLElement.
+Unchanged stylesheet descriptors are cached, bounded inspection makes progress,
+and document Selection uses the existing Range implementation. Native checks
+cover shared range identity, direction, extension, collapse, containment and
+coalesced selectionchange events. Full native selection and contenteditable
+editing are still incomplete.
+
+The MSVC x64 Release trace build in `build-idle-trace` passed all **99 native
+CTests** serially (43.18 seconds), plus desktop `site-data`, `modules` and
+`web-api`. The first full native run found two obsolete test assumptions:
+an inline-data test used the external-script limit, and live_stress expected
+a relative fetch URL. Separate inline limits and the absolute-URL assertion
+restore those checks; the next complete run passed.
+
+Disposable-profile diagnostics saved under `build-idle-trace/status-20270101`:
+
+- `youtube-accept-action/20270101-134533-7736107`: the actual page's acceptance
+  handler wrote SOCS, its consent-upgrade POST returned 200, and reload did not
+  show consent again. Peak whole-process working set was 149.88 MB. This
+  diagnostic invoked the page button through its DOM click method.
+- `gemini-selection/20270101-135735-5454675`: the real consent controls were
+  invoked through DOM clicks; consent remained saved on reload and the editor
+  rendered. Peak whole-process working set was 168.59 MB.
+
+The diagnostic build records response bodies and errors and evaluates the DOM
+bridge as source for useful stack locations. These measurements use the same
+engine code but do not establish release performance. Icon fonts, layout,
+ordinary typing and AI responses still need work or verification. YouTube's
+feed and opening videos still do not work; the user confirmed that YouTube
+search works in this build. Twitch's feed/playback remain unverified. Twitch
+advances beyond Intl/OOM failures but still reports missing Path2D; canvas and
+adaptive streaming remain absent.
+
 ## Initial GitHub preview, December 31, 2026
 
 A fresh MSVC x64 Release build with `SBL_TRACE_LOAD=OFF` passed the native

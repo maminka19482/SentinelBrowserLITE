@@ -224,7 +224,7 @@ void page(Dib& dib) {
     CHECK(view.load_page(click.html, data, 16));
     dib.paint(view, kSoftW, kSoftH);
     CHECK(dib.at(20,20) == kGreen && dib.at(100,50) == 0x123456);
-    CHECK(click.next_ms > 0 && click.fetches[0].url == "/late"); // destroy with both callbacks pending
+    CHECK(click.next_ms > 0 && click.fetches[0].url == "https://live.test/late"); // destroy with both callbacks pending
 }
 } // namespace
 

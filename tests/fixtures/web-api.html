@@ -33,8 +33,16 @@ onload = async () => {
     const manual = await fetch('manual',{redirect:'manual'});
     check(manual.type === 'opaqueredirect' && manual.status === 0 && !manual.headers.has('location') &&
       manual.clone().body === null,'manual redirect');
+    const post = await fetch('/post-api',{method:'POST',body:new URLSearchParams({q:'two words'})});
+    check((await post.json()).ok,'POST fetch');
+    await new Promise((resolve,reject) => {
+      const x = new XMLHttpRequest(); x.open('POST','/post-api'); x.responseType='json';
+      x.onload=()=>x.response.ok ? resolve() : reject(new Error('POST XHR response'));
+      x.onerror=()=>reject(new Error('POST XHR failure'));
+      x.send(new URLSearchParams({q:'two words'}));
+    });
     const blocked = await Promise.allSettled([fetch('deny',{redirect:'error'}),load(foreign+'/outside'),
-      fetch(foreign+'/other'),fetch('/module-out'+location.search),fetch('write',{method:'POST',body:'ignored'})]);
+      fetch(foreign+'/other'),fetch('/module-out'+location.search),fetch('write',{method:'PUT',body:'ignored'})]);
     check(blocked.every(r => r.status === 'rejected' && r.reason instanceof TypeError),'request policy');
     const x2 = new XMLHttpRequest();
     x2.open('GET','held');
