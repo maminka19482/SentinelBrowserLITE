@@ -479,7 +479,7 @@ void Browser::command(int action) {
         const auto site = web_address(t->url);
         if (!site) break;
         const auto prompt = L"Clear cookies and stored data for " + site->origin +
-            L" in all tabs?\n\nYou may be signed out. Open pages can save new data.";
+            L" in all tabs?\n\nShared parent-domain cookies will also be cleared. You may be signed out. Open pages can save new data.";
         if (MessageBoxW(window_,prompt.c_str(),L"Clear site data",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2) != IDOK || !loader_) break;
         const bool cleared = loader_->clear_site_data(site->origin);
         // The dialog admits navigation and tab events. Report only on the confirmed origin.

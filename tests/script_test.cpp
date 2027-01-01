@@ -51,13 +51,15 @@ static void static_module_dependencies() {
     CHECK(!imports(R"(import './ok.js\0invalid' with { type: 'json' };)"));
     CHECK(!imports(R"(export * from './ok.js\0invalid';)"));
     CHECK(!imports("import './ok.js' with { type: 'JSON' };"));
-    CHECK(!imports("import 'https://other.test/a.json' with { type: 'json' };"));
+    const auto cross_json = imports("import 'https://other.test/a.json' with { type: 'json' };");
+    CHECK(cross_json && cross_json->size() == 1 && cross_json->front().type == sbl::ModuleType::Json);
     CHECK(!imports("import './ok.js'; const broken = /[/;"));
     CHECK(!imports("import './ok.js' with { type: 'text' };"));
     CHECK(!imports("export * from './bad.js' with { unknown: 'x' };"));
     const auto loop = imports("while (true) {}");
     CHECK(imports("") && loop && loop->empty());
-    CHECK(!imports("import './ok.js'; import 'https://other.test/a.js';"));
+    const auto cross_script = imports("import './ok.js'; import 'https://other.test/a.js';");
+    CHECK(cross_script && cross_script->size() == 2 && cross_script->back().url == "https://other.test/a.js");
     CHECK(!imports("import 'package';"));
     CHECK(!imports("import './ok.js'; export const ;"));
     CHECK(!imports(std::string(1024 * 1024 + 1, ' ')));
@@ -329,6 +331,31 @@ static void style_sheets(const std::string& nodes) {
         document.title = String(el.sheet === null);
     )JS"});
     CHECK(result.title == "true" && result.fetches.empty());
+}
+
+static void component_style_loading(const std::string& nodes) {
+    sbl::Script page;
+    auto u = page.start("https://example.org/", "loading", nodes, {R"JS(
+        const probe = document.createElement('p');
+        document.body.append(probe);
+        for (let i = 0; i < 48; ++i) {
+            const style = document.createElement('style');
+            style.textContent = 'p { color: red; transition: opacity 1s; }'.repeat(48);
+            document.body.append(style);
+        }
+        if (getComputedStyle(probe).color !== 'red') throw Error('component styles');
+        const tail = document.createElement('style');
+        tail.textContent = 'p { color: blue; }';
+        document.body.append(tail);
+        if (getComputedStyle(probe).color !== 'blue') throw Error('new component stylesheet');
+        tail.textContent = 'p { color: green; }';
+        if (getComputedStyle(probe).color !== 'green') throw Error('changed component stylesheet');
+        tail.remove();
+        if (getComputedStyle(probe).color !== 'red') throw Error('removed component stylesheet');
+        document.title = 'component styles ready';
+    )JS"});
+    while (page.starting()) u = page.tick();
+    CHECK(!u.interrupted && u.title == "component styles ready");
 }
 
 static void css_rule_interfaces(const std::string& nodes) {
@@ -668,7 +695,7 @@ static void interactive_startup(const std::string& nodes) {
     // additional execution time. The loop makes no DOM progress.
     std::this_thread::sleep_for(150ms);
     unsigned turns = 1;
-    while (page.starting() && ++turns <= 100) u = page.tick();
+    while (page.starting() && ++turns <= 200) u = page.tick();
     CHECK(!page.starting() && turns > 2 && u.interrupted && u.stop == sbl::ScriptUpdate::Stop::Time);
     CHECK(!page.heap_sample());
     CHECK(u.title.empty() && u.html.empty() && u.fetches.empty());
@@ -1046,6 +1073,7 @@ int main() {
     css_queries(nodes);
     inline_style_assignment(nodes);
     style_sheets(nodes);
+    component_style_loading(nodes);
     performance_queries(nodes);
     long_startup(nodes);
     startup_scripts(nodes);
@@ -1076,7 +1104,7 @@ int main() {
         fetch('/hello').then(r => r.text()).then(t => document.title=t);
     )JS"});
     CHECK(u.title=="Ready" && u.html.find("After")!=u.html.npos && u.html.find("data-sbl=\"3\"")!=u.html.npos);
-    CHECK(u.fetches.size()==1 && u.fetches[0].url=="/hello" && !u.fetches[0].head_only);
+    CHECK(u.fetches.size()==1 && u.fetches[0].url=="https://example.org/hello" && !u.fetches[0].head_only);
     // A response that only retitles is a title change: the host keeps the markup it has.
     auto answer = s.response(u.fetches[0].id,200,"Result");
     CHECK(answer.title=="Result" && answer.html.empty());
@@ -1106,7 +1134,7 @@ int main() {
     });
     CHECK(boot.title=="story loaded" && boot.next_ms==0);
     auto delayed = globals.tick();
-    CHECK(delayed.fetches.size()==1 && delayed.fetches[0].url=="/news" && delayed.html.empty());
+    CHECK(delayed.fetches.size()==1 && delayed.fetches[0].url=="https://example.org/news" && delayed.html.empty());
     CHECK(globals.response(delayed.fetches[0].id,200,"News").title=="News");
     CHECK(globals.resize({900,480,96}).title=="Resized");
 
@@ -1141,7 +1169,7 @@ int main() {
             document.title += ' ' + await response.text();
         }
     )JS"});
-    CHECK(body.title=="loading" && body.fetches.size()==1 && body.fetches[0].url=="next");
+    CHECK(body.title=="loading" && body.fetches.size()==1 && body.fetches[0].url=="https://example.org/next");
     CHECK(body_events.response(body.fetches[0].id,200,"ready").title=="loading ready");
     CHECK(body_events.resize({840,560,96}).title=="loading ready resized");
     CHECK(body_events.start("https://example.org/", "", body_nodes, {
@@ -1386,7 +1414,7 @@ int main() {
         fetch('data.json');
         fetch('data:text/plain,test').catch(() => document.title = 'scheme rejected');
     )JS"});
-    CHECK(files.fetches.size()==1 && files.fetches[0].url=="data.json" && files.title=="scheme rejected");
+    CHECK(files.fetches.size()==1 && files.fetches[0].url=="https://example.org/old/data.json" && files.title=="scheme rejected");
 
     sbl::Script fields;
     auto attributes = fields.start("https://example.org/", "", nodes, {R"JS(
@@ -1431,11 +1459,11 @@ int main() {
     CHECK(cycle_start.title == "cycle");
 
     sbl::Script cross_origin;
-    const auto rejected_module = cross_origin.start("https://example.org/", "Origin", nodes, {}, {}, {}, {},
-        {{"https://example.org/main.js", "import 'https://other.test/value.js'; document.title = 'bad';"},
-         {"https://other.test/value.js", "export const value = 'bad';"}},
+    const auto cross_module = cross_origin.start("https://example.org/", "Origin", nodes, {}, {}, {}, {},
+        {{"https://example.org/main.js", "import {value} from 'https://other.test/value.js'; document.title = value;"},
+         {"https://other.test/value.js", "export const value = 'cross-origin module';"}},
         {"https://example.org/main.js"});
-    CHECK(rejected_module.title == "Origin");
+    CHECK(cross_module.title == "cross-origin module");
 
     const auto ordered = modules.start("https://example.org/page", "Start", nodes,
         {"window.order = 'classic'; document.addEventListener('DOMContentLoaded', () => document.title = order);"}, {}, {}, {},

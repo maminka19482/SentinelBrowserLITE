@@ -24,6 +24,12 @@ function Start-LongPage([string]$query='') {
     } 'initial long layout'
     if ([SblDesktop]::Text([SblDesktop]::GetDlgItem($window,106)) -cne 'Stop') { throw 'Startup ended before scripts completed.' }
 }
+function Expect-SecondRequests([string[]]$expected) {
+    $requests = @(Receive-Job $second.Job)
+    if ((($requests | Sort-Object) -join ',') -cne (($expected | Sort-Object) -join ',')) {
+        throw "Unexpected cross-origin module requests: $requests"
+    }
+}
 
 $profileDir = Join-Path ([IO.Path]::GetTempPath()) "Sbl-modules-$([guid]::NewGuid())"
 $proc = $first = $second = $null
@@ -46,7 +52,7 @@ try {
     if ((($requests | Sort-Object) -join ',') -cne (($expected | Sort-Object) -join ',')) {
         throw "Wrong mapped requests: $requests"
     }
-    if (@(Receive-Job $second.Job).Count) { throw 'A mapped cross-origin module reached the second server.' }
+    Expect-SecondRequests @('/foreign.js')
     $path = "/module-json?port=$($second.Listener.LocalEndpoint.Port)"
     Go-To "$($first.Url)$path"
     Expect-Title 'JSON modules passed'
@@ -60,7 +66,7 @@ try {
         [array]::IndexOf($requests,'/data/value') -gt [array]::IndexOf($requests,'/data/second.js')) {
         throw "Wrong JSON import counts or sibling order: $requests"
     }
-    if (@(Receive-Job $second.Job).Count) { throw 'A cross-origin JSON import reached the second server.' }
+    Expect-SecondRequests @('/foreign','/foreign-hop.js')
     Go-To "$($first.Url)/module-inserted-map"
     Expect-Title 'Inserted map 2:1'
     $requests = @(Receive-Job $first.Job)
@@ -79,7 +85,7 @@ try {
         [array]::IndexOf($requests,'/assets/b.js') -lt [array]::IndexOf($requests,'/assets/a.js')) {
         throw "Wrong dynamic dependencies or sibling order: $requests"
     }
-    if (@(Receive-Job $second.Job).Count) { throw 'A cross-origin dynamic import reached the second server.' }
+    Expect-SecondRequests @('/foreign.js','/foreign-hop.js')
 
     $path = "/inserted-scripts?port=$($second.Listener.LocalEndpoint.Port)"
     Go-To "$($first.Url)$path"
@@ -90,14 +96,20 @@ try {
     if ((($requests | Sort-Object) -join ',') -cne (($expected | Sort-Object) -join ',')) {
         throw "Wrong inserted script requests: $requests"
     }
-    if (@(Receive-Job $second.Job).Count) { throw 'A cross-origin module element reached the second server.' }
+    Expect-SecondRequests @('/foreign.js')
 
     Go-To "$($first.Url)/module-errors?port=$($second.Listener.LocalEndpoint.Port)"
     Expect-Title 'Errors 5 ok false'
     $requests = @(Receive-Job $first.Job)
     if ($requests -contains '/forbidden.js' -or $requests -notcontains '/module-text.js' -or
         $requests -notcontains '/too-large.js' -or !($requests -like '/module-out?*')) { throw "Wrong policy requests: $requests" }
-    if (@(Receive-Job $second.Job).Count) { throw 'A cross-origin module request reached the second server.' }
+    Expect-SecondRequests @('/foreign.js','/foreign-hop.js','/foreign-dep.js')
+
+    Go-To "$($first.Url)/module-cors?port=$($second.Listener.LocalEndpoint.Port)"
+    Expect-Title 'CORS modules 42'
+    $requests = @(Receive-Job $first.Job)
+    if ($requests.Count -ne 1 -or $requests[0] -notlike '/module-cors?port=*') { throw "Unexpected CORS entry requests: $requests" }
+    Expect-SecondRequests @('/cors/main.js','/cors/value.js','/cors/data.json')
 
     Go-To "$($first.Url)/module-pair"
     Expect-Title 'Pair 1 false ok'
@@ -108,8 +120,8 @@ try {
     Go-To "$($first.Url)/module-transfer"
     Expect-Title 'Transfer stopped'
     $requests = @(Receive-Job $first.Job)
-    # The document counts toward 12 MiB. The twelfth 1 MiB module must be discarded as a whole.
-    $expected = @('/module-transfer') + @(1..12 | ForEach-Object { "/transfer-$_.js" })
+    # The document counts toward 64 MiB; the last module is discarded as a whole.
+    $expected = @('/module-transfer') + @(1..64 | ForEach-Object { "/transfer-$_.js" })
     if (($requests -join ',') -cne ($expected -join ',')) { throw "Wrong module transfer boundary: $requests" }
 
     Go-To "$($first.Url)/module-cap"

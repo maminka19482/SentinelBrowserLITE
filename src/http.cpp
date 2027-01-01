@@ -425,8 +425,8 @@ std::wstring clean_type(std::wstring value) {
     return value;
 }
 
-// Validate again at the host boundary. Only a small set of content and cache
-// preferences may cross it, even when a script invokes the bridge directly.
+// Cookies, origin and transport headers belong to the browser, even when a
+// script invokes the bridge directly.
 std::wstring author_headers(std::string_view lines) {
     std::wstring result;
     bool has_accept = false;
@@ -437,8 +437,13 @@ std::wstring author_headers(std::string_view lines) {
         const auto colon = line.find(':');
         if (colon == line.npos) continue;
         const auto key = line.substr(0,colon);
-        if (key != "accept" && key != "accept-language" && key != "cache-control" && key != "if-modified-since" &&
-            key != "if-none-match" && key != "x-requested-with" && key != "content-type") continue;
+        if (key.empty() || key.size() > 128 || key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+.^_|~\x60-") != key.npos) continue;
+        constexpr std::string_view forbidden[] = {"accept-charset","accept-encoding","access-control-request-headers",
+            "access-control-request-method","connection","content-length","cookie","cookie2","date","dnt","expect",
+            "host","keep-alive","origin","referer","te","trailer","transfer-encoding","upgrade","via","user-agent",
+            "x-http-method","x-http-method-override","x-method-override"};
+        if (key.starts_with("sec-") || key.starts_with("proxy-") ||
+            std::find(std::begin(forbidden),std::end(forbidden),key) != std::end(forbidden)) continue;
         if (!std::all_of(line.begin(),line.end(),[](unsigned char c) { return c >= 32 && c <= 126; })) continue;
         has_accept |= key == "accept";
         result.append(line.begin(),line.end());
@@ -472,6 +477,32 @@ std::string response_headers(HINTERNET handle) {
         filtered += L'\n';
     }
     return utf8(filtered);
+}
+
+std::wstring named_header(HINTERNET handle, std::wstring_view name) {
+    const auto block = query_header(handle, WINHTTP_QUERY_RAW_HEADERS_CRLF, 32 * 1024);
+    std::wstring_view lines(block);
+    std::wstring result;
+    bool found = false;
+    while (!lines.empty()) {
+        const auto end = lines.find(L'\n');
+        auto line = lines.substr(0, end);
+        lines.remove_prefix(end == lines.npos ? lines.size() : end + 1);
+        const auto colon = line.find(L':');
+        if (colon == line.npos || !equals_ci(line.substr(0, colon), name)) continue;
+        if (found) result += L",";
+        result += trim(line.substr(colon + 1));
+        found = true;
+    }
+    return result;
+}
+
+std::wstring serialized_origin(const Target& target) {
+    auto host = target.connect_host;
+    if (host.find(L':') != host.npos) host = L"[" + host + L"]";
+    auto result = (target.secure ? L"https://" : L"http://") + host;
+    if (target.port != (target.secure ? 443u : 80u)) result += L":" + std::to_wstring(target.port);
+    return result;
 }
 
 Reply decline(std::wstring_view target, const wchar_t* message) {
@@ -522,15 +553,30 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
     if (post && post->size() > static_cast<std::size_t>(std::numeric_limits<DWORD>::max())) {
         return decline(current.url, message_form);
     }
-    bool send_body = post.has_value() && !head_only;
+    if (fetch && !fetch->method.empty() && fetch->method != "GET" && fetch->method != "HEAD" && fetch->method != "POST")
+        return decline(current.url, L"This request method is not supported.");
+    if (fetch && !fetch->method.empty() && head_only != (fetch->method == "HEAD"))
+        return decline(current.url, L"Invalid request method.");
+    bool send_body = !head_only && (post.has_value() || (fetch && fetch->method == "POST"));
     bool crossed = cookies.initiator.empty() ? !cookies.navigation || send_body :
                    !same_web_origin(cookies.initiator, current.url);
+    Target initiator;
+    std::wstring cors_origin;
+    if (fetch && (fetch->cors || send_body)) {
+        if (parse_target(cookies.initiator, initiator) != Address::valid) return decline(current.url, message_address);
+        cors_origin = serialized_origin(initiator);
+    }
     int redirects = 0;
     const auto deadline = Clock::now() + request_timeout;
 
     for (;;) {
         if (cancel.stop_requested()) return decline(current.url, message_stopped);
         if (permit && !permit(current.url)) return denied(current.url);
+        const bool cross_response = fetch && fetch->cors && (crossed || !same_origin(initiator, current));
+        // Module CORS uses GET without author headers. Other requests must
+        // gain preflight support before they can send non-safelisted data.
+        if (cross_response && (send_body || !fetch->headers.empty()))
+            return decline(current.url, L"This cross-origin request requires a preflight.");
         if (Clock::now() >= deadline) {
             return decline(current.url, message_timeout);
         }
@@ -565,7 +611,8 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
         if (::WinHttpSetOption(handle.get(), WINHTTP_OPTION_DECOMPRESSION, &encoding, sizeof(encoding))) {
             headers.append(L"Accept-Encoding: gzip, deflate\r\n");
         }
-        if (send_body) headers.append(L"Content-Type: application/x-www-form-urlencoded\r\n");
+        if (send_body && !fetch) headers.append(L"Content-Type: application/x-www-form-urlencoded\r\n");
+        if (fetch && (fetch->cors || send_body)) headers += L"Origin: " + cors_origin + L"\r\n";
         // A cross-origin hop taints the rest of the chain, including a POST rewritten to GET.
         const bool credentials = cookies.data && !(fetch && fetch->omit_credentials) && (!crossed || (cookies.navigation && !post));
         if (credentials) {
@@ -577,7 +624,7 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
         std::string body;
         Transfer transfer(handle, cancel, deadline);
         if (!transfer.attach()) return decline(current.url, message_network);
-        const DWORD length = send_body ? static_cast<DWORD>(post->size()) : 0;
+        const DWORD length = send_body && post ? static_cast<DWORD>(post->size()) : 0;
         LPVOID data = length ? const_cast<char*>(post->data()) : WINHTTP_NO_REQUEST_DATA;
         {
             const load_profile::Span wait("http_headers");
@@ -597,6 +644,12 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
                                    WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
                                    WINHTTP_NO_HEADER_INDEX)) {
             return decline(current.url, describe(::GetLastError()));
+        }
+
+        if (cross_response) {
+            const auto allowed = named_header(handle.get(), L"Access-Control-Allow-Origin");
+            if (allowed != L"*" && allowed != cors_origin)
+                return decline(current.url, L"The server did not allow this cross-origin response.");
         }
 
         if (credentials) {
@@ -649,6 +702,8 @@ Reply request(std::wstring url, std::size_t cap, std::stop_token cancel,
                 } else if (send_body && !same_origin(current, next)) {
                     send_body = false;
                 }
+                if (fetch && fetch->cors && !same_origin(current, next) && !same_origin(initiator, current))
+                    cors_origin = L"null";
                 crossed = crossed || !same_origin(current, next);
                 ++redirects;
                 current = std::move(next);

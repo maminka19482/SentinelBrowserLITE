@@ -1,6 +1,6 @@
 # Compatibility and current limits
 
-Status reviewed December 31, 2026. This describes the implementation and the
+Status reviewed January 1, 2027. This describes the implementation and the
 local checks recorded for the current source. It is not a web standards
 conformance claim. The browser is still an experiment.
 
@@ -11,11 +11,13 @@ conformance claim. The browser is still an experiment.
 | Interface | Tabs, history, bookmarks, Reader, saving HTML, printing, keyboard controls and zoom are implemented. |
 | Rendering | Patched litehtml handles live HTML/CSS, images and static SVG. Support varies by property and layout; a successful parser check does not establish correct rendering. |
 | JavaScript | QuickJS-NG runs scripts with a custom DOM and Web API bridge. Engine language support does not imply browser API support. |
-| Modules | Same-origin modules and import maps are implemented with bounded discovery and downloads. Embedded data-URL modules and ordinary cross-origin module graphs are unsupported. This is not a complete browser module loader. |
+| Modules | Import maps and HTTP(S) module graphs use bounded discovery and downloads. Cross-origin module GETs require a matching Access-Control-Allow-Origin response and omit credentials. Embedded data-URL modules remain unsupported. |
 | Forms | Basic URL-encoded GET and POST navigation works. Multipart uploads and text/plain submissions are not implemented. |
-| Fetch and XHR | GET and HEAD only, using same-origin transport rules. Standard CORS and general request bodies are missing. Author headers are restricted; Authorization is not exposed. |
-| Cookies | Paths, expiry, deletion, Secure, HttpOnly and prefix checks are implemented. Jars are separated by exact scheme, host and effective port. Parent-domain cookies are rejected and SameSite behavior is simplified. Cross-host sign-in flows can fail. |
+| Fetch and XHR | Same-origin GET, HEAD and POST work, including binary bodies up to 4 MiB. Browser-controlled headers are filtered. General fetch CORS, preflights and cross-origin credentials are missing. |
+| Cookies | Host-only and parent-domain cookies support paths, expiry, deletion, Secure, HttpOnly and prefix checks. A bundled Public Suffix List prevents cookies on shared suffixes. Cookies are shared across ports; Secure cookies require HTTPS. SameSite and cross-origin credential behavior remain limited. |
 | Web Storage | Origin-scoped localStorage and per-tab sessionStorage are implemented. Persistent localStorage and cookies use Windows DPAPI. Session cookies are not persisted. There is a clear-site-data control. |
+| Internationalization | Windows ICU backs NumberFormat, DateTimeFormat, Collator, RelativeTimeFormat and ListFormat, with locale selection and format parts. Older Windows ICU versions support only long conjunction lists and may lack ListFormat.formatToParts; unavailable list options throw explicit errors. Other Intl APIs and full ECMA-402 conformance are not implemented. |
+| Selection | A browsing document exposes a single Selection backed by Range, including directional boundaries, collapse, extension, containment and text reads. This does not establish complete contenteditable editing, native selection synchronization or live range mutation handling. |
 | Frames | Limited same-origin article extraction. No independent browsing contexts; contentWindow and contentDocument do not provide ordinary frame access. |
 | Video | Some small, self-contained H.264 MP4 files play after user activation through Windows Media Foundation. No streaming, DRM or verified YouTube playback. |
 | Security | No OS sandbox, renderer process isolation or site isolation. CSP is not enforced. See SECURITY.md. |
@@ -40,18 +42,19 @@ memory than a correctly loaded page.
 | Main HTML response | 10 MiB |
 | Main markup and appended frame text | 6 MiB |
 | Reader input and output | 2 MiB each |
-| Response bodies per navigation | 12 MiB shared |
+| Response bodies per navigation | 64 MiB shared |
 | Network workers | 4 |
-| External script or module | 1 MiB each |
-| Stylesheet | 1 MiB each |
+| External classic script | 16 MiB each |
+| Inline script, inert script data or module | 1 MiB each |
+| Stylesheet | 8 MiB each |
 | Extracted frame response | 512 KiB each |
 | Image response | 4 MiB each, with separate decoded-image budgets |
 | MP4 response | 8 MiB within the navigation allowance |
-| JavaScript heap | 12 MiB per page |
+| JavaScript heap | 128 MiB per page, allocated on demand |
 | JavaScript stack | 512 KiB per page |
-| Host operation | 120 ms cooperative deadline |
+| Interactive host operation | 1 second cooperative deadline, yielding to the UI every 8 ms |
 
-Productive startup scripts can continue in bounded slices while the UI processes
+Batch tests retain a 120 ms operation deadline. Productive startup scripts can continue in bounded slices while the UI processes
 messages. There are additional limits on DOM size, resources, modules, timers and
 queued work. See `src/document.h`, `src/script.cpp`, `src/loader.cpp` and
 `src/loader.h` for the enforced values. Increasing one limit may move a failure
@@ -68,14 +71,16 @@ One 20-second idle comparison fell from 88.6% to 4.4% of one CPU core; this does
 not establish idle behavior on other pages.
 These are individual observations, not a supported-sites list.
 
-The requested original YouTube and Reddit homepages fully working below
-50,000,000 bytes of peak process working set remain unverified and unmet.
-YouTube's required script and stylesheet exceed the shipping per-response limits.
-A diagnostic offline homepage replay that admitted the saved scripts reached
-99,889,152 bytes before all resources were available. Reddit displayed its
-server-rendered feed, but four embedded data-URL modules were unavailable; the
-latest Release loading-and-scrolling run peaked at 56,184,832 bytes. A partial
-page below the ceiling is not a successful result. See the [measurements](verification.md).
+The January 1 compatibility work prioritizes working sites over the previous
+50 MB target. A disposable-profile diagnostic accepted YouTube consent, completed
+its consent-upgrade POST and reloaded without asking again (149.88 MB peak working
+set). Gemini reached its editor after consent and reload (168.59 MB peak), after
+fixes to DOM name reflection, stylesheet indexing and Selection. Its layout and
+icon fonts still render incorrectly; typing and AI responses are not verified.
+The user confirmed that YouTube search works, while the front page and opening
+videos still do not work. Twitch's feed and playback remain unverified; startup
+still fails on missing Path2D/canvas support. These results do not establish
+full-site compatibility. See the [measurements](verification.md).
 
 Memory reports should name the page, build configuration, sample interval and
 counter. Process working set, private working set and private committed memory
@@ -84,9 +89,9 @@ does not establish loading time, correctness or browser compatibility.
 
 ## Priorities
 
-- Reduce the compilation and retained memory of the original YouTube homepage
-  workload before admitting its larger resources. Continue Reddit module-loader
-  compatibility with bounded data URLs and properly enforced cross-origin rules.
+- Continue YouTube, Twitch and Gemini compatibility through actual interaction,
+  correct layout and working media or chat. Keep measuring memory alongside
+  admitted resources and runtime failures.
 - Improve site compatibility with small failing page fixtures, especially forms,
   fetch, cookies, modules and layout. Record which resource or API caused a failure.
 - Design an actual renderer sandbox and process boundary before claiming

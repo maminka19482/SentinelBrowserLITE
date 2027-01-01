@@ -1013,10 +1013,6 @@ Object.defineProperties(N.prototype, {
     get: function () { var v = this._attrs.id; return v == null ? '' : String(v); },
     set: function (v) { this.setAttribute('id', v); }
   },
-  name: {
-    get: function () { return this.getAttribute('name') || ''; },
-    set: function (v) { this.setAttribute('name', String(v)); }
-  },
   title: {
     get: function () { return this.getAttribute('title') || ''; },
     set: function (v) { this.setAttribute('title', String(v)); }
@@ -1825,10 +1821,12 @@ function serializeDescriptors(list) {
     return d._kind === 'nested-declarations' && i + 1 < list.length && !text.endsWith(';') ? text + ';' : text;
   }).join(' ');
 }
-function descriptorFromText(text, topLevel, context, inspection) {
+)JS"
+R"JS(function descriptorFromText(text, topLevel, context, inspection) {
   if (!inspection && text.length > 1024) return null;
   var raw = B.cssList(text, topLevel, context, !!inspection), out = [];
   if (!raw) return null;
+  if (inspection && raw.length) B.progress();
   for (var i = 0; i < raw.length; i += 3) {
     if (inspection && --inspection.left < 0) return null;
     var kind = raw[i], head = raw[i + 1], body = raw[i + 2];
@@ -2099,6 +2097,11 @@ R"JS(    else if (c === '"' || c === "'") quote = c;
 R"JS(
 /* ---------- attributes ---------- */
 const dataset = lazyAPI('datasetAPI', load => load(SBL,setPlainAttribute,removePlainAttribute), ['DOMStringMap']);
+Object.defineProperty(HTMLElement.prototype,'name',{
+  configurable:true,enumerable:true,
+  get() { return this.getAttribute('name') || ''; },
+  set(value) { this.setAttribute('name',String(value)); }
+});
 Object.defineProperty(Element.prototype,'dataset',{
   configurable:true, enumerable:true, get() { return dataset().get(this); }
 });
@@ -3022,6 +3025,7 @@ let networkTypes, formTypes;
 const network = lazyAPI('fetchAPI', load => networkTypes = load(B,splitUrl,() => state,baseURL,signalState,onAbort,
   AbortSignal,() => formTypes,forms),
   ['URL','URLSearchParams','TextEncoder','TextDecoder','DecompressionStream','Blob','Headers','Request','Response','fetch']);
+lazyAPI('intlAPI', load => load(B), ['Intl']);
 const submitForm = B.submitForm;
 delete B.submitForm;
 const forms = lazyAPI('formsAPI',load => formTypes = load(B,network(),HTMLFormElement,formFields,formOwner,
@@ -3035,7 +3039,8 @@ const messaging = lazyAPI('messagingAPI', load => load(g,Event,EventTarget,dispa
   () => state,network,() => networkTypes,DOMRect,DOMRectReadOnly),
   ['MessageChannel','MessagePort','MessageEvent','structuredClone','postMessage']);
 
-/* ---------- host entry points ---------- */
+)JS"
+R"JS(/* ---------- host entry points ---------- */
 B.resize = function (width, height, dpi) {
   if (doc?.activeViewTransition && (width !== viewWidth || height !== viewHeight)) doc.activeViewTransition.skipTransition();
   if (viewWidth === width && viewHeight === height && viewDpi === dpi) return;

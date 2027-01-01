@@ -55,10 +55,30 @@ View take(View& s, wchar_t separator) {
 bool printable(View s) {
     return std::all_of(s.begin(), s.end(), [](wchar_t c) { return c >= 32 && c < 127; });
 }
+bool ip_host(View host) {
+    return host.starts_with(L'[') || host.find_first_not_of(L"0123456789.") == host.npos;
+}
+bool domain_matches(View host, View domain) {
+    if (host == domain) return true;
+    if (ip_host(host) || ip_host(domain)) return false;
+    return host.size() > domain.size() && host.ends_with(domain) && host[host.size()-domain.size()-1] == L'.';
+}
+bool public_suffix(View domain) {
+    static constexpr std::string_view rules[] = {
+#include "public_suffix.inc"
+    };
+    std::string key;
+    key.reserve(domain.size());
+    for (auto c : domain) key.push_back(static_cast<char>(c));
+    const auto has = [&](const std::string& rule) { return std::binary_search(std::begin(rules),std::end(rules),rule); };
+    if (has("!" + key)) return false;
+    const auto dot = key.find('.');
+    return dot == key.npos || has(key) || has("*" + key.substr(dot));
+}
 struct Cookie {
     Text name, value, path;
     int64_t expires = 0; // zero is session only
-    bool http_only = false, secure = false, strict = false;
+    bool http_only = false, secure = false, strict = false, host_only = true;
 
     bool valid() const {
         if (name.empty() || !path.starts_with(L'/') || !printable(path) ||
@@ -93,11 +113,12 @@ template<class Map> struct PendingChange {
     }
 };
 
-std::optional<Cookie> parse_cookie(const WebAddress& address, View line, bool http, int64_t time) {
+std::optional<Cookie> parse_cookie(const WebAddress& address, View line, bool http, int64_t time, Text& scope) {
     if (line.size() > cookie_limit || !printable(line)) return {};
     auto pair = take(line, L';');
     if (pair.find(L'=') == pair.npos) return {};
     Cookie c;
+    scope = address.host;
     c.name = take(pair, L'=');
     c.value = pair;
     c.path = address.path.substr(0, address.path.rfind(L'/'));
@@ -112,7 +133,18 @@ std::optional<Cookie> parse_cookie(const WebAddress& address, View line, bool ht
         else if (attr == L"domain") {
             domain = true;
             if (v.starts_with(L'.')) v.remove_prefix(1);
-            if (lower(v) != address.host) return {};
+            const auto candidate = lower(v);
+            if (candidate.empty() || candidate.ends_with(L'.') || !domain_matches(address.host,candidate)) return {};
+            const auto parsed = web_address(L"https://" + candidate + L"/");
+            if (!parsed || parsed->host != candidate) return {};
+            if (ip_host(candidate) || public_suffix(candidate)) {
+                if (candidate != address.host) return {};
+                scope = address.host;
+                c.host_only = true;
+            } else {
+                scope = candidate;
+                c.host_only = false;
+            }
         } else if (attr == L"path") {
             root = v == L"/";
             if (v.starts_with(L'/')) c.path = v;
@@ -149,7 +181,7 @@ std::optional<Cookie> parse_cookie(const WebAddress& address, View line, bool ht
 
 // Length-prefixed UTF-16 keeps embedded NULs and unpaired JS surrogates intact.
 struct Writer {
-    std::string bytes = "SBL1";
+    std::string bytes = "SBL2";
     void number(uint32_t n) { bytes.append(reinterpret_cast<const char*>(&n),sizeof(n)); }
     void text(View s) {
         number(static_cast<uint32_t>(s.size()));
@@ -176,6 +208,12 @@ struct Reader {
         auto key = text(300);
         auto address = web_address(key);
         if (!address || address->origin != key) throw Invalid{};
+        return key;
+    }
+    Text domain() {
+        auto key = text(300);
+        auto address = web_address(L"https://" + key + L"/");
+        if (!address || address->host != key) throw Invalid{};
         return key;
     }
 };
@@ -231,12 +269,13 @@ struct SiteData::Impl {
         if (!CryptUnprotectData(&encrypted,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&plain) ||
             plain.cbData > file_limit) return false;
         Reader r{{reinterpret_cast<char*>(plain.pbData),plain.cbData}};
-        if (!r.bytes.starts_with("SBL1")) return false;
+        const bool legacy = r.bytes.starts_with("SBL1");
+        if (!legacy && !r.bytes.starts_with("SBL2")) return false;
         r.bytes.remove_prefix(4);
         try {
             while (!r.bytes.empty()) {
                 auto tag = r.number();
-                auto origin = r.origin();
+                auto origin = tag == 3 && !legacy ? r.domain() : r.origin();
                 auto count = r.number();
                 if (tag == 1 && count && count <= item_limit && local.size() < site_limit && !local.contains(origin)) {
                     auto& area = local[origin];
@@ -245,15 +284,22 @@ struct SiteData::Impl {
                         area.emplace_back(std::move(key),r.text(area_limit));
                     }
                     if (units(area) > area_limit) throw Reader::Invalid{};
-                } else if (tag == 2 && count && count <= cookies_per_site && jars.size() < site_limit && !jars.contains(origin)) {
+                } else if (((tag == 2 && legacy) || (tag == 3 && !legacy)) && count && count <= cookies_per_site && jars.size() < site_limit) {
+                    const bool secure_origin = origin.starts_with(L"https://");
+                    if (legacy) origin = web_address(origin)->host;
+                    else if (jars.contains(origin)) throw Reader::Invalid{};
                     auto& jar = jars[origin];
                     while (count--) {
                         Cookie c{r.text(cookie_limit),r.text(cookie_limit),r.text(8192)};
                         c.expires = r.number();
                         auto flags = r.number();
                         c.http_only = flags & 1; c.secure = (flags & 2) != 0; c.strict = (flags & 4) != 0;
-                        if (!c.valid() || !c.expires || flags > 7 || (c.secure && !origin.starts_with(L"https://"))) throw Reader::Invalid{};
-                        jar.push_back(std::move(c));
+                        c.host_only = legacy || (flags & 8) != 0;
+                        if (!c.valid() || !c.expires || flags > (legacy ? 7u : 15u) ||
+                            (legacy && c.secure && !secure_origin) || (!c.host_only && public_suffix(origin))) throw Reader::Invalid{};
+                        const auto old = std::find_if(jar.begin(),jar.end(),[&](auto& x) { return x.name == c.name && x.path == c.path; });
+                        if (old != jar.end()) *old = std::move(c);
+                        else if (jar.size() < cookies_per_site) jar.push_back(std::move(c));
                     }
                 } else throw Reader::Invalid{};
             }
@@ -279,10 +325,11 @@ struct SiteData::Impl {
             if (interrupted()) return false;
             auto count = std::count_if(jar.begin(),jar.end(),[](auto& c) { return c.expires != 0; });
             if (!count) continue;
-            w.number(2); w.text(origin); w.number(static_cast<uint32_t>(count));
+            w.number(3); w.text(origin); w.number(static_cast<uint32_t>(count));
             for (auto& c : jar) if (c.expires) {
                 w.text(c.name); w.text(c.value); w.text(c.path);
-                w.number(static_cast<uint32_t>(c.expires)); w.number(static_cast<unsigned>(c.http_only) | (c.secure << 1) | (c.strict << 2));
+                w.number(static_cast<uint32_t>(c.expires));
+                w.number(static_cast<unsigned>(c.http_only) | (c.secure << 1) | (c.strict << 2) | (c.host_only << 3));
             }
         }
         if (w.bytes.size() > file_limit || interrupted()) return false;
@@ -318,9 +365,17 @@ bool SiteData::clear(View url) {
     if (!addr) return false;
     std::lock_guard lock(impl_->mutex);
     PendingChange area(impl_->local,addr->origin);
-    PendingChange jar(impl_->jars,addr->origin);
+    using Change = PendingChange<decltype(impl_->jars)>;
+    std::vector<std::unique_ptr<Change>> changes;
+    for (auto& [scope,jar] : impl_->jars) {
+        if (!domain_matches(addr->host,scope)) continue;
+        auto next = jar;
+        std::erase_if(next,[&](auto& c) { return !c.host_only || scope == addr->host; });
+        if (next.size() != jar.size()) changes.push_back(std::make_unique<Change>(impl_->jars,scope,std::move(next)));
+    }
     if (!impl_->save()) return false;
-    area.committed = jar.committed = true;
+    area.committed = true;
+    for (auto& change : changes) change->committed = true;
     for (auto& weak : impl_->sessions) if (auto s = weak.lock()) s->areas.erase(addr->origin);
     return true;
 }
@@ -328,14 +383,15 @@ Text SiteData::cookies(View url, bool http, bool cross_site) {
     auto addr = web_address(url);
     if (!addr) return {};
     std::lock_guard lock(impl_->mutex);
-    auto it = impl_->jars.find(addr->origin);
-    if (it == impl_->jars.end()) return {};
     const auto time = now();
     std::vector<const Cookie*> matches;
-    for (auto& c : it->second) {
-        if ((c.http_only && !http) || (c.secure && !addr->secure) || (c.strict && cross_site) ||
-            (c.expires && c.expires <= time) || !c.matches(addr->path)) continue;
-        matches.push_back(&c);
+    for (auto& [scope,jar] : impl_->jars) {
+        if (!domain_matches(addr->host,scope)) continue;
+        for (auto& c : jar) {
+            if ((c.host_only && scope != addr->host) || (c.http_only && !http) || (c.secure && !addr->secure) ||
+                (c.strict && cross_site) || (c.expires && c.expires <= time) || !c.matches(addr->path)) continue;
+            matches.push_back(&c);
+        }
     }
     std::stable_sort(matches.begin(),matches.end(),[](auto* a,auto* b) { return a->path.size() > b->path.size(); });
     Text result;
@@ -361,14 +417,27 @@ void SiteData::set_cookies(View url, const std::vector<Text>& lines, bool http, 
     auto time = now();
     impl_->prune(time);
     auto& jars = impl_->jars;
-    auto found = jars.find(addr->origin);
-    if (found == jars.end() && jars.size() >= site_limit) return;
-    Jar next = found == jars.end() ? Jar{} : found->second;
+    std::map<Text,Jar> next_jars;
     bool persist = false, changed = false;
     for (auto& line : lines) {
         if (interrupted()) return;
-        auto c = parse_cookie(*addr,line,http,time);
+        Text scope;
+        auto c = parse_cookie(*addr,line,http,time,scope);
         if (!c) continue;
+        // An insecure response cannot shadow a Secure cookie, including
+        // one on a parent domain or a more specific request path.
+        if (!addr->secure) {
+            bool shadows_secure = false;
+            for (auto& [domain,jar] : jars) {
+                if (!domain_matches(domain,scope) && !domain_matches(scope,domain)) continue;
+                for (auto& existing : jar)
+                    if (existing.secure && existing.name == c->name && existing.matches(c->path)) shadows_secure = true;
+            }
+            if (shadows_secure) continue;
+        }
+        auto [entry,added] = next_jars.try_emplace(scope);
+        if (added) if (auto found = jars.find(scope); found != jars.end()) entry->second = found->second;
+        auto& next = entry->second;
         auto old = std::find_if(next.begin(),next.end(),[&](auto& x) { return x.name == c->name && x.path == c->path; });
         if (old != next.end() && old->http_only && !http) continue;
         const bool was_persistent = old != next.end() && old->expires;
@@ -384,9 +453,12 @@ void SiteData::set_cookies(View url, const std::vector<Text>& lines, bool http, 
         persist |= was_persistent || persistent;
     }
     if (!changed || interrupted()) return;
-    PendingChange change(jars,addr->origin,std::move(next));
-    if (impl_->cookie_units() > total_limit / 4 || interrupted()) return;
-    change.committed = !persist || impl_->save(stop,deadline);
+    using Change = PendingChange<decltype(impl_->jars)>;
+    std::vector<std::unique_ptr<Change>> changes;
+    for (auto& [scope,next] : next_jars) changes.push_back(std::make_unique<Change>(jars,scope,std::move(next)));
+    if (jars.size() > site_limit || impl_->cookie_units() > total_limit / 4 || interrupted()) return;
+    const bool commit = !persist || impl_->save(stop,deadline);
+    for (auto& change : changes) change->committed = commit;
 }
 std::vector<Text> SiteData::keys(const StorageSession& session, const Text& origin) {
     std::lock_guard lock(impl_->mutex);

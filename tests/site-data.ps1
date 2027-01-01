@@ -23,6 +23,7 @@ $proc = $first = $second = $null
 try {
     $first = Start-TestSite
     $second = Start-TestSite
+    $second.Url = $second.Url.Replace('127.0.0.1','localhost')
     $a = $first.Url
     $b = $second.Url
     $port = $first.Listener.LocalEndpoint.Port

@@ -120,7 +120,7 @@ void inert_content() {
     CHECK(d.dom_sources[0].owned == markup && d.dom_sources[1].owned == "{\"v\":42}" && d.dom_sources[2].owned == "[]");
     const auto only = sbl::parse_document("<template>" + markup + "</template><script type='application/json'>[]</script>");
     CHECK(only.resources.empty() && only.nodes.empty() && only.dom_sources.empty());
-    const auto large = sbl::parse_document("<script type=application/json>" + std::string(sbl::script_source_limit+1,'x') +
+    const auto large = sbl::parse_document("<script type=application/json>" + std::string(sbl::inline_script_limit+1,'x') +
         "</script><script>0</script><p>ok</p>");
     CHECK(large.dom_sources.empty() && !has(large.nodes,"application/json") && has(large.nodes,"ok"));
     CHECK(sbl::parse_dom_html(std::string(sbl::markup_limit+1,'x'),"div",0).empty());
@@ -313,7 +313,7 @@ void over_limit() {
     CHECK(has(large.markup,"Story") && large.nodes.size() < 1024);
     CHECK(large.resources.size() == 1 && large.resources.front().value == "start()");
     auto inert = sbl::parse_document(many + "<script> \n </script><script src=''></script><script>" +
-                                     std::string(sbl::script_source_limit + 1, 'x') + "</script>");
+                                     std::string(sbl::inline_script_limit + 1, 'x') + "</script>");
     CHECK(inert.resources.size() == sbl::max_resources && inert.nodes.empty());
     std::string links;
     for (int i = 0; i < 200; ++i) links += "<link rel=stylesheet href='s.css'>";

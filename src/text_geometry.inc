@@ -180,5 +180,131 @@ Document.prototype.caretPositionFromPoint = function(x, y) {
   }
   return Object.freeze(Object.assign(Object.create(CaretPosition.prototype), {offsetNode, offset}));
 };
-Object.assign(g, {Range, CaretPosition});
+)JS"
+R"JS(// A browsing document owns one selection and retains the actual Range, so
+// later boundary changes remain visible to editors that hold the range.
+const selections = new WeakMap(), selectionStates = new WeakMap(), selectionKey = {};
+function selectionState(selection) {
+  const state = selectionStates.get(selection);
+  if (!state) throw new TypeError('Illegal invocation');
+  return state;
+}
+function selectionChanged(state) {
+  if (state.queued) return;
+  state.queued = true;
+  g.setTimeout(() => {
+    state.queued = false;
+    dispatch(state.document,new Ev('selectionchange'));
+  },0);
+}
+function setSelectionRange(state, range, backward = false) {
+  state.range = range;
+  state.backward = backward;
+  selectionChanged(state);
+}
+class Selection {
+  constructor(key, document) {
+    if (key !== selectionKey) throw new TypeError('Illegal constructor');
+    selectionStates.set(this,{document,range:null,backward:false,queued:false});
+  }
+  get [Symbol.toStringTag]() { return 'Selection'; }
+  get rangeCount() { return selectionState(this).range ? 1 : 0; }
+  get anchorNode() { const s = selectionState(this); return s.range ? s.backward ? s.range.endContainer : s.range.startContainer : null; }
+  get anchorOffset() { const s = selectionState(this); return s.range ? s.backward ? s.range.endOffset : s.range.startOffset : 0; }
+  get focusNode() { const s = selectionState(this); return s.range ? s.backward ? s.range.startContainer : s.range.endContainer : null; }
+  get focusOffset() { const s = selectionState(this); return s.range ? s.backward ? s.range.startOffset : s.range.endOffset : 0; }
+  get isCollapsed() { return selectionState(this).range?.collapsed ?? true; }
+  get type() { return !this.rangeCount ? 'None' : this.isCollapsed ? 'Caret' : 'Range'; }
+  get direction() { return !this.rangeCount || this.isCollapsed ? 'none' : selectionState(this).backward ? 'backward' : 'forward'; }
+  getRangeAt(index) {
+    if (!arguments.length) throw new TypeError('Missing index');
+    const range = selectionState(this).range;
+    if (!range || (index >>> 0) !== 0) throw new DOMException('No range at this index','IndexSizeError');
+    return range;
+  }
+  addRange(range) {
+    const state = selectionState(this);
+    if (!(range instanceof Range)) throw new TypeError('Expected a Range');
+    if (state.range || commonAncestor(range.startContainer,state.document) !== state.document ||
+        commonAncestor(range.endContainer,state.document) !== state.document) return;
+    setSelectionRange(state,range);
+  }
+  removeRange(range) {
+    const state = selectionState(this);
+    if (!(range instanceof Range)) throw new TypeError('Expected a Range');
+    if (state.range !== range) throw new DOMException('Range is not selected','NotFoundError');
+    this.removeAllRanges();
+  }
+  removeAllRanges() {
+    const state = selectionState(this);
+    if (state.range) setSelectionRange(state,null);
+  }
+  empty() { this.removeAllRanges(); }
+  collapse(node, offset = 0) {
+    const state = selectionState(this);
+    if (node === null) { this.removeAllRanges(); return; }
+    offset = offset >>> 0;
+    validateBoundary(node,offset);
+    if (commonAncestor(node,state.document) !== state.document) return;
+    const range = state.document.createRange();
+    range.setStart(node,offset); range.collapse(true);
+    setSelectionRange(state,range);
+  }
+  setPosition(node, offset = 0) { this.collapse(node,offset); }
+  collapseToStart() {
+    const range = selectionState(this).range;
+    if (!range) throw new DOMException('Selection is empty','InvalidStateError');
+    this.collapse(range.startContainer,range.startOffset);
+  }
+  collapseToEnd() {
+    const range = selectionState(this).range;
+    if (!range) throw new DOMException('Selection is empty','InvalidStateError');
+    this.collapse(range.endContainer,range.endOffset);
+  }
+  setBaseAndExtent(anchor, anchorOffset, focus, focusOffset) {
+    const state = selectionState(this);
+    anchorOffset = anchorOffset >>> 0; focusOffset = focusOffset >>> 0;
+    validateBoundary(anchor,anchorOffset); validateBoundary(focus,focusOffset);
+    if (commonAncestor(anchor,state.document) !== state.document || commonAncestor(focus,state.document) !== state.document) return;
+    const backward = compareBoundary(anchor,anchorOffset,focus,focusOffset) > 0;
+    const range = state.document.createRange();
+    range.setStart(backward ? focus : anchor,backward ? focusOffset : anchorOffset);
+    range.setEnd(backward ? anchor : focus,backward ? anchorOffset : focusOffset);
+    setSelectionRange(state,range,backward);
+  }
+  extend(node, offset = 0) {
+    if (!this.rangeCount) throw new DOMException('Selection is empty','InvalidStateError');
+    this.setBaseAndExtent(this.anchorNode,this.anchorOffset,node,offset);
+  }
+  selectAllChildren(node) {
+    const state = selectionState(this);
+    validateBoundary(node,0);
+    if (commonAncestor(node,state.document) !== state.document) return;
+    const range = state.document.createRange();
+    range.selectNodeContents(node);
+    setSelectionRange(state,range);
+  }
+  containsNode(node, partial = false) {
+    const range = selectionState(this).range;
+    if (!(node instanceof Node)) throw new TypeError('Expected a Node');
+    if (!range || commonAncestor(node,selectionState(this).document) !== selectionState(this).document) return false;
+    const start = node instanceof CharacterData ? node : node._parent;
+    if (!start) return false;
+    const from = node instanceof CharacterData ? 0 : childIndex(node), to = node instanceof CharacterData ? node.length : from + 1;
+    const a = compareBoundary(range.startContainer,range.startOffset,start,from);
+    const b = compareBoundary(range.endContainer,range.endOffset,start,to);
+    return partial ? compareBoundary(range.startContainer,range.startOffset,start,to) < 0 &&
+      compareBoundary(range.endContainer,range.endOffset,start,from) > 0 : a <= 0 && b >= 0;
+  }
+  toString() { return selectionState(this).range?.toString() || ''; }
+}
+Document.prototype.getSelection = function() {
+  if (!(this instanceof Document)) throw new TypeError('Illegal invocation');
+  if (this !== doc) return null;
+  let selection = selections.get(this);
+  if (!selection) { selection = new Selection(selectionKey,this); selections.set(this,selection); }
+  return selection;
+};
+g.getSelection = win.getSelection = () => doc.getSelection();
+Object.assign(g, {Range, CaretPosition, Selection});
 )JS"

@@ -139,7 +139,7 @@ R"JS(
       if (this.#state >= 3) invalid();
       this.#mime = String(type);
     }
-    send() {
+    send(body = null) {
       if (this.#state !== 1 || this.#active) invalid();
       const op = {id:++this.#generation,controller:new AbortController(),start:performance.now()};
       this.#arm(op);
@@ -147,7 +147,8 @@ R"JS(
       dispatch(this,new ProgressEvent('loadstart'));
       if (this.#active !== op) return;
       // Use the same transport, cancellation token and policy as fetch().
-      web.fetch(this.#url,{method:this.#method,headers:this.#headers,signal:op.controller.signal})
+      web.fetch(this.#url,{method:this.#method,headers:this.#headers,signal:op.controller.signal,
+        body:this.#method === 'GET' || this.#method === 'HEAD' ? null : body})
         .then(reply => this.#queue(op,reply),() => this.#queue(op,null));
     }
     #queue(op,reply) {

@@ -3,6 +3,7 @@ R"JS(
    index per document and avoid parsing sheets or styles on ordinary pages. */
 (function () {
   let index, mayAnimate = false, mayTransition = false, hasTransitions = false, hasViewStyles = false;
+  let parsedSheets = new WeakMap();
   const motionName = /^(?:animation|transition|(?:scroll|view)-timeline|timeline-scope|scroll-behavior)(?:-|$)/;
   B.isMotionName = name => motionName.test(name);
   const motionText = /(?:^|[^\w-])(?:animation|transition|(?:scroll|view)-timeline|timeline-scope|scroll-behavior)(?:-[a-z-]+)?\s*:/i;
@@ -13,6 +14,7 @@ R"JS(
   B.resetMotionSheets = function() {
     mayAnimate = mayTransition = hasTransitions = hasViewStyles = B.inlineViewNames = B.hasKeyframes = false;
     index = null;
+    parsedSheets = new WeakMap();
   };
   B.noteInlineViewName = function(text) { if (!B.inlineViewNames && viewName.test(text)) B.inlineViewNames = true; };
   B.motionSheetChanged = function(text) {
@@ -98,7 +100,12 @@ R"JS(
     function sheet(s, text) {
       if (!s || s.disabled || (s.media.length && !matchMedia(s.media.mediaText).matches) || !text ||
           (!all && !motionSheet(text))) return;
-      const rules = descriptorFromText(text,true,undefined,{left:512});
+      let cached = parsedSheets.get(s);
+      if (!cached || cached.text !== text) {
+        cached = {text, rules:descriptorFromText(text,true,undefined,{left:512})};
+        parsedSheets.set(s,cached);
+      }
+      const rules = cached.rules;
       if (rules) visit(rules,s);
     }
     if (doc) walk(doc, node => {

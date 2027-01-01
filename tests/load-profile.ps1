@@ -14,6 +14,7 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class ProfileView {
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr w);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr w,int command);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr w,out System.Drawing.Rectangle rect);
@@ -29,6 +30,8 @@ public static class ProfileView {
     }
 }
 '@ -ReferencedAssemblies System.Drawing.Primitives
+# Use physical pixels consistently for window sizing, captures and posted pointer coordinates.
+[void][ProfileView]::SetThreadDpiAwarenessContext([IntPtr](-4))
 
 function Measure-Browser([string]$stage) {
     $proc.Refresh()
@@ -98,6 +101,17 @@ function Invoke-ProfileStep([string]$step) {
         }
         '^enter$' { Send-Key $page 13; break }
         '^back$' { Send-Command 104; break }
+        '^reload$' { Send-Command 106; break }
+        '^zoom (\d+)$' {
+            $percent = [int]$Matches[1]
+            if ($percent -lt 30 -or $percent -gt 200 -or $percent % 10) { throw 'Zoom must be 30-200 in tens' }
+            Send-Command 120
+            for ($i=0; $i -lt [math]::Abs($percent - 100) / 10; ++$i) {
+                Send-Command $(if ($percent -lt 100) { 119 } else { 118 })
+            }
+            Start-Sleep -Milliseconds 1000
+            break
+        }
         '^down$' { [ProfileView]::Send($page,0x115,3,0); break }
         '^bottom$' { [ProfileView]::Send($page,0x115,7,0); break }
         '^top$' { [ProfileView]::Send($page,0x115,6,0); break }

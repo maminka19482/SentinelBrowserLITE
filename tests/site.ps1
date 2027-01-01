@@ -60,6 +60,10 @@ function Start-TestSite {
                             (($cookie -split '; ' | Sort-Object) -join ',' -ceq 'a=1,b=2')) { '{"ok":true}' } else { '{}' }
                     }
                     '/api/head' { if ($req.StartsWith('HEAD ')) { 'head' } else { 'wrong' } }
+                    '/post-api' {
+                        $type='application/json'
+                        if ($req.StartsWith('POST ') -and $body -ceq 'q=two+words') { '{"ok":true}' } else { '{"ok":false}' }
+                    }
                     { $_ -in '/api/manual','/api/deny' } { $status='302 Found'; $extra="Location: /never`r`n"; '' }
                     '/api/held' { [void]$release.Wait(10000); 'late' }
                     { $_ -match '^/inserted-scripts\?port=\d+$' } {
@@ -79,6 +83,27 @@ order.push('classic'); child = import('./value.js');
                         "import {number} from '/pkg/value.js'; export {number}; ++hits; order.push('module');"
                     }
                     '/element-missing.js' { $status='404 Not Found'; $type='text/javascript'; 'window.partial=true;' }
+                    { $_ -match '^/module-cors\?port=\d+$' } {
+                        $port = $url.Split('=')[-1]
+                        @"
+<title>Loading CORS modules</title><script>window.onerror=()=>document.title='FAILED: CORS module'</script>
+<script type=module>
+import {n} from 'http://127.0.0.1:$port/cors/main.js';
+const data=await import('http://127.0.0.1:$port/cors/data.json',{with:{type:'json'}});
+document.title='CORS modules '+(n+data.default.n);
+</script>
+"@
+                    }
+                    '/cors/main.js' {
+                        $type='text/javascript'; $extra="Access-Control-Allow-Origin: *`r`n"
+                        "export {n} from './value.js';"
+                    }
+                    '/cors/value.js' {
+                        $type='text/javascript'; $extra="Access-Control-Allow-Origin: *`r`n"; 'export const n=40;'
+                    }
+                    '/cors/data.json' {
+                        $type='application/json'; $extra="Access-Control-Allow-Origin: *`r`n"; '{"n":2}'
+                    }
                     '/modules' { @'
 <title>Waiting for modules</title><base href="/app/">
 <script type="module" src="go.js"></script><script type="module" src="/app/lib/../go.js#again"></script>
@@ -249,7 +274,7 @@ window.onload=()=>document.title='Pair '+errors+' '+(window.partial || false)+' 
                     { $_ -match '^/transfer-\d+\.js$' } {
                         $type='text/javascript'
                         $n=[int]$url.Split('-')[1].Split('.')[0]
-                        $next=if ($n -lt 13) { "import '/transfer-$($n+1).js';" } else { '' }
+                        $next=if ($n -lt 65) { "import '/transfer-$($n+1).js';" } else { '' }
                         ($next+"document.title='Overflow';").PadRight(1MB)
                     }
                     '/module-cap' {
@@ -644,7 +669,7 @@ setTimeout(() => { picture.src = 'story.bmp'; }, 250);
                     '/outbound' { $status='302 Found'; $extra="Location: http://localhost:$($server.LocalEndpoint.Port)/foreign`r`n"; '' }
                     { $_ -in '/foreign','/foreign?direct' } { '<title>GET destination reachable</title>' }
                     '/large-script' { '<title>Intact</title><script src="/too-large.js"></script><script>if(!window.partial)document.title="Size enforced"</script>' }
-                    '/too-large.js' { $type='text/javascript'; 'window.partial=true;//' + ('a' * 1100000) }
+                    '/too-large.js' { $type='text/javascript'; 'window.partial=true;//' + ('a' * (16MB + 1)) }
                     '/popup' { '<title>Popup page</title><button onclick="window.close()">Close popup</button>' }
                     '/slow'  { Start-Sleep -Milliseconds 350; '<title>Pending</title><script>setTimeout(()=>document.title="Late callback",1300)</script>' }
                     '/empty' { '<title>Empty document</title><script>void 0</script>' }

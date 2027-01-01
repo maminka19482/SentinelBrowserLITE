@@ -36,6 +36,24 @@ Job module_job(const Tab& tab, Kind kind, const ModuleKey& target, unsigned inde
     return job;
 }
 
+const wchar_t* resource_notice(const Result& result) {
+    switch (result.job.kind) {
+    case Kind::Code: case Kind::DynamicCode:
+        // Empty successful scripts are accepted, while MIME/status/size failures are not.
+        if (!result.script_accepted) return L"A script could not be loaded. This page may not work.";
+        break;
+    case Kind::Module: case Kind::DynamicModule:
+        if (!result.imports) return L"A script could not be loaded. This page may not work.";
+        break;
+    case Kind::Style: case Kind::ImportedStyle:
+        if (result.reply.status < 200 || result.reply.status >= 300 || !result.reply.error.empty())
+            return L"A stylesheet could not be loaded. This page may look incomplete.";
+        break;
+    default: break;
+    }
+    return nullptr;
+}
+
 void receive_module(Tab& tab, Result& result) {
     auto& page=*tab.web;
     // A slot covers at most two sibling imports. Reuse it after the first
@@ -282,6 +300,14 @@ void Browser::received(Result result) {
         queue_resources(t);
     } else if (t.web) {
         auto& page=*t.web;
+        // Keep the document usable and leave a more specific existing notice intact.
+        // Set this before script callbacks, which may replace it with an interruption notice.
+        if (t.notice.empty()) {
+            if (const auto* notice=resource_notice(result)) {
+                t.notice=notice;
+                refresh(t,true);
+            }
+        }
         if (page.script && page.script->starting() && (job.kind==Kind::Fetch || job.kind==Kind::DynamicCode ||
             job.kind==Kind::DynamicModule || job.kind==Kind::DynamicInlineModule)) {
             // A callback cannot re-enter a paused JS stack. Keep the body in

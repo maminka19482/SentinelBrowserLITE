@@ -23,7 +23,7 @@ std::size_t limit(Kind kind) {
     case Kind::Video: return video_limit;
     case Kind::Module: case Kind::DynamicModule: return module_limit;
     case Kind::Code: case Kind::DynamicCode: return script_source_limit;
-    case Kind::Style: case Kind::ImportedStyle: return 1024 * 1024;
+    case Kind::Style: case Kind::ImportedStyle: return stylesheet_limit;
     case Kind::Frame: return 512 * 1024;
     default: return 1024 * 1024;
     }
@@ -164,7 +164,7 @@ void Loader::execute(Result& result) {
         if (job.origin.starts_with(L"https://") && !url.starts_with(L"https://")) return false;
         if ((job.kind == Kind::Image || job.kind == Kind::Style || job.kind == Kind::ImportedStyle) &&
             !same_web_origin(job.origin, url)) result.cross_origin = true;
-        if ((job.kind == Kind::Fetch || module) && !same_web_origin(job.origin, url)) return false;
+        if (job.kind == Kind::Fetch && !same_web_origin(job.origin, url)) return false;
         std::lock_guard lock(policy_);
         return !sites_.blocks(site, url);
     };
@@ -191,9 +191,12 @@ void Loader::execute(Result& result) {
             "fetch_module" : job.kind == Kind::Image ? "fetch_image" : classic ? "fetch_script" :
             job.kind == Kind::Fetch ? "fetch_api" : job.kind == Kind::Frame ? "fetch_frame" : "fetch_style");
         auto download = [&](std::stop_token token) {
-            return request(job.url, limit(job.kind), token, permit, job.post, &load.remaining, job.head_only,
+            FetchOptions module_options;
+            module_options.cors = true;
+            const auto& body = job.kind == Kind::Fetch ? job.fetch.body : job.post;
+            return request(job.url, limit(job.kind), token, permit, body ? std::optional<std::string_view>(*body) : std::nullopt, &load.remaining, job.head_only,
                            {data_.get(), job.origin, job.kind == Kind::Page},
-                           job.kind == Kind::Fetch ? &job.fetch : nullptr,
+                           module ? &module_options : job.kind == Kind::Fetch ? &job.fetch : nullptr,
                            job.kind == Kind::Fetch ? &result.metadata : nullptr);
         };
         if (job.cancel.stop_possible()) {
@@ -240,7 +243,10 @@ void Loader::execute(Result& result) {
         else result.script_accepted = true;
         return;
     } else if (job.kind == Kind::Style || job.kind == Kind::ImportedStyle) {
-        if (!type.empty() && type != L"text/css") reply.body.clear();
+        if (!type.empty() && type != L"text/css") {
+            reply.body.clear();
+            reply.error = L"The response is not a stylesheet.";
+        }
         return;
     } else if (job.kind == Kind::Image) {
         // Reserve decoded pixels before another worker starts decoding this page's next image.

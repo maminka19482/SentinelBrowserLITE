@@ -376,7 +376,7 @@ bool script_available(const GumboElement& element) {
             child->type != GUMBO_NODE_WHITESPACE)) continue;
         const auto text = gumbo_text(child->v.text);
         bytes += text.size();
-        if (bytes > script_source_limit) return false;
+        if (bytes > inline_script_limit) return false;
         if (!trim(text).empty()) nonempty = true;
     }
     return nonempty;
@@ -617,7 +617,7 @@ bool classify(Plan& plan, std::string_view html, Document& document, std::stop_t
             const bool module = equals_ignore_case(trim(attribute_of(element, "type")), "module");
             const std::string_view src = trim(attribute_of(element, "src"));
             if (src.empty()) {
-                auto code = joined_text(entry.node, script_source_limit);
+                auto code = joined_text(entry.node, inline_script_limit);
                 if (!code.empty()) push(module ? Resource::Module : Resource::Inline, std::move(code));
             } else push(module ? Resource::ModuleFile : Resource::ScriptFile, std::string(src));
         } else if (name_is(tag, "link")) {
@@ -770,7 +770,7 @@ bool json(const Plan& plan, Document& document, std::string_view html, bool iner
     std::size_t source_bytes = 0;
     // Keep hydration data and templates outside QuickJS until first use.
     // If these optional rows would crowd out page content, retry without them.
-    std::size_t remaining = inert_data ? script_source_limit : 0;
+    std::size_t remaining = inert_data ? inline_script_limit : 0;
     std::size_t map_bytes = import_map_bytes;
     bool after_base = false, after_module = false;
     out.raw('[');

@@ -24,6 +24,9 @@ constexpr std::string_view typed_source =
 constexpr std::string_view fetch_source =
 #include "fetch.inc"
     ;
+constexpr std::string_view intl_source =
+#include "intl.inc"
+    ;
 constexpr std::string_view fonts_source =
 #include "font_loading.inc"
     ;
@@ -87,6 +90,7 @@ int main(int argc, char** argv) {
                     compile(ctx, output, "view_script", view_source) &&
                     compile(ctx, output, "typed_script", typed_source) &&
                     compile(ctx, output, "fetch_script", fetch_source) &&
+                    compile(ctx, output, "intl_script", intl_source) &&
                     compile(ctx, output, "fonts_script", fonts_source) &&
                     compile(ctx, output, "messaging_script", messaging_source) &&
                     compile(ctx, output, "forms_script", forms_source) &&

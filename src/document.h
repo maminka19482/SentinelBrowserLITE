@@ -11,7 +11,9 @@ namespace sbl {
 // Hydration data can dwarf the article. Bound the response independently
 // from the visible document and from each executable script.
 inline constexpr std::size_t document_limit = 10 * 1024 * 1024;
-inline constexpr std::size_t script_source_limit = 1024 * 1024;
+inline constexpr std::size_t script_source_limit = 16 * 1024 * 1024;
+inline constexpr std::size_t inline_script_limit = 1024 * 1024;
+inline constexpr std::size_t stylesheet_limit = 8 * 1024 * 1024;
 inline constexpr std::size_t markup_limit = 6 * 1024 * 1024;
 inline constexpr std::size_t max_resources = 128;
 inline constexpr unsigned requests_per_page = 4;
