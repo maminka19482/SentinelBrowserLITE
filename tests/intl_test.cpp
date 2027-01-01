@@ -1,11 +1,23 @@
 #include "check.h"
 #include "script.h"
+#include <windows.h>
+#include <string>
 
 int main() {
+    const auto icu = GetModuleHandleW(L"icu.dll");
+    CHECK(icu);
+    const bool typed_lists = GetProcAddress(icu, "ulistfmt_openForType") != nullptr;
+    const char* const field_symbols[] = {"ulistfmt_openResult", "ulistfmt_closeResult", "ulistfmt_formatStringsToResult",
+        "ulistfmt_resultAsValue", "ucfpos_open", "ucfpos_close", "ucfpos_constrainCategory",
+        "ufmtval_nextPosition", "ucfpos_getField", "ucfpos_getIndexes"};
+    bool list_fields = true;
+    for (const auto* name : field_symbols) list_fields &= GetProcAddress(icu, name) != nullptr;
+    const auto capabilities = std::string("const typedLists = ") + (typed_lists ? "true" : "false") +
+        ", listFields = " + (list_fields ? "true" : "false") + ";";
     for (unsigned pass = 0; pass < 3; ++pass) {
         sbl::Script page;
         auto update = page.start("https://example.org/", "",
-            R"([[1,0,"html",{},""],[2,1,"head",{},""],[3,1,"body",{},""]])", {R"JS(
+            R"([[1,0,"html",{},""],[2,1,"head",{},""],[3,1,"body",{},""]])", {capabilities + R"JS(
             function check(value, message) { if (!value) throw Error(message); }
             window.onerror = message => document.title = "FAIL " + message;
             check(Intl.getCanonicalLocales(["EN-us","en-US","de-at"]).join() === "en-US,de-AT", "canonical locales");
@@ -49,14 +61,31 @@ int main() {
             const relativeParts = relative.formatToParts(1234.5,"second");
             check(relativeParts.map(p=>p.value).join("") === relative.format(1234.5,"second") &&
               relativeParts.some(p=>p.type === "integer" && p.unit === "second"), "relative parts");
-            const list = new Intl.ListFormat("en-US",{type:"disjunction"});
-            check(list.format(["A","B"]) === "A or B" && list.formatToParts(["A","B"]).filter(p=>p.type === "element").length === 2,
-              "list formatting");
-            check(list.format([]) === "" && list.format([""]) === "", "empty lists");
+            if (typedLists) {
+              const list = new Intl.ListFormat("en-US",{type:"disjunction"});
+              check(list.format(["A","B"]) === "A or B", "disjunction formatting");
+              if (listFields) check(list.formatToParts(["A","B"]).filter(p=>p.type === "element").length === 2, "disjunction parts");
+            } else {
+              let unavailable = 0;
+              for (const options of [{type:"disjunction"},{style:"short"}]) {
+                try { new Intl.ListFormat("en-US",options); }
+                catch (e) { if (e instanceof RangeError && e.message === "This list style requires a newer ICU version") ++unavailable; }
+              }
+              check(unavailable === 2, "older ICU list style errors");
+            }
             const conjunction = new Intl.ListFormat("en-US");
-            const listParts = conjunction.formatToParts(["A","and"]);
-            check(JSON.stringify(listParts) === JSON.stringify([{type:"element",value:"A"},{type:"literal",value:" and "},
-              {type:"element",value:"and"}]),"list separator fields");
+            check(conjunction.format(["A","B"]) === "A and B", "conjunction formatting");
+            check(conjunction.format([]) === "" && conjunction.format([""]) === "", "empty lists");
+            if (listFields) {
+              const listParts = conjunction.formatToParts(["A","and"]);
+              check(JSON.stringify(listParts) === JSON.stringify([{type:"element",value:"A"},{type:"literal",value:" and "},
+                {type:"element",value:"and"}]),"list separator fields");
+            } else {
+              let unavailable = false;
+              try { conjunction.formatToParts(["A","and"]); }
+              catch (e) { unavailable = e instanceof Error && e.message === "List fields require a newer ICU version"; }
+              check(unavailable, "older ICU list field error");
+            }
             for (let i = 0; i < 600; ++i) new Intl.NumberFormat("en-US").format(i);
             check(Object.prototype.toString.call(money) === "[object Intl.NumberFormat]", "formatter tag");
             document.title = "Intl passed";

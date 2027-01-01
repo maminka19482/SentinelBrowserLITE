@@ -35,6 +35,10 @@ CTests** serially (43.18 seconds), plus desktop `site-data`, `modules` and
 an inline-data test used the external-script limit, and live_stress expected
 a relative fetch URL. Separate inline limits and the absolute-URL assertion
 restore those checks; the next complete run passed.
+The clean GitHub Windows Server 2022 build compiled successfully but exposed
+an Intl test assumption about newer ICU list APIs. The test now checks the
+actual Windows exports, verifies long conjunction formatting on every supported
+version, and asserts explicit errors for unavailable list styles or fields.
 
 Disposable-profile diagnostics saved under `build-idle-trace/status-20270101`:
 
