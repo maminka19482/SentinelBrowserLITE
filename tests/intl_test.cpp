@@ -83,7 +83,7 @@ int main() {
             } else {
               let unavailable = false;
               try { conjunction.formatToParts(["A","and"]); }
-              catch (e) { unavailable = e instanceof Error && e.message === "List fields require a newer ICU version"; }
+              catch (e) { unavailable = e instanceof RangeError && e.message === "List fields require a newer ICU version"; }
               check(unavailable, "older ICU list field error");
             }
             for (let i = 0; i < 600; ++i) new Intl.NumberFormat("en-US").format(i);

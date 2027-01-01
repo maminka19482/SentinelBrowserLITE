@@ -39,6 +39,8 @@ The clean GitHub Windows Server 2022 build compiled successfully but exposed
 an Intl test assumption about newer ICU list APIs. The test now checks the
 actual Windows exports, verifies long conjunction formatting on every supported
 version, and asserts explicit errors for unavailable list styles or fields.
+The fallback checks also exposed an uncatchable engine error for missing list
+fields; unavailable fields now raise an ordinary, catchable RangeError.
 
 Disposable-profile diagnostics saved under `build-idle-trace/status-20270101`:
 

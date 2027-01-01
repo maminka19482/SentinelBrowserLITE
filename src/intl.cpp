@@ -342,7 +342,7 @@ JSValue format_list(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, 
         const auto field = reinterpret_cast<decltype(&ucfpos_getField)>(symbol("ucfpos_getField"));
         const auto indexes = reinterpret_cast<decltype(&ucfpos_getIndexes)>(symbol("ucfpos_getIndexes"));
         if (!open || !close || !fill || !value || !open_position || !close_position || !category || !next || !field || !indexes)
-            return JS_ThrowInternalError(ctx,"List fields require a newer ICU version");
+            return JS_ThrowRangeError(ctx,"List fields require a newer ICU version");
         std::unique_ptr<UFormattedList,decltype(close)> formatted(open(&error),close);
         std::unique_ptr<UConstrainedFieldPosition,decltype(close_position)> cursor(open_position(&error),close_position);
         if (U_FAILURE(error) || !formatted || !cursor) return JS_ThrowOutOfMemory(ctx);
@@ -356,7 +356,7 @@ JSValue format_list(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, 
             indexes(cursor.get(),&begin,&end,&error);
             if (begin >= 0 && begin < end && end <= length) spans.push_back({begin,end,field(cursor.get(),&error)});
         }
-        if (U_FAILURE(error)) return JS_ThrowInternalError(ctx,"List fields unavailable");
+        if (U_FAILURE(error)) return JS_ThrowRangeError(ctx,"List fields unavailable");
         std::sort(spans.begin(),spans.end(),[](const Field& a,const Field& b) { return a.begin < b.begin; });
         JSValue result = JS_NewArray(ctx);
         unsigned index = 0;
