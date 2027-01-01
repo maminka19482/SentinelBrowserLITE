@@ -180,7 +180,8 @@ Document.prototype.caretPositionFromPoint = function(x, y) {
   }
   return Object.freeze(Object.assign(Object.create(CaretPosition.prototype), {offsetNode, offset}));
 };
-// A browsing document owns one selection and retains the actual Range, so
+)JS"
+R"JS(// A browsing document owns one selection and retains the actual Range, so
 // later boundary changes remain visible to editors that hold the range.
 const selections = new WeakMap(), selectionStates = new WeakMap(), selectionKey = {};
 function selectionState(selection) {

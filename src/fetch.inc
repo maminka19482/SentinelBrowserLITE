@@ -181,7 +181,8 @@ R"JS(
     if (!allow.includes(value)) throw new TypeError('Invalid request option');
     return value;
   }
-  const credentials = ['same-origin','omit','include'], redirects = ['follow','error','manual'];
+)JS"
+R"JS(  const credentials = ['same-origin','omit','include'], redirects = ['follow','error','manual'];
   const requests = new WeakMap(), cloning = {};
   class Request extends Body {
     constructor(input,init) {

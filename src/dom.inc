@@ -1821,7 +1821,8 @@ function serializeDescriptors(list) {
     return d._kind === 'nested-declarations' && i + 1 < list.length && !text.endsWith(';') ? text + ';' : text;
   }).join(' ');
 }
-function descriptorFromText(text, topLevel, context, inspection) {
+)JS"
+R"JS(function descriptorFromText(text, topLevel, context, inspection) {
   if (!inspection && text.length > 1024) return null;
   var raw = B.cssList(text, topLevel, context, !!inspection), out = [];
   if (!raw) return null;
@@ -3038,7 +3039,8 @@ const messaging = lazyAPI('messagingAPI', load => load(g,Event,EventTarget,dispa
   () => state,network,() => networkTypes,DOMRect,DOMRectReadOnly),
   ['MessageChannel','MessagePort','MessageEvent','structuredClone','postMessage']);
 
-/* ---------- host entry points ---------- */
+)JS"
+R"JS(/* ---------- host entry points ---------- */
 B.resize = function (width, height, dpi) {
   if (doc?.activeViewTransition && (width !== viewWidth || height !== viewHeight)) doc.activeViewTransition.skipTransition();
   if (viewWidth === width && viewHeight === height && viewDpi === dpi) return;
